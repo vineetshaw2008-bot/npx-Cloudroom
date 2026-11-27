@@ -3,6 +3,11 @@ name: Publish cloudroom-npx
 on:
   workflow_dispatch:
     inputs:
+      npm_tag:
+        description: npm dist-tag
+        type: choice
+        options: [latest]
+        default: latest
       dry_run:
         description: Build, smoke, and upload only
         type: boolean
@@ -171,3 +176,151 @@ jobs:
           path: smoke-node24.log
           if-no-files-found: warn
           retention-days: 7
+
+  publish:
+    name: Publish to npm
+    needs: [build-and-smoke, smoke-node24]
+    if: ${{ inputs.dry_run == false }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment: npm-release
+    permissions:
+      contents: read
+    env:
+      NPM_TAG: ${{ inputs.npm_tag }}
+    outputs:
+      version: ${{ steps.release.outputs.version }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version-file: gui/.nvmrc
+          registry-url: https://registry.npmjs.org
+
+      - name: Download the tested tarball
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: cloudroom-npx-${{ needs.build-and-smoke.outputs.version }}
+          path: artifact
+
+      - name: Validate release
+        id: release
+        run: |
+          set -euo pipefail
+
+          version="$(node -p "require('./gui/packages/bb-app/npx/release.json').version")"
+          node - "$version" "$NPM_TAG" <<'NODE'
+          const version = process.argv[2];
+          const npmTag = process.argv[3];
+          const semver = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-(?<prerelease>(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*))*))?(?:\+(?<build>[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$/u;
+          const match = semver.exec(version);
+          if (!match) {
+            console.error(`::error::Invalid semver in release.json: ${version}`);
+            process.exit(1);
+          }
+          if (npmTag === "latest" && match.groups.prerelease) {
+            console.error(`::error::Refusing to publish prerelease ${version} with the latest tag.`);
+            process.exit(1);
+          }
+          NODE
+          echo "version=${version}" >> "$GITHUB_OUTPUT"
+          echo "VERSION=${version}" >> "$GITHUB_ENV"
+          echo "Validated cloudroom-npx@${version} for tag ${NPM_TAG}."
+
+      - name: Check npm for an existing version
+        env:
+          VERSION: ${{ steps.release.outputs.version }}
+        run: |
+          set -euo pipefail
+
+          # npm view exits non-zero for "no such version" and for real registry
+          # errors, so distinguish them from the captured output.
+          if view_output="$(npm view "cloudroom-npx@${VERSION}" version 2>&1)"; then
+            echo "::error::cloudroom-npx@${VERSION} already exists on npm: ${view_output}"
+            exit 1
+          fi
+          if ! grep -Eiq 'E404|404 Not Found|No matching version found|is not in this registry' <<<"$view_output"; then
+            echo "::error::Could not query npm for cloudroom-npx@${VERSION}: ${view_output}"
+            exit 1
+          fi
+          echo "cloudroom-npx@${VERSION} is not on npm yet."
+
+      - name: Locate the exact tarball
+        env:
+          VERSION: ${{ steps.release.outputs.version }}
+        run: |
+          set -euo pipefail
+
+          mapfile -t tarballs < <(find artifact -type f -name '*.tgz' -print)
+          expected="cloudroom-npx-${VERSION}.tgz"
+          if [ "${#tarballs[@]}" -ne 1 ]; then
+            echo "::error::Expected one .tgz in the downloaded artifact, found ${#tarballs[@]}."
+            exit 1
+          fi
+          tarball="${tarballs[0]}"
+          if [ "$(basename "$tarball")" != "$expected" ]; then
+            echo "::error::Tarball basename $(basename "$tarball") does not match ${expected}."
+            exit 1
+          fi
+          echo "TARBALL=${tarball}" >> "$GITHUB_ENV"
+          echo "Publishing exact artifact file ${tarball}"
+
+      - name: Publish to npm
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          set -euo pipefail
+          npm publish "$TARBALL" --tag "$NPM_TAG"
+
+      - name: Summarize publish
+        env:
+          VERSION: ${{ steps.release.outputs.version }}
+          ARTIFACT_NAME: cloudroom-npx-${{ needs.build-and-smoke.outputs.version }}
+        run: |
+          {
+            echo "## cloudroom-npx publish"
+            echo
+            echo "- version: \`$VERSION\`"
+            echo "- npm tag: \`$NPM_TAG\`"
+            echo "- commit: \`$GITHUB_SHA\`"
+            echo "- artifact: \`$ARTIFACT_NAME\`"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  verify-publish:
+    name: Verify cloudroom-npx on npm
+    needs: [publish, build-and-smoke]
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - name: Verify npm release
+        env:
+          VERSION: ${{ needs.publish.outputs.version }}
+          NPM_TAG: ${{ inputs.npm_tag }}
+        run: |
+          set -euo pipefail
+
+          for attempt in $(seq 1 40); do
+            version_output="$(npm view "cloudroom-npx@${VERSION}" version --json 2>/tmp/cloudroom-version.err || true)"
+            tag_output="$(npm view "cloudroom-npx@${NPM_TAG}" version --json 2>/tmp/cloudroom-tag.err || true)"
+
+            if [ "$version_output" = "\"${VERSION}\"" ] && [ "$tag_output" = "\"${VERSION}\"" ]; then
+              echo "cloudroom-npx@${VERSION} is visible on npm tag ${NPM_TAG}."
+              npm view cloudroom-npx@"$NPM_TAG" version dist-tags
+              exit 0
+            fi
+
+            echo "Registry has not exposed cloudroom-npx@${VERSION} on tag ${NPM_TAG} yet; retrying ($attempt/40)."
+            cat /tmp/cloudroom-version.err || true
+            cat /tmp/cloudroom-tag.err || true
+            if [ "$attempt" -lt 40 ]; then
+              sleep 60
+            fi
+          done
+
+          echo "::error::Timed out after 40 minutes waiting for cloudroom-npx@${VERSION} to appear on npm tag ${NPM_TAG}."
+          exit 1
