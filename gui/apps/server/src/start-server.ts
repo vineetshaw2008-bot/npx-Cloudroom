@@ -288,8 +288,14 @@ export async function runServer(serverConfig: ServerConfig): Promise<void> {
     telemetry,
     terminalSessions,
   };
-  const providerModelCatalogPrewarm =
-    installProviderModelCatalogPrewarm(sweepDeps);
+  const providerModelCatalogPrewarm = serverConfig.BB_PROVIDER_CATALOG_PREWARM
+    ? installProviderModelCatalogPrewarm(sweepDeps)
+    : { stop() {} };
+  if (!serverConfig.BB_PROVIDER_CATALOG_PREWARM) {
+    logger.info(
+      "Provider model catalog prewarm disabled by BB_PROVIDER_CATALOG_PREWARM",
+    );
+  }
   const stopTitleRecheck = installTitleRecheck(sweepDeps, cloud.sandboxes);
   const stopThreadPurpose = installThreadPurpose(sweepDeps);
   const stopProjectSummaries = installProjectSummaries(sweepDeps);

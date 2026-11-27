@@ -23,6 +23,7 @@ import {
   ROOM_INFERENCE_FALLBACK_ENV,
   ROOM_INFERENCE_ENV,
   ROOM_MARKETPLACE_URL_ENV,
+  ROOM_PROVIDER_CATALOG_PREWARM_ENV,
   ROOM_SERVER_BIND_HOST_ENV,
   ROOM_SERVER_LAUNCH_ID_ENV,
   ROOM_TELEMETRY_ENV,
@@ -34,6 +35,7 @@ import {
   DEFAULT_ROOM_INFERENCE_FALLBACK,
   DEFAULT_ROOM_INFERENCE,
   DEFAULT_ROOM_MARKETPLACE_URL,
+  DEFAULT_ROOM_PROVIDER_CATALOG_PREWARM,
   DEFAULT_ROOM_SERVER_BIND_HOST,
   DEFAULT_ROOM_TELEMETRY,
   DEFAULT_ROOM_TRANSCRIPTION,
@@ -59,6 +61,7 @@ export interface ServerConfig
   BB_INFERENCE: string;
   BB_INFERENCE_FALLBACK: string;
   BB_MARKETPLACE_URL: string;
+  BB_PROVIDER_CATALOG_PREWARM: boolean;
   BB_SERVER_BIND_HOST: ServerBindHost;
   BB_SERVER_LAUNCH_ID?: string;
   BB_TELEMETRY: boolean;
@@ -156,6 +159,12 @@ export function loadServerConfig(
       context: loader.context,
       defaultValue: DEFAULT_ROOM_MARKETPLACE_URL,
       definition: ROOM_MARKETPLACE_URL_ENV,
+      env: loader.env,
+    }),
+    BB_PROVIDER_CATALOG_PREWARM: readEnvVarWithDefault({
+      context: loader.context,
+      defaultValue: DEFAULT_ROOM_PROVIDER_CATALOG_PREWARM,
+      definition: ROOM_PROVIDER_CATALOG_PREWARM_ENV,
       env: loader.env,
     }),
     BB_SERVER_BIND_HOST: readEnvVarWithDefault({

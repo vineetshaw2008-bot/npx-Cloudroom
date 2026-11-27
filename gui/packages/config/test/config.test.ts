@@ -869,6 +869,37 @@ describe("consumer-specific config", () => {
     expect(loadServerConfig({ env: createServerRuntimeEnv({ DO_NOT_TRACK: "0" }) }).BB_TELEMETRY).toBe(true);
     expect(loadServerConfig({ env: createServerRuntimeEnv({ DO_NOT_TRACK: "" }) }).BB_TELEMETRY).toBe(true);
   });
+
+  it("defaults the provider catalog prewarm on and accepts on/off booleans", () => {
+    expect(
+      loadServerConfig({ env: createServerRuntimeEnv() })
+        .BB_PROVIDER_CATALOG_PREWARM,
+    ).toBe(true);
+
+    for (const value of ["off", "false", "0"]) {
+      expect(
+        loadServerConfig({
+          env: createServerRuntimeEnv({ BB_PROVIDER_CATALOG_PREWARM: value }),
+        }).BB_PROVIDER_CATALOG_PREWARM,
+      ).toBe(false);
+    }
+
+    for (const value of ["on", "true", "1"]) {
+      expect(
+        loadServerConfig({
+          env: createServerRuntimeEnv({ BB_PROVIDER_CATALOG_PREWARM: value }),
+        }).BB_PROVIDER_CATALOG_PREWARM,
+      ).toBe(true);
+    }
+
+    expect(() =>
+      loadServerConfig({
+        env: createServerRuntimeEnv({
+          BB_PROVIDER_CATALOG_PREWARM: "maybe",
+        }),
+      }),
+    ).toThrow(/BB_PROVIDER_CATALOG_PREWARM/u);
+  });
 });
 
 describe("provider model config", () => {

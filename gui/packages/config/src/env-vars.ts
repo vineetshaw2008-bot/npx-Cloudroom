@@ -43,6 +43,20 @@ function parseBooleanEnvValue(args: EnvVarParseArgs): boolean {
   throw new Error(`${args.name} must be a boolean`);
 }
 
+// parseBooleanEnvValue does not accept the word forms "on" and "off", so handle
+// those first and delegate everything else to keep one boolean vocabulary.
+function parseOnOffBooleanEnvValue(args: EnvVarParseArgs): boolean {
+  const normalizedValue = args.value.trim().toLowerCase();
+  if (normalizedValue === "off") {
+    return false;
+  }
+  if (normalizedValue === "on") {
+    return true;
+  }
+
+  return parseBooleanEnvValue(args);
+}
+
 function parseAppSurfaceEnvValue(args: EnvVarParseArgs): AppSurface {
   const parsed = parseAppSurface(args.value);
   if (parsed !== undefined) {
@@ -273,6 +287,13 @@ export const DO_NOT_TRACK_ENV = defineEnvVar<boolean>({
   parse: parseDoNotTrackEnvValue,
 });
 
+export const ROOM_PROVIDER_CATALOG_PREWARM_ENV = defineEnvVar<boolean>({
+  description:
+    "Warm provider model catalogs at startup. Set to off to skip the startup prewarm pass; catalogs still refresh on demand.",
+  name: "BB_PROVIDER_CATALOG_PREWARM",
+  parse: parseOnOffBooleanEnvValue,
+});
+
 export const ROOM_FF_PLACEHOLDER_ENV = defineEnvVar<boolean>({
   description:
     "Permanent placeholder feature flag. Non-functional keep-alive so the flag system has at least one entry; do not gate behavior on it.",
@@ -356,6 +377,7 @@ export const DEFAULT_ROOM_SERVER_BIND_HOST: ServerBindHost = ROOM_LOOPBACK_HOST;
 export const DEFAULT_ROOM_EXTERNAL_URL = "";
 export const DEFAULT_OPENAI_API_KEY = "";
 export const DEFAULT_ROOM_TELEMETRY = true;
+export const DEFAULT_ROOM_PROVIDER_CATALOG_PREWARM = true;
 export const DEFAULT_ROOM_DEV_APP_HOST = "";
 export const DEFAULT_ROOM_MARKETPLACE_URL =
   "https://getbb.app/marketplace/v2/marketplace.json";
