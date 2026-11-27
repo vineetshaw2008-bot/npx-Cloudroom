@@ -6,19 +6,31 @@ on:
       npm_tag:
         description: npm dist-tag
         type: choice
-        options: [latest]
+        options: [latest, nightly]
         default: latest
       dry_run:
         description: Build, smoke, and upload only
         type: boolean
         default: true
+  schedule:
+    # 03:00 UTC = 08:30 IST daily; GitHub Actions cron is UTC.
+    - cron: "0 3 * * *"
 
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ (github.event_name == 'schedule' || inputs.npm_tag == 'nightly') && 'cloudroom-npx-nightly' || format('cloudroom-npx-stable-{0}', github.run_id) }}
+  cancel-in-progress: false
+
+env:
+  RELEASE_NPM_TAG: ${{ github.event_name == 'schedule' && 'nightly' || inputs.npm_tag }}
+  RELEASE_DRY_RUN: ${{ github.event_name == 'schedule' && 'false' || inputs.dry_run }}
+
 jobs:
   build-and-smoke:
     name: Build and smoke
+    if: github.event_name != 'schedule' || vars.ENABLE_NIGHTLY == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 60
     outputs:
@@ -74,19 +86,28 @@ jobs:
         working-directory: gui
         run: pnpm --filter bb-app smoke:boot
 
-      - name: Read release version
+      - name: Resolve release version
         id: version
         working-directory: gui
+        env:
+          NPM_TAG: ${{ env.RELEASE_NPM_TAG }}
         run: |
           set -euo pipefail
-          version="$(node -p "require('./packages/bb-app/npx/release.json').version")"
+          if [ "$NPM_TAG" = "nightly" ]; then
+            version="$(node packages/bb-app/npx/prepare-nightly-version.mjs --run-id "$GITHUB_RUN_ID" --attempt "$GITHUB_RUN_ATTEMPT")"
+          elif [ "$NPM_TAG" = "latest" ]; then
+            version="$(node -p "require('./packages/bb-app/npx/release.json').version")"
+          else
+            echo "::error::Unsupported npm tag: ${NPM_TAG}"
+            exit 1
+          fi
           echo "version=${version}" >> "$GITHUB_OUTPUT"
-          echo "VERSION=${version}" >> "$GITHUB_ENV"
+          echo "PACKAGE_VERSION=${version}" >> "$GITHUB_ENV"
           echo "Using cloudroom-npx version ${version}"
 
       - name: Stage the package
         working-directory: gui
-        run: node packages/bb-app/npx/stage-package.mjs --version "$VERSION"
+        run: node packages/bb-app/npx/stage-package.mjs --version "$PACKAGE_VERSION"
 
       - name: Pack the tarball
         id: pack
@@ -180,14 +201,12 @@ jobs:
   publish:
     name: Publish to npm
     needs: [build-and-smoke, smoke-node24]
-    if: ${{ inputs.dry_run == false }}
+    if: ${{ (github.event_name == 'workflow_dispatch' && inputs.dry_run == false) || (github.event_name == 'schedule' && vars.ENABLE_NIGHTLY == 'true') }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     environment: npm-release
     permissions:
       contents: read
-    env:
-      NPM_TAG: ${{ inputs.npm_tag }}
     outputs:
       version: ${{ steps.release.outputs.version }}
     steps:
@@ -210,21 +229,33 @@ jobs:
 
       - name: Validate release
         id: release
+        env:
+          VERSION: ${{ needs.build-and-smoke.outputs.version }}
+          NPM_TAG: ${{ env.RELEASE_NPM_TAG }}
         run: |
           set -euo pipefail
 
-          version="$(node -p "require('./gui/packages/bb-app/npx/release.json').version")"
+          version="$VERSION"
           node - "$version" "$NPM_TAG" <<'NODE'
           const version = process.argv[2];
           const npmTag = process.argv[3];
           const semver = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-(?<prerelease>(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*)(?:\.(?:0|[1-9]\d*|\d*[A-Za-z-][0-9A-Za-z-]*))*))?(?:\+(?<build>[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*))?$/u;
+          const nightly = /^\d+\.\d+\.\d+-nightly\.[1-9]\d*\.[1-9]\d*$/u;
           const match = semver.exec(version);
           if (!match) {
-            console.error(`::error::Invalid semver in release.json: ${version}`);
+            console.error(`::error::Invalid built version: ${version}`);
             process.exit(1);
           }
           if (npmTag === "latest" && match.groups.prerelease) {
             console.error(`::error::Refusing to publish prerelease ${version} with the latest tag.`);
+            process.exit(1);
+          }
+          if (npmTag === "nightly" && !nightly.test(version)) {
+            console.error(`::error::Refusing to publish ${version} with the nightly tag; expected <major>.<minor>.<patch>-nightly.<runId>.<attempt>.`);
+            process.exit(1);
+          }
+          if (npmTag !== "latest" && npmTag !== "nightly") {
+            console.error(`::error::Unsupported npm tag: ${npmTag}`);
             process.exit(1);
           }
           NODE
@@ -272,6 +303,7 @@ jobs:
 
       - name: Publish to npm
         env:
+          NPM_TAG: ${{ env.RELEASE_NPM_TAG }}
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: |
           set -euo pipefail
@@ -280,6 +312,7 @@ jobs:
       - name: Summarize publish
         env:
           VERSION: ${{ steps.release.outputs.version }}
+          NPM_TAG: ${{ env.RELEASE_NPM_TAG }}
           ARTIFACT_NAME: cloudroom-npx-${{ needs.build-and-smoke.outputs.version }}
         run: |
           {
@@ -299,22 +332,23 @@ jobs:
     steps:
       - name: Verify npm release
         env:
-          VERSION: ${{ needs.publish.outputs.version }}
-          NPM_TAG: ${{ inputs.npm_tag }}
+          PACKAGE_VERSION: ${{ needs.publish.outputs.version }}
+          NPM_TAG: ${{ env.RELEASE_NPM_TAG }}
         run: |
           set -euo pipefail
 
           for attempt in $(seq 1 40); do
-            version_output="$(npm view "cloudroom-npx@${VERSION}" version --json 2>/tmp/cloudroom-version.err || true)"
+            version_output="$(npm view "cloudroom-npx@${PACKAGE_VERSION}" version --json 2>/tmp/cloudroom-version.err || true)"
             tag_output="$(npm view "cloudroom-npx@${NPM_TAG}" version --json 2>/tmp/cloudroom-tag.err || true)"
 
-            if [ "$version_output" = "\"${VERSION}\"" ] && [ "$tag_output" = "\"${VERSION}\"" ]; then
-              echo "cloudroom-npx@${VERSION} is visible on npm tag ${NPM_TAG}."
+            if [ "$version_output" = "\"${PACKAGE_VERSION}\"" ] && [ "$tag_output" = "\"${PACKAGE_VERSION}\"" ]; then
+              echo "cloudroom-npx@${PACKAGE_VERSION} is visible on npm tag ${NPM_TAG}."
+              npm view cloudroom-npx@"$PACKAGE_VERSION" version
               npm view cloudroom-npx@"$NPM_TAG" version dist-tags
               exit 0
             fi
 
-            echo "Registry has not exposed cloudroom-npx@${VERSION} on tag ${NPM_TAG} yet; retrying ($attempt/40)."
+            echo "Registry has not exposed cloudroom-npx@${PACKAGE_VERSION} on tag ${NPM_TAG} yet; retrying ($attempt/40)."
             cat /tmp/cloudroom-version.err || true
             cat /tmp/cloudroom-tag.err || true
             if [ "$attempt" -lt 40 ]; then
@@ -322,5 +356,5 @@ jobs:
             fi
           done
 
-          echo "::error::Timed out after 40 minutes waiting for cloudroom-npx@${VERSION} to appear on npm tag ${NPM_TAG}."
+          echo "::error::Timed out after 40 minutes waiting for cloudroom-npx@${PACKAGE_VERSION} to appear on npm tag ${NPM_TAG}."
           exit 1
