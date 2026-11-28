@@ -30,6 +30,8 @@ import { basename, isAbsolute, join } from "node:path";
 import { isLoopbackHostname } from "./loopback.js";
 
 export const CALLER_TOKEN_HEADER = "x-cloudroom-caller";
+export const CALLER_TOKEN_COOKIE = "cloudroom_caller";
+export const BROWSER_AUTH_PATH = "/auth/browser";
 export const CALLER_PROOF_STATUS_HEADER = "x-cloudroom-caller-proof";
 export const CALLER_PROOF_REQUIRED_CODE = "caller_proof_required";
 export const CALLER_PROOF_REQUIRED_MESSAGE =
@@ -662,11 +664,71 @@ export function isLocalCallerProofTarget(baseUrl: string): boolean {
   }
 }
 
+export interface StartLocalCallerProofArgs {
+  baseUrl: string;
+  fetch?: typeof fetch;
+  proofPath?: string;
+  signal?: AbortSignal;
+}
+
+// Starts a proof and leaves it open for someone else to redeem, such as the
+// browser sign-in route the launcher prints. It writes the proof file the
+// server checks, but never finishes the proof or removes the file.
+export async function startLocalCallerProof(
+  args: StartLocalCallerProofArgs,
+): Promise<StartedCallerProof | null> {
+  if (!isLocalCallerProofTarget(args.baseUrl)) return null;
+  const fetchImpl = args.fetch ?? fetch;
+  try {
+    const startResponse = await fetchImpl(
+      new URL(args.proofPath ?? SERVER_CALLER_PROOF_PATH, args.baseUrl),
+      {
+        body: JSON.stringify({}),
+        headers: { "content-type": "application/json" },
+        method: "POST",
+        redirect: "error",
+        ...(args.signal ? { signal: args.signal } : {}),
+      },
+    );
+    if (!startResponse.ok) return null;
+    const started = parseStartedProof(await startResponse.json());
+    if (started === null || !(await isOwnedDirectory(started.directory))) {
+      return null;
+    }
+    await writeFile(join(started.directory, started.id), started.id, {
+      flag: "wx",
+      mode: 0o600,
+    });
+    return started;
+  } catch {
+    return null;
+  }
+}
+
 type ProofAttempt = { token: string } | { retry: string } | null;
 
 async function attemptProof(args: ProveLocalCallerArgs): Promise<ProofAttempt> {
   if (!isLocalCallerProofTarget(args.baseUrl)) return null;
   const fetchImpl = args.fetch ?? fetch;
+  // The starter reports only success or failure, so keep the error here to
+  // tell a timeout apart from a refusal for the retry message.
+  let startError: unknown = null;
+  const started = await startLocalCallerProof({
+    baseUrl: args.baseUrl,
+    fetch: (input, init) =>
+      fetchImpl(input, init).catch((error: unknown) => {
+        startError = error;
+        throw error;
+      }),
+    proofPath: args.proofPath,
+    signal: args.signal,
+  });
+  if (started === null) {
+    const timedOut =
+      args.signal?.aborted === true ||
+      (startError instanceof Error && startError.name.endsWith("TimeoutError"));
+    return timedOut ? { retry: "timed out" } : null;
+  }
   const post = (path: string, body: unknown) =>
     fetchImpl(new URL(path, args.baseUrl), {
       body: JSON.stringify(body),
@@ -675,40 +737,27 @@ async function attemptProof(args: ProveLocalCallerArgs): Promise<ProofAttempt> {
       redirect: "error",
       ...(args.signal ? { signal: args.signal } : {}),
     });
+  const filePath = join(started.directory, started.id);
   try {
-    const startResponse = await post(args.proofPath, {});
-    if (!startResponse.ok) return null;
-    const started = parseStartedProof(await startResponse.json());
-    if (started === null || !(await isOwnedDirectory(started.directory))) {
-      return null;
+    const finishResponse = await post(`${args.proofPath}/${started.id}`, {
+      claim: started.claim,
+    });
+    if (!finishResponse.ok) {
+      return { retry: `was refused (${finishResponse.status})` };
     }
-    const filePath = join(started.directory, started.id);
-    try {
-      await writeFile(filePath, started.id, { flag: "wx", mode: 0o600 });
-    } catch {
-      return null;
-    }
-    try {
-      const finishResponse = await post(`${args.proofPath}/${started.id}`, {
-        claim: started.claim,
-      });
-      if (!finishResponse.ok) {
-        return { retry: `was refused (${finishResponse.status})` };
-      }
-      const body: unknown = await finishResponse.json();
-      const token =
-        typeof body === "object" && body !== null
-          ? (body as { token?: unknown }).token
-          : undefined;
-      return typeof token === "string" ? { token } : null;
-    } finally {
-      await unlink(filePath).catch(() => {});
-    }
+    const body: unknown = await finishResponse.json();
+    const token =
+      typeof body === "object" && body !== null
+        ? (body as { token?: unknown }).token
+        : undefined;
+    return typeof token === "string" ? { token } : null;
   } catch (error) {
     const timedOut =
       args.signal?.aborted === true ||
       (error instanceof Error && error.name.endsWith("TimeoutError"));
     return timedOut ? { retry: "timed out" } : null;
+  } finally {
+    await unlink(filePath).catch(() => {});
   }
 }
 

@@ -1,14 +1,17 @@
 import {
+  BROWSER_AUTH_PATH,
   CALLER_PROOF_REQUIRED_CODE,
   CALLER_PROOF_REQUIRED_MESSAGE,
   CALLER_PROOF_STATUS_HEADER,
   CALLER_PROOF_TIMED_OUT_MESSAGE,
+  CALLER_TOKEN_COOKIE,
   CALLER_TOKEN_HEADER,
   type CallerPeer,
   type CallerProofIssuer,
 } from "@cloudroom/config/caller-proof";
 import { isLoopbackAddress } from "@cloudroom/config/loopback";
 import type { Context, Hono } from "hono";
+import { getCookie, setCookie } from "hono/cookie";
 import { z } from "zod";
 import { ApiError } from "./errors.js";
 
@@ -54,7 +57,11 @@ export function captureCallerTrust(
   context: Context,
   issuer: CallerProofIssuer,
 ): void {
-  const token = context.req.header(CALLER_TOKEN_HEADER);
+  // A plain browser cannot set the desktop app's header, so it may present the
+  // same caller token as a cookie. The header stays first when both are sent.
+  const token =
+    context.req.header(CALLER_TOKEN_HEADER) ??
+    getCookie(context, CALLER_TOKEN_COOKIE);
   const ignored =
     context.req.header("sec-fetch-site")?.toLowerCase() === "cross-site" &&
     !isPreviewRead(context.req.method, context.req.path);
@@ -153,5 +160,31 @@ export function registerCallerProofRoutes(
       throw new ApiError(403, "caller_proof_failed", "Caller proof failed");
     }
     return context.json({ token });
+  });
+}
+
+// A one-time browser sign-in: redeem the proof the launcher printed, store the
+// caller token in an HttpOnly cookie, and send the browser to the app. The
+// cookie has no Secure flag because the npx app is served over loopback HTTP.
+export function registerBrowserAuthRoute(
+  app: Hono,
+  issuer: CallerProofIssuer,
+): void {
+  app.get(BROWSER_AUTH_PATH, async (context) => {
+    const id = context.req.query("id");
+    const claim = context.req.query("claim");
+    const token =
+      id !== undefined && claim !== undefined
+        ? await issuer.finish(id, claim)
+        : null;
+    if (token === null) return context.text("Caller proof failed", 403);
+    setCookie(context, CALLER_TOKEN_COOKIE, token, {
+      httpOnly: true,
+      sameSite: "Strict",
+      path: "/",
+      maxAge: 24 * 60 * 60,
+    });
+    context.header("cache-control", "no-store");
+    return context.redirect("/");
   });
 }

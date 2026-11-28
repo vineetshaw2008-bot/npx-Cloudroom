@@ -9,6 +9,11 @@ import {
   clearOwnRoomAppRuntimeFile,
   formatRoomAppRuntimeFilePath,
 } from "@cloudroom/config/app-runtime-file";
+import {
+  BROWSER_AUTH_PATH,
+  startLocalCallerProof,
+  type StartedCallerProof,
+} from "@cloudroom/config/caller-proof";
 import { parseServerBindHost } from "@cloudroom/config/server";
 import { ROOM_LOOPBACK_HOST } from "@cloudroom/config/runtime";
 import {
@@ -201,19 +206,43 @@ export async function supervise(args: {
   return "shutdown";
 }
 
-function printReady(context: AppContext, listenerUrl: string): void {
-  const row = (label: string, value: string): void => log(" ", `${dim(label.padEnd(6))} ${value}`);
-  process.stdout.write("\n");
-  log(green("●"), bold("Cloudroom is ready"));
-  process.stdout.write("\n");
-  row("app", cyan(listenerUrl));
-  row("daemon", String(context.daemonPort));
-  row("data", context.dataDir);
-  row("db", context.dbPath);
-  row("logs", `${context.logDir}/`);
-  row("lock", context.daemonLockFile);
-  process.stdout.write("\n");
-  log(" ", dim("Press Ctrl+C to stop"));
+export function browserAuthUrl(listenerUrl: string, proof: StartedCallerProof): string {
+  const url = new URL(BROWSER_AUTH_PATH, listenerUrl);
+  url.searchParams.set("id", proof.id);
+  url.searchParams.set("claim", proof.claim);
+  return url.href;
+}
+
+export interface ReadyOutputArgs {
+  context: AppContext;
+  listenerUrl: string;
+  openUrl?: string;
+}
+
+/** The ready block as text, so the launcher test can check it without starting processes. */
+export function formatReadyOutput(args: ReadyOutputArgs): string {
+  const row = (label: string, value: string): string => `    ${dim(label.padEnd(6))} ${value}`;
+  const lines = [
+    "",
+    `  ${green("●")}  ${bold("Cloudroom is ready")}`,
+    "",
+    row("app", cyan(args.listenerUrl)),
+  ];
+  if (args.openUrl !== undefined) lines.push(row("open", cyan(args.openUrl)));
+  lines.push(
+    row("daemon", String(args.context.daemonPort)),
+    row("data", args.context.dataDir),
+    row("db", args.context.dbPath),
+    row("logs", `${args.context.logDir}/`),
+    row("lock", args.context.daemonLockFile),
+    "",
+    `     ${dim("Press Ctrl+C to stop")}`,
+  );
+  return `${lines.join("\n")}\n`;
+}
+
+function printReady(context: AppContext, listenerUrl: string, openUrl?: string): void {
+  process.stdout.write(formatReadyOutput({ context, listenerUrl, openUrl }));
 }
 
 /** `bb-app`: the desktop app and `pnpm start` run this. `bb-app host-daemon` runs a joined machine. */
@@ -316,7 +345,18 @@ export async function runApp(cliArgs: string[] = process.argv.slice(2), options:
       return await failStartup("daemon", "Host daemon failed to start", error);
     }
     endStep(green("✓"), "Host daemon running");
-    printReady(context, listenerUrl);
+    // A one-time URL that gives this browser the local caller cookie. It must
+    // not hold up the ready block if the local fetch gets stuck.
+    const callerProof = await startLocalCallerProof({
+      baseUrl: context.serverUrl,
+      signal: AbortSignal.timeout(5_000),
+    });
+    const openUrl =
+      callerProof === null ? undefined : browserAuthUrl(listenerUrl, callerProof);
+    if (callerProof === null) {
+      log(yellow("!"), "Browser sign-in URL unavailable; restart to get a fresh one");
+    }
+    printReady(context, listenerUrl, openUrl);
 
     const result = await supervise({ context, processes, startServer, startDaemon, isShuttingDown });
     if (shutdownPromise !== null) await shutdownPromise;

@@ -1,11 +1,14 @@
 import {
   chmod,
   mkdtemp,
+  readFile,
   readdir,
   rm,
+  stat,
   symlink,
   writeFile,
 } from "node:fs/promises";
+import http from "node:http";
 import { endianness, tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -18,6 +21,7 @@ import {
   createCallerProofIssuer,
   proveLocalCaller,
   SERVER_CALLER_PROOF_PATH,
+  startLocalCallerProof,
   tcpConnectionOwner,
   type CallerProofIssuer,
 } from "../src/caller-proof.js";
@@ -57,6 +61,49 @@ function issuerFetch(issuer: CallerProofIssuer, origin: string): typeof fetch {
   }) as typeof fetch;
 }
 
+async function withProofServer(
+  options: { startStatus?: number },
+  run: (args: { baseUrl: string; issuer: CallerProofIssuer }) => Promise<void>,
+): Promise<void> {
+  const issuer = await createCallerProofIssuer({
+    dataDir: await tempDataDir(),
+  });
+  const server = http.createServer((request, response) => {
+    const url = new URL(request.url ?? "/", "http://127.0.0.1");
+    if (
+      request.method !== "POST" ||
+      url.pathname !== SERVER_CALLER_PROOF_PATH
+    ) {
+      response.writeHead(404).end();
+      return;
+    }
+    if (options.startStatus !== undefined && options.startStatus !== 200) {
+      response.writeHead(options.startStatus, {
+        "content-type": "application/json",
+      });
+      response.end("{}");
+      return;
+    }
+    response.writeHead(200, { "content-type": "application/json" });
+    response.end(JSON.stringify(issuer.start()));
+  });
+  await new Promise<void>((resolvePromise, reject) => {
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", resolvePromise);
+  });
+  const address = server.address();
+  if (address === null || typeof address === "string") {
+    throw new Error("Expected proof test server to have a TCP address");
+  }
+  try {
+    await run({ baseUrl: `http://127.0.0.1:${address.port}`, issuer });
+  } finally {
+    await new Promise<void>((resolvePromise, reject) => {
+      server.close((error) => (error ? reject(error) : resolvePromise()));
+    });
+  }
+}
+
 describe("caller proof", () => {
   it("gives a token only to a caller that can write in the data folder", async () => {
     const issuer = await createCallerProofIssuer({
@@ -72,6 +119,31 @@ describe("caller proof", () => {
     expect(issuer.verify(token!)).toBe(true);
     expect(issuer.verify("not-a-token")).toBe(false);
     expect(await readdir(issuer.directory)).toEqual([]);
+  });
+
+  it("starts a local caller proof and writes its proof file", async () => {
+    await withProofServer({}, async ({ baseUrl, issuer }) => {
+      const started = await startLocalCallerProof({ baseUrl });
+      if (started === null) throw new Error("expected a started proof");
+      expect(started.directory).toBe(issuer.directory);
+      const filePath = join(started.directory, started.id);
+      expect(await readFile(filePath, "utf8")).toBe(started.id);
+      expect((await stat(filePath)).mode & 0o777).toBe(0o600);
+      // It leaves the proof open, so a browser route can finish it later.
+      expect(await issuer.finish(started.id, started.claim)).toEqual(
+        expect.any(String),
+      );
+      expect(await readdir(issuer.directory)).toEqual([]);
+    });
+  });
+
+  it("returns no proof when the start response is bad or the target is not loopback", async () => {
+    await withProofServer({ startStatus: 503 }, async ({ baseUrl }) => {
+      expect(await startLocalCallerProof({ baseUrl })).toBeNull();
+    });
+    expect(
+      await startLocalCallerProof({ baseUrl: "http://192.0.2.1:41886" }),
+    ).toBeNull();
   });
 
   it("refuses a caller that only knows the proof file name", async () => {

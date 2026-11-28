@@ -116,6 +116,7 @@ import {
   isTrustedCaller,
   loopbackPeer,
   PLUGIN_WIRE_HTTP_PATH,
+  registerBrowserAuthRoute,
   registerCallerProofRoutes,
 } from "./caller-access.js";
 import {
@@ -561,6 +562,9 @@ export function createApp(
       headers: { ...headers, "content-length": String(artifact.size) },
     });
   });
+  // Outside /api/v1 so the caller gate does not block the one-time exchange,
+  // and before the static app routes so the HTML fallback cannot swallow it.
+  registerBrowserAuthRoute(app, deps.callerProofs);
   app.use("/api/v1/*", async (context, next) => {
     const startedAt = performance.now();
     await next();
