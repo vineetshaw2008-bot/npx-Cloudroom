@@ -307,7 +307,9 @@ jobs:
             echo "::error::Tarball name ${actual} does not match release version ${VERSION} (expected ${expected})."
             exit 1
           fi
-          echo "TARBALL_PATH=${tarball}" >> "$GITHUB_ENV"
+          # Absolute path: a bare relative path like artifact/foo.tgz is parsed
+          # by npm as a GitHub user/repo shorthand, not as a tarball file.
+          echo "TARBALL_PATH=$(realpath "$tarball")" >> "$GITHUB_ENV"
           echo "TARBALL_NAME=${actual}" >> "$GITHUB_ENV"
           echo "Publishing ${actual}."
 
