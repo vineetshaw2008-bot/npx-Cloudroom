@@ -2,28 +2,13 @@
 
 Run Cloudroom locally with one command.
 
-## What this is
-
-`cloudroom-npx` is the npm distribution of Cloudroom, a local workspace for
-coding agents. One command starts the web app, the server, and the host daemon
-on your machine. It uses the same launcher as Cloudroom's app package; it is not
-a hosted service.
-
-## Requirements
-
-- Node.js `^22.19.0 || ^24.0.0 || ^26.0.0`.
-- Git.
-- Linux x64, or WSL2 on Windows. Run the commands inside the WSL2 distribution.
-- At least one provider CLI to run an agent. The app starts without one.
-
-## Install and run
+## Quick start
 
 ```bash
 npx cloudroom-npx@latest
 ```
 
-Wait for the `Cloudroom is ready` block and open the `open` URL it prints, for
-example:
+Wait for the ready block, then open the `open` URL it prints, for example:
 
 ```text
 open   http://127.0.0.1:41886/auth/browser?id=...&claim=...
@@ -34,32 +19,68 @@ The bare `http://127.0.0.1:41886` URL is refused without the cookie. The link
 expires about 30 seconds after it is printed; restart the launcher for a fresh
 one.
 
-## Nightly channel
+## Stable vs nightly
+
+[![npm latest](https://img.shields.io/npm/v/cloudroom-npx/latest?label=npm%20latest)](https://www.npmjs.com/package/cloudroom-npx)
+[![npm nightly](https://img.shields.io/npm/v/cloudroom-npx/nightly?label=npm%20nightly)](https://www.npmjs.com/package/cloudroom-npx)
 
 ```bash
+npx cloudroom-npx@latest
 npx cloudroom-npx@nightly
 ```
 
-Nightly builds come from the `npx` branch and may be unstable. The `nightly`
-tag moves independently of `latest`.
+- `latest` is the stable channel, currently `0.1.0`.
+- `nightly` is built from the fork's `npx` branch and published by the scheduled
+  CI run after the daily upstream sync. It may be unstable, and it never moves
+  `latest`.
+- The `nightly` badge may show no version until the first nightly publish.
 
-## No Cloudroom account
+To update, run the same command again. npx resolves the tag at run time, so it
+fetches the version the tag points to now. If that version is already in the
+local npm cache, startup is faster.
 
-Local startup needs no Cloudroom login or signup. Provider CLIs may need their
-own credentials, such as an OpenCode login or an API key.
+## First five minutes
 
-## Stop
+1. Open the `open` URL from the ready block. If it expired, restart the
+   launcher and use the new one.
+2. Choose an existing project or add a project folder.
+3. Pick a provider and model. If that provider's CLI is not installed yet,
+   install and authenticate it first.
+4. Ask anything. Type `@` to mention files in the project, or start from a
+   starter prompt if the home screen offers one.
+5. Press `Ctrl+C` in the terminal. The launcher stops the server, the host
+   daemon, and their provider children.
 
-Press `Ctrl+C` in the terminal. The launcher stops the server and the host
-daemon. Do not start those processes separately; the launcher owns the tree.
+## Requirements
 
-## Data folder
+- Node.js `^22.19.0 || ^24.0.0 || ^26.0.0`.
+- Git.
+- Linux x64, or WSL2 on Windows. Run the commands inside the WSL2 distribution.
+- At least one provider CLI to run an agent. The app starts without one.
 
-The default data folder is `~/.cloudroom-npx`. Override it with
-`--data-dir <path>` or `BB_DATA_DIR`.
+## Install and run
 
-Logs are under `<data-dir>/logs/`. Startup errors and crashes that bypass the
-logger go to `*-stdio.log` in that folder.
+`npx` downloads and runs the package in one step; a global install is not
+needed.
+
+```bash
+npx cloudroom-npx@latest
+```
+
+On npm 12, the explicit native-script variant is:
+
+```bash
+npx --allow-scripts=better-sqlite3,node-pty,@parcel/watcher cloudroom-npx@latest
+```
+
+## Data folder and logs
+
+The default data folder is `~/.cloudroom-npx`. It holds the database, auth
+state, plugins, thread storage, and logs. Override it with `--data-dir <path>`
+or `BB_DATA_DIR`.
+
+Logs are under `<data-dir>/logs/`. Startup failures and crashes that bypass the
+logger also go to `<data-dir>/logs/*-stdio.log`.
 
 ## Ports
 
@@ -67,15 +88,15 @@ logger go to `*-stdio.log` in that folder.
 - Host daemon: `41887`
 
 Override them with `--server-port <port>` and `--host-daemon-port <port>`, or
-with `BB_SERVER_PORT` and `BB_HOST_DAEMON_PORT`. The server listens on
+with `BB_SERVER_PORT` and `BB_HOST_DAEMON_PORT`. The server binds
 `127.0.0.1` by default.
 
 ## npm 12
 
 npm 12 blocks dependency install scripts by default. On Linux x64 the native
 modules ship prebuilt binaries, so the bare `npx cloudroom-npx@latest` command
-also works; npm 12 may print blocked-script warnings, but they do not stop the
-app. The verified explicit command is:
+still starts; npm 12 may print blocked-script warnings, and they do not stop
+the app. The verified explicit command is:
 
 ```bash
 npx --allow-scripts=better-sqlite3,node-pty,@parcel/watcher cloudroom-npx@latest
@@ -83,11 +104,7 @@ npx --allow-scripts=better-sqlite3,node-pty,@parcel/watcher cloudroom-npx@latest
 
 Do not use `npm install --allow-scripts=...` for a project install; npm 12.2.3
 rejects it with `EALLOWSCRIPTS`. For a project install, put `allowScripts` in
-`package.json` or `.npmrc`. To allow the scripts once for all npx runs:
-
-```bash
-npm config set allow-scripts=better-sqlite3,node-pty,@parcel/watcher --location=user
-```
+`package.json` or `.npmrc`.
 
 ## Providers
 
@@ -112,9 +129,10 @@ x64 only.
 
 ## Cloud and mobile
 
-Cloud and mobile controls are present in the UI but inactive in v1. They are not
-part of this release. Clicking a hosted feature may ask you to sign in at that
-point; local startup does not.
+Cloud and mobile controls are present in the UI but inactive in v1. They are
+not part of this release. Clicking a hosted feature may ask you to sign in at
+that point; local startup does not. Local startup needs no Cloudroom account or
+signup.
 
 ## Memory
 
@@ -129,8 +147,8 @@ process tree:
   **1,521.78 MiB**.
 - Two-agent concurrent peak: **1,907.21 MiB** (informational).
 
-The first web-open can be higher while provider catalogs load. The numbers above
-are the measured idle, settled web-open, and turn peaks.
+The first web-open can be higher while provider catalogs load. The numbers
+above are the measured idle, settled web-open, and turn peaks.
 
 ## Troubleshooting
 
@@ -140,8 +158,7 @@ are the measured idle, settled web-open, and turn peaks.
   `--host-daemon-port` (or `BB_SERVER_PORT` and `BB_HOST_DAEMON_PORT`) to free
   ports.
 - **`Could not locate the bindings file`.** npm 12 blocked the native install
-  scripts. Run the `--allow-scripts` command above, or set the persistent npm
-  config.
+  scripts. Run the `--allow-scripts` command above.
 - **Another Cloudroom already runs on this data folder.** Stop it, or start this
   one with a different `--data-dir`.
 - **Something failed at startup.** Read `<data-dir>/logs/*-stdio.log`.
