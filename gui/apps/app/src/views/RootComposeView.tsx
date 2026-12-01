@@ -139,6 +139,7 @@ import {
   ROOT_COMPOSE_PINNED_PANEL_TOGGLE_POSITION_CLASS,
   RootComposeSecondaryContent,
 } from "./RootComposeSecondaryContent";
+import { RootComposeWelcome } from "./RootComposeWelcome";
 import { prefetchThreadTimeline } from "@/hooks/queries/thread-queries";
 import { useCommittedRef } from "@/hooks/useLatestRef";
 import { RootComposeMobileRecents } from "./RootComposeMobileRecents";
@@ -972,6 +973,25 @@ function RootComposeSurface({
     selectedProviderCliStatus,
     selectedProviderId,
   ]);
+
+  const selectedProvider = useMemo(
+    () =>
+      systemProviders?.find((provider) => provider.id === selectedProviderId),
+    [selectedProviderId, systemProviders],
+  );
+  const selectedProviderDisplayName =
+    selectedProvider?.displayName ??
+    selectedProviderCliStatus?.displayName ??
+    selectedProviderId;
+
+  const handleSelectStarterPrompt = useCallback(
+    (promptText: string) => {
+      setPromptDraft({ text: promptText, mentions: [], attachments: [] });
+      setStartedComposing(true);
+      window.requestAnimationFrame(focusPromptBox);
+    },
+    [focusPromptBox, setPromptDraft, setStartedComposing],
+  );
   const handleUpdateProviderCli = useCallback(() => {
     if (selectedProviderCliIssue === null || rootProjectHostId === null) return;
     startInstall({
@@ -1998,6 +2018,16 @@ function RootComposeSurface({
                 onPanelFocus: touchFixedPanelTabsState,
               }}
             >
+              <RootComposeWelcome
+                sidebarNavigation={sidebarNavigation}
+                draft={promptDraft}
+                isForkActive={isForkDraft}
+                isSubmitting={isSubmitting}
+                isNavigationReady={sidebarNavigation !== undefined}
+                currentProjectName={currentProject?.name}
+                selectedProviderName={selectedProviderDisplayName}
+                onSelectStarterPrompt={handleSelectStarterPrompt}
+              />
               {promptBox}
             </RootComposeSecondaryContent>
           </AppNavigationHostProvider>
