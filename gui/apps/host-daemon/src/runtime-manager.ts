@@ -1248,6 +1248,7 @@ export class RuntimeManager {
         })),
       onInteractiveRequest: this.options.onInteractiveRequest,
       onStderr: this.options.onStderr,
+      onWarning: (message) => this.options.logger?.warn(message),
       onProcessExit: (info) => {
         if (
           runtime &&
@@ -1340,6 +1341,7 @@ export class RuntimeManager {
         })),
       onInteractiveRequest: this.options.onInteractiveRequest,
       onStderr: this.options.onStderr,
+      onWarning: (message) => this.options.logger?.warn(message),
       onProviderRecovery: (hint) => {
         this.options.logger?.debug(
           {
