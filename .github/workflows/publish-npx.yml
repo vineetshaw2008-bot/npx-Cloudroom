@@ -392,8 +392,8 @@ jobs:
           set -euo pipefail
           # Show both channels. The stable query is best-effort so a nightly
           # publish never fails just because `latest` cannot be read.
-          stable_latest="$(npm view cloudroom-npx@latest version 2>/dev/null || true)"
-          nightly_version="$(npm view cloudroom-npx@nightly version 2>/dev/null || true)"
+          stable_latest="$(npm view cloudroom-npx@latest version 2>/dev/null || echo "unavailable")"
+          nightly_version="$(npm view cloudroom-npx@nightly version 2>/dev/null || echo "unavailable")"
           if [ -z "$stable_latest" ]; then
             stable_latest="unavailable"
           fi

@@ -19,21 +19,18 @@ The bare `http://127.0.0.1:41886` URL is refused without the cookie. The link
 expires about 30 seconds after it is printed; restart the launcher for a fresh
 one.
 
-## Stable vs nightly
+## Channels
 
 [![npm latest](https://img.shields.io/npm/v/cloudroom-npx/latest?label=npm%20latest)](https://www.npmjs.com/package/cloudroom-npx)
 [![npm nightly](https://img.shields.io/npm/v/cloudroom-npx/nightly?label=npm%20nightly)](https://www.npmjs.com/package/cloudroom-npx)
 
-```bash
-npx cloudroom-npx@latest
-npx cloudroom-npx@nightly
-```
+| Channel | Command | Description |
+| --- | --- | --- |
+| **Stable (`latest`)** | `npx cloudroom-npx@latest` | Stable release, currently `0.1.0`. Recommended for everyday use. |
+| **Nightly (`nightly`)** | `npx cloudroom-npx@nightly` | Built from the fork's `npx` branch, auto-published daily after the upstream sync; may be unstable. |
 
-- `latest` is the stable channel, currently `0.1.0`.
-- `nightly` is built from the fork's `npx` branch and published by the scheduled
-  CI run after the daily upstream sync. It may be unstable, and it never moves
-  `latest`.
-- The `nightly` badge may show no version until the first nightly publish.
+Nightly releases move independently and never move `latest`. The `nightly` badge
+may show no version until the first nightly publish.
 
 To update, run the same command again. npx resolves the tag at run time, so it
 fetches the version the tag points to now. If that version is already in the

@@ -24,7 +24,9 @@ open   http://127.0.0.1:41886/auth/browser?id=...&claim=...
 
 Open that printed `open` URL in your browser (not the bare `http://127.0.0.1:41886` address). The URL sets the local `cloudroom_caller` cookie required to access the application; requests without it are refused. The one-time link expires about 30 seconds after it is printed; if it expires, press `Ctrl+C` and restart the launcher for a fresh URL.
 
-## Stable and nightly
+## Channels
+
+Cloudroom publishes two npm channels:
 
 | Channel | Command | Description |
 | --- | --- | --- |
