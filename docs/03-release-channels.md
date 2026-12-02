@@ -243,7 +243,23 @@ works if the variable is unset.
   optional for v1. The next scheduled run catches up. Add it later if the user
   wants nightly to be ahead immediately after a stable release.
 
-## 8. Security
+## 8. Upstream sync
+
+`.github/workflows/sync-upstream.yml` keeps the fork's `npx` branch current with
+`davidondrej/cloudroom` `main`.
+
+- Schedule: 01:15 UTC (06:45 IST), before the 03:00 UTC (08:30 IST) nightly.
+- Clean merge: the workflow commits `Sync upstream Cloudroom <sha> (<date>)` and
+  pushes it to `origin/npx`. The next nightly builds that commit.
+- Conflict: the workflow aborts the merge, lists the conflicting files in the
+  job summary, opens or updates the `Upstream sync conflict` issue with the
+  `upstream-sync` label, and exits without pushing. The nightly builds the
+  previous `npx` commit until a human resolves the conflict.
+- A manual dispatch defaults to `dry_run: true`: it creates the merge commit
+  locally and stops before pushing. Scheduled runs always push.
+- The workflow never force-pushes and never resolves conflicts automatically.
+
+## 9. Security
 
 - Never commit an npm token.
 - Prefer npm trusted publishing (`id-token: write`) when the npm account is
@@ -254,7 +270,7 @@ works if the variable is unset.
 - Do not publish from WSL2, a laptop, or a local shell.
 - Do not upload build artifacts that contain secrets.
 
-## 9. Failure handling
+## 10. Failure handling
 
 - If the build fails, no publish.
 - If `smoke:boot` fails, no publish.
@@ -266,7 +282,7 @@ works if the variable is unset.
   Moving a tag back to an older version is allowed as an emergency action; record
   it in `STATUS.md`.
 
-## 10. Commands for verification
+## 11. Commands for verification
 
 ```bash
 npm view cloudroom-npx version dist-tags --json
@@ -279,7 +295,7 @@ npx --yes cloudroom-npx@nightly
 The first three commands are safe. The last two start the app; run them in a
 clean temp directory so the npm cache does not hide an install problem.
 
-## 11. First release checklist
+## 12. First release checklist
 
 - [ ] T08 dry run is green and the artifact is downloadable.
 - [ ] T09 publish job exists and the dry-run path is unchanged.

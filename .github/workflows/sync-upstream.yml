@@ -1,0 +1,240 @@
+name: Sync upstream Cloudroom
+
+on:
+  schedule:
+    # GitHub Actions cron is UTC. 01:15 UTC = 06:45 IST, before the
+    # 03:00 UTC (08:30 IST) nightly publish.
+    - cron: "15 1 * * *"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: Merge upstream without pushing npx
+        type: boolean
+        default: true
+
+permissions:
+  contents: write   # push merge commit
+  issues: write     # open/update conflict issue
+
+# A scheduled sync must never race a manual one: both share this group and
+# queue instead of cancelling.
+concurrency:
+  group: sync-upstream
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    name: Merge upstream main into npx
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout the default branch
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          fetch-depth: 0
+          persist-credentials: true
+
+      - name: Configure the bot identity and upstream remote
+        run: |
+          set -euo pipefail
+          git config user.name "cloudroom-sync[bot]"
+          git config user.email "cloudroom-sync[bot]@users.noreply.github.com"
+          upstream_url="https://github.com/davidondrej/cloudroom.git"
+          if git remote get-url upstream >/dev/null 2>&1; then
+            git remote set-url upstream "$upstream_url"
+          else
+            git remote add upstream "$upstream_url"
+          fi
+
+      - name: Fetch upstream main
+        run: git fetch upstream main --prune
+
+      - name: Sync upstream main into npx
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          DRY_RUN: ${{ inputs.dry_run }}
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+
+          summary() {
+            printf '%s\n' "$@" >> "$GITHUB_STEP_SUMMARY"
+          }
+
+          write_summary() {
+            summary "## Upstream sync"
+            summary ""
+            summary "- upstream: \`${upstream_sha}\`"
+            summary "- npx before: \`${before_sha}\`"
+            summary "- npx after: \`${after_sha}\`"
+            summary "- merge: ${merge_result}"
+            summary "- push: ${push_result}"
+            summary "- next nightly: 03:00 UTC (08:30 IST)"
+          }
+
+          upstream_sha="$(git rev-parse upstream/main)"
+          upstream_short="$(git rev-parse --short upstream/main)"
+          before_sha="$(git rev-parse HEAD)"
+          after_sha="$before_sha"
+          today="$(date -u +%Y-%m-%d)"
+          merge_result="not attempted"
+          push_result="not attempted"
+
+          echo "upstream/main: ${upstream_sha}"
+          echo "npx before: ${before_sha}"
+          echo "event: ${EVENT_NAME}; dry run: ${DRY_RUN:-false}"
+
+          if git merge-base --is-ancestor upstream/main HEAD; then
+            echo "npx already contains upstream/main; nothing to do."
+            merge_result="already current (upstream/main is an ancestor)"
+            push_result="not needed"
+            write_summary
+            exit 0
+          fi
+
+          set +e
+          git merge --no-ff --no-commit upstream/main
+          merge_status=$?
+          set -e
+
+          if [ "$merge_status" -ne 0 ]; then
+            conflicts="$(git diff --name-only --diff-filter=U || true)"
+            git merge --abort || true
+            after_sha="$before_sha"
+            merge_result="conflict (merge aborted)"
+            push_result="not attempted; npx unchanged at \`${before_sha}\`"
+            echo "Merge failed; aborted. Conflicting files:"
+            printf '%s\n' "$conflicts"
+
+            write_summary
+
+            if [ -z "$conflicts" ]; then
+              echo "::error::Upstream merge failed without reporting unmerged files."
+              summary ""
+              summary "The merge failed before conflicts were recorded; nothing was pushed."
+              exit 1
+            fi
+
+            {
+              summary ""
+              summary "### Conflicting files"
+              summary ""
+              while IFS= read -r path; do
+                if [ -n "$path" ]; then
+                  summary "- \`${path}\`"
+                fi
+              done <<< "$conflicts"
+            }
+
+            body="${RUNNER_TEMP}/upstream-sync-conflict.md"
+            {
+              echo "The upstream sync could not merge \`davidondrej/cloudroom\` \`main\` into \`npx\`."
+              echo
+              echo "- upstream: \`${upstream_sha}\`"
+              echo "- npx before: \`${before_sha}\`"
+              echo "- run: ${RUN_URL}"
+              echo "- detected: ${today}"
+              echo
+              echo "The merge was aborted and nothing was pushed. \`npx\` still points at"
+              echo "\`${before_sha}\`, and the nightly build uses that commit until the"
+              echo "conflict is resolved."
+              echo
+              echo "### Conflicting files"
+              echo
+              while IFS= read -r path; do
+                if [ -n "$path" ]; then
+                  echo "- \`${path}\`"
+                fi
+              done <<< "$conflicts"
+              echo
+              echo "Resolve the conflict locally, push the result to \`npx\`, then close this"
+              echo "issue. The next sync run continues from there."
+            } > "$body"
+
+            set +e
+            gh label create upstream-sync --color B60205 \
+              --description "Automatic upstream sync conflict" >/dev/null 2>&1
+            issue_number="$(gh issue list --label upstream-sync --state all \
+              --json number,title \
+              --jq '.[] | select(.title == "Upstream sync conflict") | .number' 2>/dev/null \
+              | head -n 1)"
+            set -e
+
+            issue_url=""
+            issue_result=""
+            if [ -n "$issue_number" ]; then
+              if gh issue edit "$issue_number" \
+                --title "Upstream sync conflict" --body-file "$body" >/dev/null; then
+                state="$(gh issue view "$issue_number" --json state \
+                  --jq '.state' 2>/dev/null || true)"
+                if [ "$state" = "CLOSED" ]; then
+                  gh issue reopen "$issue_number" >/dev/null || true
+                fi
+                issue_url="$(gh issue view "$issue_number" --json url \
+                  --jq '.url' 2>/dev/null || true)"
+                issue_result="updated #${issue_number} ${issue_url}"
+              else
+                issue_result="failed to update #${issue_number}"
+              fi
+            elif issue_url="$(gh issue create --title "Upstream sync conflict" \
+              --label upstream-sync --body-file "$body")"; then
+              issue_result="opened ${issue_url}"
+            else
+              issue_result="failed to open the conflict issue"
+            fi
+
+            echo "Conflict issue: ${issue_result}"
+            summary ""
+            summary "- conflict issue: ${issue_result}"
+            exit 1
+          fi
+
+          commit_message="Sync upstream Cloudroom ${upstream_short} (${today})"
+          if ! git commit --allow-empty \
+            -m "$commit_message" \
+            -m "Upstream commit: ${upstream_sha}"; then
+            echo "::error::The clean merge could not be committed."
+            merge_result="clean merge, commit failed"
+            push_result="not attempted"
+            write_summary
+            exit 1
+          fi
+
+          after_sha="$(git rev-parse HEAD)"
+          merge_result="clean merge commit \`${after_sha}\`"
+          echo "Merge commit: ${after_sha}"
+
+          if [ "${EVENT_NAME}" = "workflow_dispatch" ] && [ "${DRY_RUN}" = "true" ]; then
+            push_result="skipped (workflow_dispatch dry_run=true; commit is local only)"
+            echo "Dry run: merge commit created locally but not pushed."
+            write_summary
+            exit 0
+          fi
+
+          push_log="${RUNNER_TEMP}/git-push.log"
+          set +e
+          git push origin HEAD:npx > "$push_log" 2>&1
+          push_status=$?
+          set -e
+          cat "$push_log"
+
+          if [ "$push_status" -ne 0 ]; then
+            push_result="rejected (git push exit ${push_status})"
+            echo "::error::Push to origin/npx was rejected; npx was not updated."
+            write_summary
+            summary ""
+            summary "### Push rejected"
+            summary ""
+            summary '```text'
+            while IFS= read -r line; do
+              summary "$line"
+            done < "$push_log"
+            summary '```'
+            exit 1
+          fi
+
+          push_result="pushed to origin/npx"
+          write_summary
