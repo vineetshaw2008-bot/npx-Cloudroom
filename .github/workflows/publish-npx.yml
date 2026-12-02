@@ -1,3 +1,14 @@
+# Channels:
+# - stable `latest`: published only by a manual workflow_dispatch with
+#   dry_run=false. Scheduled runs can never reach the `latest` tag.
+# - nightly `nightly`: published automatically every day from the default
+#   branch (`npx`) after the upstream sync finishes.
+#
+# Timeline (GitHub Actions cron uses UTC; IST is Asia/Calcutta):
+# - upstream sync: 01:15 UTC (06:45 IST) in sync-upstream.yml
+# - nightly publish: 03:00 UTC (08:30 IST) in this workflow
+#
+# Scheduled runs check out the repository's current default branch (`npx`).
 name: Publish cloudroom-npx
 
 on:
@@ -13,7 +24,9 @@ on:
         type: boolean
         default: true
   schedule:
-    # GitHub Actions cron is UTC. 03:00 UTC = 08:30 IST (Asia/Calcutta).
+    # GitHub Actions cron is UTC. Upstream sync runs at 01:15 UTC (06:45 IST);
+    # this nightly publish runs at 03:00 UTC (08:30 IST). Stable `latest` is
+    # manual-only (workflow_dispatch with dry_run=false); it has no schedule.
     - cron: "0 3 * * *"
 
 permissions:
@@ -33,6 +46,9 @@ env:
 jobs:
   build-and-smoke:
     name: Build and smoke
+    # Forks inherit the schedule. Skip scheduled builds unless the repository
+    # opted in with ENABLE_NIGHTLY=true; manual dispatch still works everywhere.
+    if: ${{ github.event_name != 'schedule' || vars.ENABLE_NIGHTLY == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
     outputs:
@@ -42,6 +58,8 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          # Scheduled runs always build the current default branch (`npx`).
+          ref: ${{ github.event_name == 'schedule' && github.event.repository.default_branch || github.ref }}
           persist-credentials: false
 
       - name: Set up Node.js
@@ -93,8 +111,22 @@ jobs:
         working-directory: gui
         run: |
           set -euo pipefail
+          # Scheduled runs can only use the nightly path, and the nightly path
+          # can never silently fall back to the stable release version.
+          if [ "$GITHUB_EVENT_NAME" = "schedule" ] && [ "$RELEASE_NPM_TAG" != "nightly" ]; then
+            echo "::error::Scheduled runs must target the nightly tag, got ${RELEASE_NPM_TAG}."
+            exit 1
+          fi
           if [ "$RELEASE_NPM_TAG" = "nightly" ]; then
             version="$(node packages/bb-app/npx/prepare-nightly-version.mjs --run-id "$GITHUB_RUN_ID" --attempt "$GITHUB_RUN_ATTEMPT")"
+            case "$version" in
+              *-nightly.*.*) ;;
+              *) echo "::error::Nightly version ${version} is not a nightly prerelease."; exit 1 ;;
+            esac
+            if [ "$version" = "$(node -p "require('./packages/bb-app/npx/release.json').version")" ]; then
+              echo "::error::Nightly version ${version} must differ from the stable release version."
+              exit 1
+            fi
           else
             version="$(node -p "require('./packages/bb-app/npx/release.json').version")"
           fi
@@ -129,14 +161,16 @@ jobs:
       - name: Summarize
         env:
           VERSION: ${{ steps.version.outputs.version }}
+          NPM_TAG: ${{ env.RELEASE_NPM_TAG }}
           TARBALL_NAME: ${{ steps.pack.outputs.tarball_name }}
         run: |
           set -euo pipefail
           size_mib="$(node -e 'process.stdout.write((Number(process.argv[1]) / 1024 / 1024).toFixed(1))' "$TARBALL_SIZE")"
           {
-            echo "## cloudroom-npx dry run"
+            echo "## cloudroom-npx build"
             echo
             echo "- version: \`$VERSION\`"
+            echo "- npm tag: \`$NPM_TAG\`"
             echo "- commit: \`$GITHUB_SHA\`"
             echo "- tarball: \`$TARBALL_NAME\`"
             echo "- size: ${TARBALL_SIZE} bytes (${size_mib} MiB)"
@@ -161,6 +195,8 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          # Keep the smoke commit identical to the build job for scheduled runs.
+          ref: ${{ github.event_name == 'schedule' && github.event.repository.default_branch || github.ref }}
           persist-credentials: false
 
       - name: Set up Node.js 24
@@ -215,6 +251,8 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          # Publish the exact commit that produced the tested tarball.
+          ref: ${{ github.event_name == 'schedule' && github.event.repository.default_branch || github.ref }}
           persist-credentials: false
 
       - name: Set up Node.js
@@ -238,6 +276,10 @@ jobs:
           set -euo pipefail
           if [ "$RELEASE_DRY_RUN" != "false" ]; then
             echo "::error::Refusing to publish: RELEASE_DRY_RUN is ${RELEASE_DRY_RUN}, expected false."
+            exit 1
+          fi
+          if [ "$GITHUB_EVENT_NAME" = "schedule" ] && [ "$NPM_TAG" != "nightly" ]; then
+            echo "::error::Scheduled runs may only publish the nightly channel; refusing tag ${NPM_TAG}."
             exit 1
           fi
           node - "$VERSION" "$NPM_TAG" "$GITHUB_RUN_ID" "$GITHUB_RUN_ATTEMPT" <<'NODE'
@@ -347,6 +389,22 @@ jobs:
           VERSION: ${{ steps.version.outputs.version }}
           NPM_TAG: ${{ env.RELEASE_NPM_TAG }}
         run: |
+          set -euo pipefail
+          # Show both channels. The stable query is best-effort so a nightly
+          # publish never fails just because `latest` cannot be read.
+          stable_latest="$(npm view cloudroom-npx@latest version 2>/dev/null || true)"
+          nightly_version="$(npm view cloudroom-npx@nightly version 2>/dev/null || true)"
+          if [ -z "$stable_latest" ]; then
+            stable_latest="unavailable"
+          fi
+          if [ -z "$nightly_version" ]; then
+            nightly_version="unavailable"
+          fi
+          if [ "$NPM_TAG" = "latest" ]; then
+            stable_latest="$VERSION"
+          elif [ "$NPM_TAG" = "nightly" ]; then
+            nightly_version="$VERSION"
+          fi
           {
             echo "## cloudroom-npx release"
             echo
@@ -354,6 +412,9 @@ jobs:
             echo "- npm tag: \`$NPM_TAG\`"
             echo "- commit: \`$GITHUB_SHA\`"
             echo "- tarball: \`$TARBALL_NAME\`"
+            echo ""
+            echo "- stable latest: \`${stable_latest}\`"
+            echo "- nightly: \`${nightly_version}\`"
           } >> "$GITHUB_STEP_SUMMARY"
 
   verify-publish:
@@ -393,3 +454,34 @@ jobs:
           cat /tmp/verify-tag.err || true
           echo "::error::Timed out after 40 minutes waiting for cloudroom-npx@${VERSION} to appear on npm tag ${NPM_TAG}."
           exit 1
+
+      - name: Summarize both channels
+        env:
+          VERSION: ${{ needs.publish.outputs.version }}
+          NPM_TAG: ${{ env.RELEASE_NPM_TAG }}
+        run: |
+          set -euo pipefail
+          # Best-effort channel visibility: a missing stable query must not fail
+          # a successful nightly publish (and vice versa).
+          stable_latest="$(npm view cloudroom-npx@latest version 2>/dev/null || echo "unavailable")"
+          nightly_version="$(npm view cloudroom-npx@nightly version 2>/dev/null || echo "unavailable")"
+          if [ -z "$stable_latest" ]; then
+            stable_latest="unavailable"
+          fi
+          if [ -z "$nightly_version" ]; then
+            nightly_version="unavailable"
+          fi
+          if [ "$NPM_TAG" = "latest" ]; then
+            stable_latest="$VERSION"
+          elif [ "$NPM_TAG" = "nightly" ]; then
+            nightly_version="$VERSION"
+          fi
+          {
+            echo "## cloudroom-npx verify summary"
+            echo
+            echo "- commit: \`$GITHUB_SHA\`"
+            echo "- published npm tag: \`$NPM_TAG\`"
+            echo ""
+            echo "- stable latest: \`${stable_latest}\`"
+            echo "- nightly: \`${nightly_version}\`"
+          } >> "$GITHUB_STEP_SUMMARY"
