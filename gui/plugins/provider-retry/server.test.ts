@@ -4,13 +4,14 @@ import {
   makeQueueEntry,
   makeTurnFailedEvent,
   type CreateFakePluginHostOptions,
-} from "@get-bb/plugin-sdk/testing";
-import type { PluginTurnFailedEvent } from "@get-bb/plugin-sdk";
+} from "@cloudroom/plugin-sdk/testing";
+import type { PluginTurnFailedEvent } from "@cloudroom/plugin-sdk";
 import plugin from "./server.js";
 import {
   MAX_RETRY_ATTEMPTS,
   OVERLOAD_RETRY_BASE_MS,
   RESET_BUFFER_MS,
+  RESET_GRACE_MS,
   RESET_JITTER_MS,
   decideRetry,
 } from "./src/retry-policy.js";
@@ -179,28 +180,35 @@ describe("provider retry policy", () => {
     );
   });
 
-  it("never schedules a retry in the past when the reset has already passed", () => {
-    const decision = decideRetry({
-      failure: failure({
-        rateLimits: rateLimits({
-          windows: [
-            {
-              providerKey: "primary",
-              label: "Current session",
-              status: "blocked",
-              resetsAtMs: NOW_MS - 60_000,
-            },
-          ],
+  it("retries a reset that just passed, and declines one long past", () => {
+    // A provider a little late to reset heals on a retry; one repeating a
+    // stale reset would be retried every 15 s until the attempt cap (#2678).
+    const passed = (agoMs: number) =>
+      decideRetry({
+        failure: failure({
+          rateLimits: rateLimits({
+            windows: [
+              {
+                providerKey: "primary",
+                label: "Current session",
+                status: "blocked",
+                resetsAtMs: NOW_MS - agoMs,
+              },
+            ],
+          }),
         }),
-      }),
-      maximumWaitMs: null,
-      now: NOW_MS,
-      random: 0,
-    });
-    expect(decision).toEqual({
+        maximumWaitMs: null,
+        now: NOW_MS,
+        random: 0,
+      });
+    expect(passed(60_000)).toEqual({
       kind: "retry",
       sendAt: NOW_MS + RESET_BUFFER_MS,
       reason: "Rate limited",
+    });
+    expect(passed(RESET_GRACE_MS)).toEqual({
+      kind: "decline",
+      reason: "reset-passed",
     });
   });
 
@@ -503,7 +511,12 @@ describe("provider retry plugin", () => {
   });
 
   it("reports pending retries from the queue rather than private state", async () => {
-    const host = createHost([queuedRetry()]);
+    // A failed row is skipped by core's due sweep, so status must say why it
+    // is still listed past its time rather than "retrying" a past instant.
+    const host = createHost([
+      queuedRetry(),
+      queuedRetry({ id: "queued_2", sendAt: NOW_MS, failureReason: "offline" }),
+    ]);
     await plugin(host.bb);
 
     const status = await host.harness.runCli(["status", THREAD_ID, "--json"]);
@@ -514,9 +527,23 @@ describe("provider retry plugin", () => {
           id: "queued_1",
           threadId: THREAD_ID,
           sendAt: RESET_AT_MS + RESET_BUFFER_MS,
+          failureReason: null,
+        },
+        {
+          id: "queued_2",
+          threadId: THREAD_ID,
+          sendAt: NOW_MS,
+          failureReason: "offline",
         },
       ],
     });
+    const text = await host.harness.runCli(["status", THREAD_ID]);
+    // The hint names the failed row itself: `provider-retry retry` would pick
+    // the thread's first retry, which is queued_1 here.
+    expect(text.stdout).toBe(
+      `${THREAD_ID}\tqueued_1\tretrying ${new Date(RESET_AT_MS + RESET_BUFFER_MS).toISOString()}\n` +
+        `${THREAD_ID}\tqueued_2\tfailed, \`room-cli thread queue send ${THREAD_ID} queued_2\` sends it again: offline\n`,
+    );
     // Scoped to the thread the user asked about; a retry is identified by its
     // payload, not by a wait this plugin owns.
     expect(
@@ -554,6 +581,30 @@ describe("provider retry plugin", () => {
     const cancelled = await host.harness.runCli(["cancel", THREAD_ID]);
     expect(cancelled.exitCode).toBe(1);
     expect(host.deleted).toEqual([]);
+    await host.harness.dispose();
+  });
+
+  it("ignores Cloud plan-limit failures handled by Core's own resume loop", async () => {
+    const host = createHost();
+    await plugin(host.bb);
+
+    await host.harness.behavior.emitThreadEvent("turn.failed", {
+      threadId: THREAD_ID,
+      requestId: "cloud-plan-limit",
+      turnId: null,
+      errorInfo: {
+        category: "rate-limit",
+        providerCode: "cloud_plan_limit",
+        httpStatusCode: null,
+      },
+      inputAccepted: false,
+      rateLimits: null,
+      attemptNumber: 1,
+      interruptionReason: null,
+      turnStartedBeforeBoot: false,
+    });
+
+    expect(host.retries).toEqual([]);
     await host.harness.dispose();
   });
 });

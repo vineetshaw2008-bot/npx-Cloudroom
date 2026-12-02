@@ -1,7 +1,7 @@
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { PromptInput } from "@get-bb/plugin-sdk/provider-bridge";
+import type { PromptInput } from "@cloudroom/plugin-sdk/provider-bridge";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { expandClaudeSkillInput } from "../skill-input.js";
 import type { SdkSessionOptions } from "../sdk-session.js";
@@ -63,6 +63,31 @@ describe("selected Claude skills", () => {
       env,
     } as SdkSessionOptions);
     expect((output[0] as { text: string }).text).toContain("Do plain for it.");
+  });
+
+  it("loads the user copy when a project tag from another project or environment has no copy here", async () => {
+    const resource = {
+      kind: "command",
+      source: "skill",
+      name: "plain",
+      origin: "project",
+    };
+    const input = [
+      {
+        type: "text",
+        text: "/plain it",
+        mentions: [{ start: 0, end: 6, resource }],
+      } as PromptInput,
+    ];
+    const output = await expandClaudeSkillInput(input, options);
+    expect((output[0] as { text: string }).text).toContain("Do plain for it.");
+    const project = join(home, "project", ".claude", "skills", "plain");
+    mkdirSync(project, { recursive: true });
+    writeFileSync(join(project, "SKILL.md"), "Project plain for $ARGUMENTS.\n");
+    const own = await expandClaudeSkillInput(input, options);
+    expect((own[0] as { text: string }).text).toContain(
+      "Project plain for it.",
+    );
   });
 
   it("loads plain skills and refuses settings skills later in the message", async () => {

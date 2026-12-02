@@ -39,6 +39,8 @@ export const cloudroomStatusSchema = z.object({
   cloudQueue: z.object({ position: z.number(), total: z.number(), regionBlocked: z.boolean() }).nullable().default(null),
   /** Non-null when Metal capacity is temporarily reserved for higher plans and this tier waits (ADR 20261124-103714). */
   cloudCapacity: z.enum(["paid", "priority"]).nullable().default(null),
+  /** Free's Cloud is used up (credits or its 10 threads a month) until `resetsAt`: the new-thread screen warns first. */
+  cloudLimit: z.object({ kind: z.enum(["credits", "threads"]), resetsAt: z.string().nullable() }).nullable().catch(null).default(null),
   cloudPaused: z.boolean().default(false),
   usedCloud: z.boolean().default(true),
   lastCloudAt: z.number().nullable().optional(),
@@ -207,6 +209,7 @@ export function useCloudroomConnection(enabled = true) {
 const macAgentsResponseSchema = z.object({
   agents: z.array(z.string()),
   installed: z.array(z.string()).default([]),
+  warnings: z.record(z.string(), z.string()).default({}),
 });
 
 function useMacAgentsQuery(enabled = true) {
@@ -228,6 +231,11 @@ export function useMacAgents(enabled = true) {
 export function useInstalledMacAgents(enabled = true) {
   const query = useMacAgentsQuery(enabled);
   return { ...query, data: query.data?.installed };
+}
+
+export function useMacAgentWarnings(enabled = true) {
+  const query = useMacAgentsQuery(enabled);
+  return { ...query, data: query.data?.warnings };
 }
 
 const desktopUpdateSchema = z.object({ version: z.string(), installAt: z.number().nullable(), installing: z.boolean() }).nullable();
@@ -529,18 +537,46 @@ export function useRetryCloudStart(threadId: string) {
   });
 }
 
-export async function cloudroomRequestId(key: string, input: unknown): Promise<string> {
+const inFlightCloudroomRequestIds = new Set<string>();
+
+async function resolveCloudroomRequestId(
+  key: string,
+  input: unknown,
+  trackInFlight: boolean,
+): Promise<{ requestId: string; entry: { key: string; value: string }; release: () => void }> {
   const bytes = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(JSON.stringify(input)));
   const fingerprint = Array.from(new Uint8Array(bytes), (byte) => byte.toString(16).padStart(2, "0")).join("");
   const storageKey = `cloudroom-request:${key}`;
   const previous = localStorage.getItem(storageKey)?.split(":");
-  if (previous?.[0] === fingerprint && previous[1]) return previous[1];
-  const id = crypto.randomUUID();
-  localStorage.setItem(storageKey, `${fingerprint}:${id}`);
-  return id;
+  const reusable = previous?.[0] === fingerprint && previous[1] && !inFlightCloudroomRequestIds.has(previous[1]);
+  const requestId = reusable ? previous[1] : crypto.randomUUID();
+  const value = `${fingerprint}:${requestId}`;
+  if (!reusable) localStorage.setItem(storageKey, value);
+  if (trackInFlight) inFlightCloudroomRequestIds.add(requestId);
+  return {
+    requestId,
+    entry: { key: storageKey, value },
+    release: () => {
+      inFlightCloudroomRequestIds.delete(requestId);
+    },
+  };
+}
+
+export function createCloudroomRequestId(
+  key: string,
+  input: unknown,
+): Promise<{ requestId: string; entry: { key: string; value: string }; release: () => void }> {
+  return resolveCloudroomRequestId(key, input, true);
+}
+
+export async function cloudroomRequestId(key: string, input: unknown): Promise<string> {
+  return (await resolveCloudroomRequestId(key, input, false)).requestId;
 }
 
 export function clearCloudroomRequestId(key: string, expectedId?: string): void {
   const storageKey = `cloudroom-request:${key}`;
-  if (!expectedId || localStorage.getItem(storageKey)?.split(":")[1] === expectedId) localStorage.removeItem(storageKey);
+  const storedId = localStorage.getItem(storageKey)?.split(":")[1];
+  if (expectedId) inFlightCloudroomRequestIds.delete(expectedId);
+  else if (storedId) inFlightCloudroomRequestIds.delete(storedId);
+  if (!expectedId || storedId === expectedId) localStorage.removeItem(storageKey);
 }

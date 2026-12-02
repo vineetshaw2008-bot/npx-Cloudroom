@@ -8,6 +8,7 @@ import {
 } from "react";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import type { TimelineNonOperationSystemRow } from "@cloudroom/server-contract";
+import { ANTIGRAVITY_QUOTA_USED_UP } from "@cloudroom/thread-view";
 import { Button } from "@cloudroom/shared-ui/button";
 import { Icon } from "@cloudroom/shared-ui/icon";
 import {
@@ -32,6 +33,7 @@ import {
   restartProviderModels,
   useProviderCliFix,
 } from "@/components/pickers/ModelUnavailable";
+import { ModelReasoningPicker } from "@/components/pickers/ModelReasoningPicker";
 import {
   CLOUDROOM_AGENT_ID,
   usePlanLimitAgents,
@@ -111,7 +113,10 @@ export function PlanLimitRow({
     cloudroomAgentMissing,
   );
   const [setup, setSetup] = useState<"running" | "failed" | null>(null);
-  const accounts = usePlanLimitAccounts(thread?.providerId ?? "");
+  const accounts = usePlanLimitAccounts(
+    thread?.providerId ?? "",
+    thread?.executionTarget !== "cloud",
+  );
   const queryClient = useQueryClient();
   const [busy, setBusy] = useState<string | null>(null);
   const [showDetail, setShowDetail] = useState(false);
@@ -369,39 +374,13 @@ export function PlanLimitRow({
             </SplitButton>
           ) : null}
           {primary ? (
-            <SplitButton
-              logo={primary}
-              label={`Continue with ${primary.name}`}
-              onClick={() => switchTo(primary)}
-              menuLabel="Continue with"
-              moreLabel="Other agents"
-            >
-              {agents.map((agent) => (
-                <MenuRow
-                  key={agent.providerId}
-                  logo={agent}
-                  label={agent.name}
-                  detail={
-                    agent.resetsAt === null
-                      ? agent.modelLabel
-                      : (formatUsageReset(agent.resetsAt) ?? "At its limit")
-                  }
-                  disabled={agent.resetsAt !== null}
-                  onSelect={() => switchTo(agent)}
-                />
-              ))}
-              {self ? (
-                <>
-                  <DropdownMenuSeparator />
-                  <MenuRow
-                    logo={self}
-                    label={name}
-                    detail={refusal ? "Refused" : (reset ?? "At its limit")}
-                    disabled
-                  />
-                </>
-              ) : null}
-            </SplitButton>
+            <ContinuePicker
+              key={primary.providerId}
+              primary={primary}
+              agents={agents.filter((agent) => agent.resetsAt === null)}
+              environmentId={environmentId}
+              onPick={switchTo}
+            />
           ) : null}
           {offersAgent ? (
             <Button
@@ -764,7 +743,12 @@ function pastLimitProvider(
   }
   if (/^Cursor's plan limit\b/u.test(text)) return "acp-cursor";
   if (/^Pi's plan limit\b/u.test(text)) return "pi";
-  if (/^Individual quota reached\b/iu.test(text)) return "acp-antigravity";
+  if (
+    /^(?:Individual|Third-party) quota reached\b/iu.test(text) ||
+    text.startsWith(ANTIGRAVITY_QUOTA_USED_UP)
+  ) {
+    return "acp-antigravity";
+  }
   return fallback ?? null;
 }
 
@@ -861,6 +845,61 @@ function SplitButton({
         </DropdownMenuContent>
       </DropdownMenu>
     </div>
+  );
+}
+
+/** "Continue with <agent>" opens the composer's model picker on that agent: every other agent is a tab, each on its
+ *  matching model, and picking a model switches the thread. */
+function ContinuePicker({
+  primary,
+  agents,
+  environmentId,
+  onPick,
+}: {
+  primary: PlanLimitAgent;
+  agents: PlanLimitAgent[];
+  environmentId: string | null;
+  onPick: (agent: PlanLimitAgent) => void;
+}) {
+  const [providerId, setProviderId] = useState(primary.providerId);
+  const agent =
+    agents.find((candidate) => candidate.providerId === providerId) ?? primary;
+  return (
+    <ModelReasoningPicker
+      customTrigger={
+        <Button type="button" size="sm" variant="outline">
+          <LogoIcon logo={primary} className="size-3.5" />
+          Continue with {primary.name}
+          <Icon name="ChevronDown" className="size-3.5" aria-hidden />
+        </Button>
+      }
+      providerOptions={agents.map((option) => ({
+        value: option.providerId,
+        label: option.name,
+        icon: option.icon,
+      }))}
+      providerRouting={environmentId ? { environmentId } : {}}
+      selectedProviderId={agent.providerId}
+      onSelectedProviderChange={setProviderId}
+      hasMultipleProviders={agents.length > 1}
+      modelValue={agent.model}
+      modelOptions={agent.models.map((choice) => ({
+        value: choice.model,
+        label: choice.modelLabel,
+      }))}
+      onModelChange={(model) => {
+        const choice = agent.models.find((option) => option.model === model);
+        if (choice) onPick({ ...agent, ...choice });
+      }}
+      reasoningValue={agent.reasoningLevel}
+      reasoningOptions={[]}
+      onReasoningChange={() => {}}
+      serviceTier={undefined}
+      onServiceTierChange={() => {}}
+      showServiceTiers={false}
+      commandShortcutsEnabled={false}
+      modal={false}
+    />
   );
 }
 

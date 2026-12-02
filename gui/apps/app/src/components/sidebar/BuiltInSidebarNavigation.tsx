@@ -13,7 +13,12 @@ import {
   ProjectListSearchThreadsAction,
 } from "./ProjectList";
 import { DEFAULT_BUILT_IN_SIDEBAR_NAVIGATION_ORDER } from "@/components/plugin/pluginNavSidebarOrder";
-import { getPluginsRoutePath, getSkillsRoutePath } from "@/lib/route-paths";
+import {
+  getPluginsRoutePath,
+  getSkillsRoutePath,
+  isPluginsRoutePath,
+  isSkillsRoutePath,
+} from "@/lib/route-paths";
 
 export type BuiltInSidebarNavigationProps = ComponentProps<
   typeof ProjectListNewThreadAction
@@ -43,7 +48,7 @@ export function BuiltInSidebarNavigation({
   const builtInEntries: BuiltInSidebarNavEntry[] = [
     {
       kind: "built-in",
-      pluginId: "__bb__",
+      pluginId: "__room__",
       id: "new-thread",
       title: "New thread",
       icon: <Icon name="MessageSquarePlus" aria-hidden="true" />,
@@ -65,7 +70,7 @@ export function BuiltInSidebarNavigation({
     },
     {
       kind: "built-in",
-      pluginId: "__bb__",
+      pluginId: "__room__",
       id: "search-threads",
       title: "Search threads",
       icon: <Icon name="Search" aria-hidden="true" />,
@@ -80,7 +85,7 @@ export function BuiltInSidebarNavigation({
     },
     {
       kind: "built-in",
-      pluginId: "__bb__",
+      pluginId: "__room__",
       id: "extensions",
       title: "Plugins",
       icon: <Icon name="Plug02" aria-hidden="true" />,
@@ -89,6 +94,7 @@ export function BuiltInSidebarNavigation({
           icon="Plug02"
           title="Plugins"
           routePath={pluginsRoutePath}
+          isRouteActive={isPluginsRoutePath}
           onNavigate={onNavigate}
         />
       ),
@@ -99,7 +105,7 @@ export function BuiltInSidebarNavigation({
     },
     {
       kind: "built-in",
-      pluginId: "__bb__",
+      pluginId: "__room__",
       id: "skills",
       title: "Skills",
       icon: <Icon name="Zap" aria-hidden="true" />,
@@ -108,6 +114,7 @@ export function BuiltInSidebarNavigation({
           icon="Zap"
           title="Skills"
           routePath={skillsRoutePath}
+          isRouteActive={isSkillsRoutePath}
           onNavigate={onNavigate}
         />
       ),

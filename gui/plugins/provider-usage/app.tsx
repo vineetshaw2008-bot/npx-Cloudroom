@@ -14,8 +14,9 @@ import {
   experimental_useSidebarThreads,
   type ExperimentalSidebarFooterDisclosureProps,
   UrlLink,
-  useBbContext,
-} from "@get-bb/plugin-sdk/app";
+  useRoomContext,
+  useRealtime,
+} from "@cloudroom/plugin-sdk/app";
 import { Icon } from "@cloudroom/shared-ui/icon";
 import { Button } from "@cloudroom/shared-ui/button";
 import {
@@ -1150,7 +1151,7 @@ function ProviderUsageStatus(props: ExperimentalSidebarFooterDisclosureProps) {
     getStoreSnapshot,
     getStoreSnapshot,
   );
-  const { threadId } = useBbContext();
+  const { threadId } = useRoomContext();
   const sidebarThreads = experimental_useSidebarThreads();
   const threadMachineId = useMemo(
     () =>
@@ -1159,6 +1160,18 @@ function ProviderUsageStatus(props: ExperimentalSidebarFooterDisclosureProps) {
     [sidebarThreads.threads, threadId],
   );
   const [plan, reloadPlan] = usePlanSummary();
+  useRealtime(
+    "usage-updated",
+    useCallback(() => {
+      const machines = storeSnapshot.data?.machines ?? [];
+      const active = selectUsageMachine(machines, lastMachineId, threadMachineId);
+      void refreshUsage({
+        force: false,
+        machineIds: active ? [active.id] : null,
+        maxAgeMs: 24 * 60 * 60_000,
+      });
+    }, [threadMachineId]),
+  );
   return (
     <ProviderUsageStatusContent
       {...props}

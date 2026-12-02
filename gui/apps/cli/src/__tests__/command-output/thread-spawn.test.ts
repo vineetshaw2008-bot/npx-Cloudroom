@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import * as domain from "@cloudroom/domain";
+import { requestThreadId } from "@cloudroom/config/spawn-request";
 import {
   setupCommandOutputTestEnvironment,
   collectLogLines,
@@ -569,6 +570,142 @@ describe("room-cli thread spawn command output", () => {
       ([args]) => (args as { json: { requestId: string } }).json.requestId,
     );
     expect(second).toBe(first);
+    expect(post).toHaveBeenCalledTimes(2);
+  });
+
+  it("room-cli thread spawn reruns a create refused while its machine was not connected, a bounded number of times (#2733)", async () => {
+    const refusal = {
+      code: "host_unavailable",
+      message:
+        "Windows PC is not connected (its daemon is reconnecting). Nothing was sent to it (step: thread create), so it is safe to retry once it reconnects.",
+      retryable: true,
+    };
+    const post = vi.fn(
+      async () =>
+        new Response(JSON.stringify(refusal), {
+          status: 502,
+          headers: { "content-type": "application/json" },
+        }),
+    );
+    stubServerApi({ "v1.threads.$post": post });
+    vi.useFakeTimers();
+
+    const command = expect(
+      runCommand(
+        ["thread", "spawn", "--project", "proj-1", "--prompt", "hello"],
+        register,
+      ),
+    ).rejects.toThrow("process.exit:1");
+    await vi.advanceTimersByTimeAsync(10_000);
+    await command;
+    vi.useRealTimers();
+
+    const ids = post.mock.calls.map(
+      (call) =>
+        (call as unknown as [{ json: { requestId: string } }])[0].json
+          .requestId,
+    );
+    expect(ids).toHaveLength(3);
+    expect(new Set(ids).size).toBe(1);
+    expect(collectLogLines(vi.mocked(console.error))).toContain(
+      `HTTP 502: ${refusal.message} Retrying the spawn in 5 seconds.`,
+    );
+
+    // A fork snapshots its source before the host check, so it isn't rerun.
+    await expect(
+      runCommand(
+        [
+          "thread",
+          "spawn",
+          "--project",
+          "proj-1",
+          "--prompt",
+          "hello",
+          "--origin-kind",
+          "fork",
+          "--source-thread",
+          "thread-source",
+        ],
+        register,
+      ),
+    ).rejects.toThrow("process.exit:1");
+    expect(post).toHaveBeenCalledTimes(4);
+  });
+
+  it("room-cli thread spawn reports the thread a relay 504 hid instead of spawning again (#2446)", async () => {
+    const post = vi.fn(
+      async () =>
+        new Response("cloudroom: timed out waiting for the tunnel client\n", {
+          status: 504,
+        }),
+    );
+    // Still being created at the first read: it is read again, never spawned again.
+    let reads = 0;
+    const get = vi.fn(async ({ param }: { param: { id: string } }) =>
+      fixtures.makeThread({
+        id: param.id,
+        projectId: "proj-1",
+        providerId: "codex",
+        status: reads++ === 0 ? "pending" : "starting",
+      }),
+    );
+    stubServerApi({ "v1.threads.$post": post, "v1.threads.:id.$get": get });
+    // The "still pending" notice comes right before the next read is timed.
+    const noticed = new Promise<void>((resolve) =>
+      vi.mocked(console.error).mockImplementation(() => resolve()),
+    );
+    vi.useFakeTimers();
+
+    const command = runCommand(
+      ["thread", "spawn", "--project", "proj-1", "--prompt", "hello"],
+      register,
+    );
+    await noticed;
+    await vi.advanceTimersByTimeAsync(3_000);
+    await command;
+    vi.useRealTimers();
+
+    const { requestId } = (
+      post.mock.calls[0] as unknown as [{ json: { requestId: string } }]
+    )[0].json;
+    const id = requestThreadId("proj-1", requestId);
+    expect(post).toHaveBeenCalledTimes(1);
+    expect(get).toHaveBeenCalledTimes(2);
+    expect(get.mock.calls[0]?.[0].param.id).toBe(id);
+    expect(collectLogLines(vi.mocked(console.log))).toContain(
+      `Thread spawned: ${id}`,
+    );
+  });
+
+  it("room-cli thread spawn with --request-id retries a relay 504 instead of reading an older thread (#2446)", async () => {
+    const post = vi
+      .fn()
+      .mockResolvedValueOnce(
+        new Response("cloudroom: timed out waiting for the tunnel client\n", {
+          status: 504,
+        }),
+      )
+      .mockResolvedValueOnce(
+        fixtures.makeThread({ id: "thread-1", projectId: "proj-1", providerId: "codex" }),
+      );
+    const get = vi.fn();
+    stubServerApi({ "v1.threads.$post": post, "v1.threads.:id.$get": get });
+
+    await runCommand(
+      [
+        "thread",
+        "spawn",
+        "--project",
+        "proj-1",
+        "--prompt",
+        "hello",
+        "--request-id",
+        "reused-id",
+      ],
+      register,
+    );
+
+    expect(get).not.toHaveBeenCalled();
     expect(post).toHaveBeenCalledTimes(2);
   });
 
@@ -1197,6 +1334,51 @@ describe("room-cli thread spawn command output", () => {
     );
     expect(post).not.toHaveBeenCalled();
   });
+
+  it.each([
+    ["sandbox", "Runs in its own Cloud sandbox."],
+    [
+      "vm",
+      "Runs on the user's own Core server, which all their Cloud threads share. It has no virtual desktop. Sudo works only if that server allows it.",
+    ],
+  ] as const)(
+    "room-cli thread spawn --machine cloud says where a %s child runs (#3106)",
+    async (cloudDestination, line) => {
+      const thread = {
+        ...fixtures.makeThread({
+          id: "thread-cloud",
+          projectId: "proj-1",
+          providerId: "claude-code",
+        }),
+        executionTarget: "cloud" as const,
+        cloudDestination,
+      };
+      stubServerApi({ "v1.threads.$post": vi.fn(async () => thread) });
+
+      await runCommand(
+        [
+          "thread",
+          "spawn",
+          "--project",
+          "proj-1",
+          "--machine",
+          "cloud",
+          "--provider",
+          "claude-code",
+          "--model",
+          "claude-fable-5-1",
+          "--prompt",
+          "hello",
+        ],
+        register,
+      );
+
+      expect(collectLogLines(vi.mocked(console.log)).slice(0, 2)).toEqual([
+        "Thread spawned: thread-cloud",
+        line,
+      ]);
+    },
+  );
 
   describe("--environment-provider", () => {
     const providers = [

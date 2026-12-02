@@ -1,9 +1,10 @@
 import type { ComponentPropsWithoutRef, ReactNode } from "react";
 import ReactMarkdown, {
   type Components,
+  type Options,
   type UrlTransform,
 } from "react-markdown";
-import remarkGfm from "remark-gfm";
+import remarkGfm from "@/components/ui/markdown-gfm";
 
 const ALLOWED_ELEMENTS = [
   "a",
@@ -27,7 +28,9 @@ const ALLOWED_ELEMENTS = [
   "ul",
 ];
 
-const REMARK_PLUGINS = [remarkGfm];
+const REMARK_PLUGINS: Options["remarkPlugins"] = [
+  [remarkGfm, { singleTilde: false }],
+];
 
 function httpsOnly(url: string): string | null {
   try {

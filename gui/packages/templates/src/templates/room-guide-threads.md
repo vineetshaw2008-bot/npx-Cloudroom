@@ -287,6 +287,7 @@ Messaging:
     idle, working, or blocked to the pane and registers itself as the resume command.
 
   room-cli thread tell <id> [message]            Send a follow-up message
+    --parent                               Send to this thread's saved parent instead of <id>: tell --parent TEXT
     --message-file <path>                  Read the message from a UTF-8 file, or - for stdin; use it for long messages
     --mode <mode>                          Message mode: steer, queue, or auto; default: Local steer, Cloud queue
     --model <model>                        Model override for this turn
@@ -322,6 +323,9 @@ Messaging:
   Code and Codex threads). Plain "/plan ..." text is not recognized; it reaches
   the provider as literal text. Approve or deny the proposed plan with
   `room-cli thread interactions`; `room-cli thread cancel-plan` leaves Plan mode early.
+  Codex stays in Plan mode across messages, even after a Stop, until
+  `room-cli thread cancel-plan` (Exit plan mode); then send a normal message to
+  approve and implement.
   SDK callers build the same input with
   `createBuiltinPlanCommandTextInput(text)` from `@cloudroom/sdk` and pass it as
   `input` to `threads.spawn` or `threads.send`.

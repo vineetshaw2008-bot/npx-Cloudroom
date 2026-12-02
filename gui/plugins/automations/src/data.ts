@@ -1,4 +1,9 @@
 import type Database from "better-sqlite3";
+import {
+  cloudLoginName,
+  type CloudLoginProvider,
+} from "@cloudroom/domain/cloud-login";
+import { signInMark, waitsForSignIn } from "../lib/paused.js";
 import { createAutomationId, createAutomationRunId } from "./ids.js";
 import { computeNextScheduledTime } from "./schedule-helpers.js";
 import {
@@ -45,14 +50,17 @@ export const AUTOMATION_RETRY_DELAYS_MS = [60_000, 15 * 60_000] as const;
 /** A run's error starts with this when its provider refused the work, say OpenAI's cybersecurity filter (run.ts). It
  *  fails the run, but never counts toward a pause: its retry runs on the other provider (ADR 20261119-091500). */
 export const REFUSED = "Refused: ";
-/** A script run's error starts with this when its room-cli got no answer from Cloudroom (script-runner.ts). It counts
- *  and retries as any failure, but a cron loop stays on while a paused loop would still try again (#2656). */
+/** A script run's error starts with this when its room-cli got no answer from Cloudroom (script-runner.ts), and an
+ *  agent run's when its machine didn't answer in time (run.ts, #2965). It counts and retries as any failure, but a cron
+ *  loop stays on while a paused loop would still try again (#2656). */
 export const UNAVAILABLE = "Cloudroom unavailable: ";
 // A paused loop tries again on its own (ADR 20261103-235500), like Cloud loops: 1 hour, 6 hours, then daily, until 10
 // failures in a row. Each try that fails adds one, so the count says how far along it is.
 const PAUSE_RETRY_MS = [60 * 60_000, 6 * 60 * 60_000, 24 * 60 * 60_000];
 const STOP_RETRYING = 10;
 const PAUSE_MARK = "%(loop paused after % consecutive failures)";
+// A loop waiting for sign-in keeps its mark through other runs' ends, like an archive-paused one.
+const SIGN_IN_LIKE = `%${signInMark("%")}`;
 
 export interface AutomationRow {
   id: string;
@@ -278,10 +286,9 @@ export function retryPausedAutomations(db: Db, now: number): string[] {
          next_run_at = CASE WHEN trigger_type = 'webhook' THEN NULL ELSE @now END,
          last_error = NULL,
          updated_at = @now
-       WHERE consecutive_failures < @stop AND (
-         (enabled = 0 AND last_error LIKE @mark
+       WHERE (enabled = 0 AND last_error LIKE @mark AND consecutive_failures < @stop
            AND (next_run_at <= @now OR (next_run_at IS NULL AND updated_at >= @since)))
-         OR (enabled = 1 AND last_error LIKE @unavailable AND consecutive_failures >= @max AND next_run_at <= @now))
+         OR (enabled = 1 AND last_error LIKE @unavailable AND consecutive_failures >= @max AND next_run_at <= @now)
        RETURNING project_id AS projectId`,
     )
     .all({
@@ -856,13 +863,12 @@ function recordAutomationFailure(
   const consecutiveFailures =
     automation.consecutiveFailures + (args.error.startsWith(REFUSED) ? 0 : 1);
   const pauseRetryAt = pausedRetryAt(consecutiveFailures, args.now);
-  // Our outage on a cron loop: where a pause would come, it stays on and waits as long as the pause would (ADR 0337).
-  // Webhook and once loops pause as before: their retries could replay a batch every minute.
+  // Our outage on a cron loop: where a pause would come, it stays on and waits as long as the pause would (ADR 0337),
+  // past 10 failures too, daily (#2965). Webhook and once loops pause as before: their retries could replay a batch.
   const held =
     args.error.startsWith(UNAVAILABLE) &&
     automation.triggerType === "schedule" &&
-    consecutiveFailures >= AUTOMATION_MAX_CONSECUTIVE_FAILURES &&
-    pauseRetryAt !== null;
+    consecutiveFailures >= AUTOMATION_MAX_CONSECUTIVE_FAILURES;
   // Turned off by hand while this run went on, it stays off: no pause mark, so it never tries again on its own.
   const paused =
     automation.enabled &&
@@ -872,7 +878,7 @@ function recordAutomationFailure(
     !automation.enabled || paused
       ? null
       : held
-        ? pauseRetryAt
+        ? (pauseRetryAt ?? args.now + PAUSE_RETRY_MS.at(-1)!)
         : args.retrySchedule
           ? args.now + automationRetryDelayMs(consecutiveFailures)
           : null;
@@ -889,12 +895,13 @@ function recordAutomationFailure(
        END,
        consecutive_failures = @consecutiveFailures,
        last_run_status = 'failed',
-       last_error = CASE WHEN enabled = 0 AND last_error = @archivedError THEN last_error ELSE @lastError END,
+       last_error = CASE WHEN enabled = 0 AND (last_error = @archivedError OR last_error LIKE @signIn) THEN last_error ELSE @lastError END,
        updated_at = @now
      WHERE id = @automationId`,
   ).run({
     automationId: args.automationId,
     archivedError: THREAD_ARCHIVED_ERROR,
+    signIn: SIGN_IN_LIKE,
     paused: boolToInt(paused),
     pausedRetryAt: paused ? pauseRetryAt : null,
     retryAt,
@@ -974,12 +981,13 @@ export function closeAutomationRun(
              WHEN @threadId IS NOT NULL THEN @threadId
              ELSE last_run_thread_id
            END,
-           last_error = CASE WHEN enabled = 0 AND last_error = @archivedError THEN last_error ELSE NULL END,
+           last_error = CASE WHEN enabled = 0 AND (last_error = @archivedError OR last_error LIKE @signIn) THEN last_error ELSE NULL END,
            updated_at = @now
          WHERE id = @automationId`,
       ).run({
         automationId: existing.automationId,
         archivedError: THREAD_ARCHIVED_ERROR,
+        signIn: SIGN_IN_LIKE,
         status: args.status,
         threadId: args.threadId ?? null,
         keep: args.keepFailureStreak ? 1 : 0,
@@ -990,6 +998,102 @@ export function closeAutomationRun(
     if (!run) return null;
     return { run, automationId: run.automationId };
   })();
+}
+
+/** A repeating loop's run whose own agent couldn't sign in is skipped, never counted: a login can't fix itself in
+ *  minutes (#609). The loop turns off with a mark until a turn of that agent works here (releaseSignInHolds). Turned off
+ *  by hand meanwhile, it stays off. A one-time loop's run fails as any other, as does one on agents that take turns or
+ *  on a fallback agent, so its next run or retry goes to another agent (fallback.ts). */
+export function closeRunForSignIn(
+  db: Db,
+  args: {
+    runId: string;
+    threadId: string;
+    providerId: string;
+    error: string;
+    now: number;
+  },
+): { run: AutomationRunRow; automationId: string } | null {
+  return db.transaction(() => {
+    const run = getAutomationRun(db, args.runId);
+    const before = run && getAutomation(db, run.automationId);
+    const execution =
+      before && parseRepairableAutomationExecution(before.execution);
+    const { runId, threadId, error, now } = args;
+    if (
+      !before ||
+      before.triggerType === "once" ||
+      execution?.mode !== "agent" ||
+      (execution.agents?.length ?? 0) > 1 ||
+      execution.providerId !== args.providerId
+    )
+      return closeAutomationRun(db, {
+        runId,
+        status: "failed",
+        error,
+        threadId,
+        now,
+      });
+    const closed = closeAutomationRun(db, {
+      runId,
+      status: "skipped",
+      skipReason: `sign-in: ${error}`,
+      threadId,
+      keepFailureStreak: true,
+      now,
+    });
+    if (!closed || !(before.enabled || waitsForSignIn(before.lastError)))
+      return closed;
+    const name =
+      cloudLoginName(args.providerId as CloudLoginProvider) ?? args.providerId;
+    db.prepare(
+      `UPDATE automations SET enabled = 0, last_error = @error, updated_at = @now WHERE id = @id`,
+    ).run({
+      id: before.id,
+      error: `Sign in to ${name} again. ${error}${signInMark(args.providerId)}`,
+      now,
+    });
+    noSignInHolds.delete(db);
+    return closed;
+  })();
+}
+
+// Databases known to hold no loop for sign-in, so a turn's end reads nothing (#609). A new hold drops its database.
+const noSignInHolds = new WeakSet<Db>();
+
+/** A Local turn of this agent worked, so its login does: loops waiting for it go on from their next slot, the missed
+ *  one skipped as a paused loop's are. One read, none while nothing waits. Returns the projects whose loops changed. */
+export function releaseSignInHolds(
+  db: Db,
+  providerId: string,
+  now: number,
+): string[] {
+  if (noSignInHolds.has(db)) return [];
+  const holds = db
+    .prepare(
+      `SELECT ${AUTOMATION_COLUMNS} FROM automations WHERE enabled = 0 AND last_error LIKE @signIn`,
+    )
+    .all({ signIn: SIGN_IN_LIKE })
+    .map(requiredAutomationRow);
+  const mark = signInMark(providerId);
+  const rows = holds.filter((row) => row.lastError?.endsWith(mark));
+  if (rows.length === holds.length) noSignInHolds.add(db);
+  for (const row of rows) {
+    const trigger = parseAutomationTrigger(row.triggerConfig);
+    db.prepare(
+      `UPDATE automations SET enabled = @enabled, next_run_at = @next, last_error = NULL, updated_at = @now WHERE id = @id`,
+    ).run({
+      id: row.id,
+      // One edited into a one-time loop while it waited just turns off.
+      enabled: boolToInt(trigger.triggerType !== "once"),
+      next:
+        trigger.triggerType === "schedule"
+          ? computeNextScheduledTime({ ...trigger, now })
+          : null,
+      now,
+    });
+  }
+  return [...new Set(rows.map((row) => row.projectId))];
 }
 
 /** A failed scheduled run whose thread came back and did its work (#1443) counts as succeeded, and its waiting retry
@@ -1037,6 +1141,34 @@ export function recoverFailedRun(db: Db, runId: string, now: number): boolean {
          last_error = NULL, updated_at = @now
        WHERE id = @id`,
     ).run({ id: recoverable.automationId, slot: recoverable.slot, now });
+    return true;
+  })();
+}
+
+/** A skipped agent run whose thread came back and reported, such as a plan limit's that its retry resumed (#2763),
+ *  takes the report's outcome, and so does its loop's last status while it is the newest run. A script run keeps its
+ *  own result: a thread it started reports as that thread's Review item. True when the run changed. */
+export function settleSkippedRun(
+  db: Db,
+  run: AutomationRunRow,
+  status: "succeeded" | "failed",
+): boolean {
+  if (run.runMode !== "agent") return false;
+  return db.transaction(() => {
+    const settled = db
+      .prepare(
+        `UPDATE automation_runs SET status = ?, skip_reason = NULL WHERE id = ? AND status = 'skipped'`,
+      )
+      .run(status, run.id);
+    if (settled.changes !== 1) return false;
+    if (
+      listAutomationRuns(db, { automationId: run.automationId, limit: 1 })[0]
+        ?.id === run.id
+    )
+      db.prepare(`UPDATE automations SET last_run_status = ? WHERE id = ?`).run(
+        status,
+        run.automationId,
+      );
     return true;
   })();
 }
@@ -1192,18 +1324,39 @@ export function countWaitingWakes(db: Db, threadId: string): number {
 }
 
 /** One-time loops whose run succeeded before `before`: timers and reminders that did their job. A failed or
- *  paused one stays, so its reason stays readable. */
+ *  paused one stays, so its reason stays readable, and so does one set to a time after that run (#3004): it hasn't.
+ *  An unreadable trigger stays too, so it can't stop the sweep. */
+const FINISHED_ONCE = `trigger_type = 'once' AND enabled = 0
+  AND last_run_status = 'succeeded' AND last_run_at < @before
+  AND CASE WHEN json_valid(trigger_config) THEN json_extract(trigger_config, '$.runAt') <= last_run_at END`;
+
 export function listFinishedOnceAutomations(
   db: Db,
   before: number,
 ): { projectId: string; automationId: string }[] {
   return db
     .prepare(
-      `SELECT project_id AS projectId, id AS automationId FROM automations
-       WHERE trigger_type = 'once' AND enabled = 0
-         AND last_run_status = 'succeeded' AND last_run_at < ?`,
+      `SELECT project_id AS projectId, id AS automationId FROM automations WHERE ${FINISHED_ONCE}`,
     )
-    .all(before) as { projectId: string; automationId: string }[];
+    .all({ before }) as { projectId: string; automationId: string }[];
+}
+
+/** Deletes one and its rows in one transaction, each statement checking it again: rescheduled since it was listed, it
+ *  stays. True when deleted. */
+export function deleteFinishedOnceAutomation(
+  db: Db,
+  args: { automationId: string; before: number },
+): boolean {
+  const params = { automationId: args.automationId, before: args.before };
+  return db.transaction(() => {
+    for (const table of ["automation_runs", "automation_thread_marks", "automation_review_threads"])
+      db.prepare(
+        `DELETE FROM ${table} WHERE automation_id IN (SELECT id FROM automations WHERE id = @automationId AND ${FINISHED_ONCE})`,
+      ).run(params);
+    return (
+      db.prepare(`DELETE FROM automations WHERE id = @automationId AND ${FINISHED_ONCE}`).run(params).changes === 1
+    );
+  })();
 }
 
 export function listRunningAutomationRuns(db: Db): AutomationRunRow[] {

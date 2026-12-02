@@ -1,8 +1,8 @@
 //! `room-cli status` and `room-cli provider`, as in Local threads (ADR 20261110-235800): what a Cloud agent reads
 //! about its own thread and the agents it can start. Both answer from what this Core already knows.
 use super::{
-    Manager, relay,
-    thread::{Failure, agent, caller, fail, session_failure},
+    Manager,
+    thread::{Failure, agent, caller, fail, listed, session_failure},
 };
 use crate::{preview::Peer, runtime};
 use axum::{
@@ -21,6 +21,9 @@ room-cli provider models PROVIDER";
 /// How long `status` waits for the website's list of children in sandboxes of their own before it answers without
 /// them: the thread's own state must come back fast, even while the website is slow (#1977).
 const CHILDREN_WAIT: Duration = Duration::from_secs(5);
+/// How long OpenCode and Antigravity may take to list their models, waiting on another lookup included, before they
+/// answer with their default: well under the CLI's 45 s (#2634).
+const MODELS_WAIT: Duration = Duration::from_secs(35);
 
 /// Served on the agent-only socket, next to the `thread` commands.
 pub(crate) fn agent_routes() -> Router<Arc<Manager>> {
@@ -36,12 +39,11 @@ async fn status(
     ConnectInfo(peer): ConnectInfo<Peer>,
 ) -> Result<Json<Value>, Failure> {
     let id = caller(&m, peer, "status")?;
-    let mut children = m.children(&id, None, false).await;
-    relay::own_children(&m, &id, false, &mut children, CHILDREN_WAIT).await;
-    let mut answer = json!({"thread":m.thread(&id),"childThreads":children["children"]});
+    let mut list = listed(&m, &id, false, CHILDREN_WAIT).await;
+    let mut answer = json!({"thread":list["thread"].take(),"childThreads":list["children"].take()});
     // Children in sandboxes of their own are missing while the website can't be reached.
-    if children["note"].is_string() {
-        answer["note"] = children["note"].take();
+    if list["note"].is_string() {
+        answer["note"] = list["note"].take();
     }
     Ok(Json(answer))
 }
@@ -81,8 +83,8 @@ fn model_format(kind: runtime::Kind) -> &'static str {
     }
 }
 
-/// One agent's models, shaped like the Local `provider models --json`. Codex, Claude Code, Cursor and OpenCode list
-/// theirs; the others answer with their default and how they name models.
+/// One agent's models, shaped like the Local `provider models --json`. Codex, Claude Code, Cursor, OpenCode and
+/// Antigravity list theirs; the others answer with their default and how they name models.
 async fn models(
     State(m): State<Arc<Manager>>,
     ConnectInfo(peer): ConnectInfo<Peer>,
@@ -103,11 +105,23 @@ async fn models(
             | runtime::Kind::Claude
             | runtime::Kind::Cursor
             | runtime::Kind::OpenCode
+            | runtime::Kind::Hermes
+            | runtime::Kind::Antigravity
     ) {
         return Ok(Json(fallback()));
     }
+    // OpenCode, Hermes, and Antigravity still answer as before when their list can't be read; a missing Antigravity login
+    // says so (#2634).
+    let soft = matches!(
+        kind,
+        runtime::Kind::OpenCode | runtime::Kind::Hermes | runtime::Kind::Antigravity
+    );
+    let sign_in = runtime::antigravity::SIGN_IN;
+    if kind == runtime::Kind::Antigravity && runtime::antigravity::needs_login(&m.config) {
+        return Err(fail(StatusCode::CONFLICT, sign_in));
+    }
     if m.storage.blocks() {
-        if kind == runtime::Kind::OpenCode {
+        if soft {
             return Ok(Json(fallback()));
         }
         return Err(fail(
@@ -115,15 +129,37 @@ async fn models(
             "Model lists are unavailable while this sandbox's disk is critically low.",
         ));
     }
-    // A saved list answers at once; the first call asks the agent itself.
-    let models = match m.catalog(kind, true).await {
-        Ok(models) => models,
-        Err(_) if kind == runtime::Kind::OpenCode => return Ok(Json(fallback())),
-        Err(error) => return Err(session_failure(error)),
+    // A saved list answers at once; the first call asks the agent itself. Antigravity's login and models change
+    // under it, so its list uses the timed catalog (and refreshes immediately when its login/model files change).
+    let lookup = async {
+        if kind == runtime::Kind::Antigravity {
+            m.model_catalog(kind).await
+        } else {
+            m.saved_catalog(kind).await
+        }
+    };
+    let found = if soft {
+        tokio::time::timeout(MODELS_WAIT, lookup).await.ok()
+    } else {
+        Some(lookup.await)
+    };
+    let models = match found {
+        Some(Ok(models)) => models,
+        Some(Err(error)) if !soft || error.message() == sign_in => {
+            return Err(session_failure(error));
+        }
+        _ => return Ok(Json(fallback())),
     };
     let mut list: Vec<Value> = Vec::with_capacity(models.len() + 1);
-    if kind == runtime::Kind::OpenCode && !models.iter().any(|model| model.model == "default") {
-        let efforts: Vec<Value> = runtime::OPENCODE_REASONING_LEVELS
+    if matches!(kind, runtime::Kind::OpenCode | runtime::Kind::Hermes)
+        && !models.iter().any(|model| model.model == "default")
+    {
+        let default_levels = if kind == runtime::Kind::Hermes {
+            runtime::HERMES_REASONING_LEVELS
+        } else {
+            runtime::OPENCODE_REASONING_LEVELS
+        };
+        let efforts: Vec<Value> = default_levels
             .iter()
             .map(|level| json!({"reasoningEffort":level}))
             .collect();

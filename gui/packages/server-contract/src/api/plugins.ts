@@ -82,6 +82,8 @@ export const pluginSourceDetailSchema = z.object({
   integrity: z.string().optional(),
   registry: z.string().optional(),
   engines: z.object({
+    room: z.string().optional(),
+    roomPluginSdk: z.string().optional(),
     bb: z.string().optional(),
     bbPluginSdk: z.string().optional(),
   }),
@@ -164,6 +166,9 @@ export const installedPluginSchema = z.object({
   sourceDisplay: z.string(),
   updateState: pluginUpdateStateSchema,
   enabled: z.boolean(),
+  /** When the user last installed, updated, toggled, or reconfigured it. Older servers omit it. */
+  changedAt: z.number().optional(),
+  alwaysEnabled: z.boolean().default(false),
   description: z.string().nullable(),
   name: z.string().nullable(),
   categoryId: pluginCatalogCategoryIdSchema.optional(),
@@ -395,6 +400,7 @@ export const pluginCatalogSearchResultSchema = z.object({
   iconTinted: z.boolean().default(false),
   categoryId: pluginCatalogCategoryIdSchema.optional(),
   category: z.string().optional(),
+  tags: z.array(z.string()).default([]),
   screenshots: z.array(z.string()).default([]),
   overview: z.string().optional(),
   collections: z.array(pluginCatalogCollectionMembershipSchema).default([]),

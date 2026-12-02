@@ -2,7 +2,7 @@ import { getAppSettings, getHost, hosts } from "@cloudroom/db";
 import { eq } from "drizzle-orm";
 import { isSecureOrLoopbackUrl } from "@cloudroom/config/loopback";
 import { z } from "zod";
-import type { ServerAccessGrant } from "@get-bb/plugin-sdk";
+import type { ServerAccessGrant } from "@cloudroom/plugin-sdk";
 import type { ServerAccessStatus } from "@cloudroom/server-contract";
 import { decideWithinBox } from "../threads/dispatch-hooks.js";
 import type { WorkSessionDeps } from "../../types.js";
@@ -11,6 +11,7 @@ import {
   listServerAccessProviders,
 } from "../plugins/plugin-server-access-registry.js";
 import { getMachineProvider } from "../plugins/plugin-machine-provider-registry.js";
+import { errorMessage } from "../lib/error-log-fields.js";
 
 type Dependencies = Pick<WorkSessionDeps, "db" | "hub" | "logger">;
 
@@ -51,6 +52,7 @@ const availabilitySchema = z.discriminatedUnion("status", [
 export function insecureMachineUrlAllowed(url: string): boolean {
   return (
     !isSecureOrLoopbackUrl(url) &&
+    process.env.ROOM_ALLOW_INSECURE_SERVER_URL === "1" ||
     process.env.BB_ALLOW_INSECURE_SERVER_URL === "1"
   );
 }
@@ -58,16 +60,16 @@ export function insecureMachineUrlAllowed(url: string): boolean {
 function assertMachineUrl(url: string): void {
   if (
     !isSecureOrLoopbackUrl(url) &&
-    process.env.BB_ALLOW_INSECURE_SERVER_URL !== "1"
+    process.env.ROOM_ALLOW_INSECURE_SERVER_URL !== "1"
   )
     throw new Error(
-      "Use an https:// server URL. Plain HTTP would send machine keys unencrypted; on a network you trust, set BB_ALLOW_INSECURE_SERVER_URL=1 on this server.",
+      "Use an https:// server URL. Plain HTTP would send machine keys unencrypted; on a network you trust, set ROOM_ALLOW_INSECURE_SERVER_URL=1 on this server.",
     );
 }
 
 export function machineServerUrl(deps: Dependencies) {
   const configured = getAppSettings(deps.db).machineServerUrl;
-  const raw = configured ?? process.env.BB_EXTERNAL_URL ?? null;
+  const raw = configured ?? process.env.ROOM_EXTERNAL_URL ?? null;
   const parsed = reachableUrlSchema.safeParse(raw);
   return {
     url: parsed.success ? parsed.data.replace(/\/$/u, "") : null,
@@ -75,7 +77,7 @@ export function machineServerUrl(deps: Dependencies) {
       configured !== null
         ? ("setting" as const)
         : raw !== null
-          ? ("BB_EXTERNAL_URL" as const)
+          ? ("ROOM_EXTERNAL_URL" as const)
           : null,
   };
 }
@@ -244,16 +246,19 @@ async function resolve(
   return grant;
 }
 
+// Removal passes the machine plugin it started with as `owner`, so the key
+// still matches acquisition if that plugin is disabled mid-way (#2930).
 async function release(
   deps: Dependencies,
-  args: { key: string; hostId: string },
+  args: { key: string; hostId: string; owner?: string },
 ) {
   const host = getHost(deps.db, args.hostId);
   if (!host) return;
   const owner =
-    host.machineProviderId === null
+    args.owner ??
+    (host.machineProviderId === null
       ? null
-      : (getMachineProvider(host.machineProviderId)?.pluginId ?? null);
+      : (getMachineProvider(host.machineProviderId)?.pluginId ?? null));
   const acquisitionKey =
     owner !== null && host.launchKey !== null
       ? JSON.stringify([owner, host.launchKey])
@@ -271,13 +276,21 @@ async function release(
         "Server access provider is not installed; skipping release during machine removal",
       );
     } else {
-      await invokeServerAccessProvider(record, () =>
-        record.provider.release({
-          key: acquisitionKey,
-          grantId,
-          hostId: args.hostId,
-        }),
-      );
+      try {
+        await invokeServerAccessProvider(record, () =>
+          record.provider.release({
+            key: acquisitionKey,
+            grantId,
+            hostId: args.hostId,
+          }),
+        );
+      } catch (error) {
+        // The plugin boundary already redacts the cause; name the stage and
+        // provider so the user knows which plugin to fix (#2930).
+        throw new Error(
+          `Couldn't release machine access through "${record.provider.displayName}" (plugin "${record.pluginId}"): ${errorMessage(error)}`,
+        );
+      }
     }
   }
   deps.db

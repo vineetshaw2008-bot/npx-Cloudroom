@@ -9,8 +9,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { BRIDGE_NOTIFICATION_METHODS } from "@cloudroom/provider-bridge-protocol";
-import { experimental_createBridgeJsonRpcTestHarness as createBridgeJsonRpcTestHarness } from "@get-bb/plugin-sdk/provider-bridge/testing";
-import type { BridgeJsonRpcTestHarness } from "@get-bb/plugin-sdk/provider-bridge/testing";
+import { experimental_createBridgeJsonRpcTestHarness as createBridgeJsonRpcTestHarness } from "@cloudroom/plugin-sdk/provider-bridge/testing";
+import type { BridgeJsonRpcTestHarness } from "@cloudroom/plugin-sdk/provider-bridge/testing";
 import { handleLine } from "./bridge.js";
 import {
   FULL_ACCESS_SESSION_OPTIONS,
@@ -307,6 +307,63 @@ it("ends turns Codex ended, so a steer becomes a stale turn", async () => {
   ]);
 }, 30_000);
 
+it("waits for a non-steerable compact turn to finish before returning staleTurn", async () => {
+  stubFakeAppServer({
+    steerRefusalMessage: "cannot steer a compact turn",
+    turns: [
+      [
+        {
+          method: "turn/started",
+          params: {
+            threadId: "x",
+            turn: { id: "turn-compact", status: "inProgress" },
+          },
+        },
+      ],
+    ],
+  });
+  harness = createBridgeJsonRpcTestHarness(handleLine);
+  harness.sendRequest(1, "thread/resume", {
+    threadId: THREAD_ID,
+    providerThreadId: PROVIDER_THREAD_ID,
+    cwd: workspaceDir,
+    instructionMode: "append",
+    options: { ...FULL_ACCESS_SESSION_OPTIONS },
+  });
+  expect((await harness.waitForResponse(1)).error).toBeUndefined();
+  harness.sendRequest(2, "turn/start", {
+    threadId: THREAD_ID,
+    providerThreadId: PROVIDER_THREAD_ID,
+    clientRequestId: "creq_cdxcmpct22",
+    input: [{ type: "text", text: "/compact", mentions: [] }],
+    options: { ...FULL_ACCESS_SESSION_OPTIONS },
+  });
+  expect((await harness.waitForResponse(2)).error).toBeUndefined();
+
+  harness.sendRequest(3, "turn/steer", {
+    threadId: THREAD_ID,
+    providerThreadId: PROVIDER_THREAD_ID,
+    expectedTurnId: "turn-compact",
+    clientRequestId: "creq_cdxcmpct23",
+    input: [{ type: "text", text: "follow-up", mentions: [] }],
+    options: { ...FULL_ACCESS_SESSION_OPTIONS },
+  });
+  expect((await harness.waitForResponse(3)).error).toMatchObject({
+    code: -32001,
+    data: { recovery: { kind: "staleTurn", retryable: false } },
+  });
+  expect(
+    threadDeltas().filter(
+      (delta) => (delta as { kind?: string }).kind === "turn.boundary",
+    ),
+  ).toEqual([
+    expect.objectContaining({
+      providerTurnId: "turn-compact",
+      status: "completed",
+    }),
+  ]);
+}, 30_000);
+
 it("retries a rename inside the bridge while the rollout is not ready", async () => {
   stubFakeAppServer({ renameEmptyRolloutFailures: 2 });
   harness = createBridgeJsonRpcTestHarness(handleLine);
@@ -351,4 +408,156 @@ it("fails a rename with a plain error once the ladder is exhausted", async () =>
   const response = await harness.waitForResponse(2);
   expect(response.error?.message).toMatch(/rollout at .+ is empty/);
   expect(response.error?.data).toBeUndefined();
+}, 30_000);
+
+it("keeps an exec that outlives its turn open as background work until it exits (#1774)", async () => {
+  // Codex sends the exec's item/completed only when its process exits. An
+  // approval-gated exec starts without a processId.
+  const exec = (
+    id: string,
+    processId: string | null,
+    exitCode: number | null,
+  ) => ({
+    type: "commandExecution",
+    id,
+    command: "TOKEN=secret sleep 60",
+    cwd: "/",
+    processId,
+    source: "unifiedExecStartup",
+    status: exitCode === null ? "inProgress" : "completed",
+    commandActions: [],
+    aggregatedOutput: null,
+    exitCode,
+    durationMs: 1,
+  });
+  const exited = (id: string, exitCode: number) => ({
+    method: "item/completed",
+    params: { threadId: "x", turnId: id, item: exec(id, "41", exitCode) },
+  });
+  const run = (
+    id: string,
+    status: string,
+    processId: string | null,
+    exitCode?: number,
+  ) => {
+    const turn = (turnStatus: string) => ({
+      method: turnStatus === "inProgress" ? "turn/started" : "turn/completed",
+      params: { threadId: "x", turn: { id, status: turnStatus } },
+    });
+    return [
+      turn("inProgress"),
+      {
+        method: "item/started",
+        params: { threadId: "x", turnId: id, item: exec(id, processId, null) },
+      },
+      turn(status),
+      ...(exitCode === undefined ? [] : [exited(id, exitCode)]),
+    ];
+  };
+  stubFakeAppServer({
+    turns: [
+      [
+        // Interrupted while waiting for approval: it never sends item/completed.
+        ...run("stopped", "interrupted", null),
+        ...run("bg", "completed", "41", 0),
+        // Approved, then failed to start (no such cwd): no item/completed.
+        ...run("noCwd", "completed", null),
+        ...run("dev", "completed", null),
+      ],
+    ],
+    // What Codex still runs: the approved dev server.
+    backgroundTerminals: ["dev"],
+    // Stop's cleanup ends the dev server.
+    cleanNotifications: [exited("dev", -1)],
+  });
+  harness = createBridgeJsonRpcTestHarness(handleLine);
+  harness.sendRequest(1, "thread/resume", {
+    threadId: THREAD_ID,
+    providerThreadId: PROVIDER_THREAD_ID,
+    cwd: workspaceDir,
+    instructionMode: "append",
+    options: { ...FULL_ACCESS_SESSION_OPTIONS },
+  });
+  expect((await harness.waitForResponse(1)).error).toBeUndefined();
+  const send = (id: number, text: string) => {
+    harness.sendRequest(id, "turn/start", {
+      threadId: THREAD_ID,
+      providerThreadId: PROVIDER_THREAD_ID,
+      clientRequestId: `creq_cdxrcvry2${id}`,
+      input: [{ type: "text", text, mentions: [] }],
+      options: { ...FULL_ACCESS_SESSION_OPTIONS },
+    });
+    return harness.waitForResponse(id);
+  };
+  expect((await send(2, "run it")).error).toBeUndefined();
+
+  type Delta = {
+    kind: string;
+    item?: { type: string; taskStatus?: string; description?: string };
+  };
+  const steps = () =>
+    (threadDeltas() as Delta[]).flatMap((delta) =>
+      delta.kind === "turn.boundary"
+        ? ["turn.boundary"]
+        : delta.item?.type === "backgroundTask"
+          ? [`${delta.kind}:${delta.item.taskStatus}`]
+          : [],
+    );
+  // Open background work keeps the idle reaper from ending its app-server.
+  const ran = [
+    "turn.boundary",
+    "item.open:running",
+    "turn.boundary",
+    "item.close:completed",
+    "turn.boundary",
+    "turn.boundary",
+    // The approved dev server, once Codex lists it.
+    "item.open:running",
+  ];
+  await vi.waitFor(() => expect(steps()).toEqual(ran));
+  // A parent's notice quotes it: a fixed label, never the command line.
+  expect(
+    (threadDeltas() as Delta[]).find((d) => d.item?.type === "backgroundTask")
+      ?.item?.description,
+  ).toBe("background command");
+
+  // A Stop that keeps Codex ends the dev server as stopped, not failed.
+  expect((await send(3, "/wait-for-interrupt")).error).toBeUndefined();
+  harness.sendRequest(4, "thread/stop", {
+    threadId: THREAD_ID,
+    providerThreadId: PROVIDER_THREAD_ID,
+    intent: "interrupt",
+    activeTurnId: "turn-fx-1",
+    keepSession: true,
+  });
+  expect((await harness.waitForResponse(4)).result).toEqual({
+    ok: true,
+    sessionKept: true,
+  });
+  expect(steps()).toEqual([...ran, "turn.boundary", "item.close:stopped"]);
+});
+
+it("names each startup step's time when thread/start never answers (#2881)", async () => {
+  const requestLogPath = join(workspaceDir, "requests.jsonl");
+  stubFakeAppServer({ stallThreadStart: true, requestLogPath });
+  harness = createBridgeJsonRpcTestHarness(handleLine);
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
+  try {
+    harness.sendRequest(1, "thread/start", {
+      threadId: THREAD_ID,
+      cwd: workspaceDir,
+      instructionMode: "append",
+      options: { ...FULL_ACCESS_SESSION_OPTIONS },
+    });
+    await vi.waitFor(() => {
+      expect(readFileSync(requestLogPath, "utf8")).toContain('"thread/start"');
+    });
+    await vi.advanceTimersByTimeAsync(110_000);
+  } finally {
+    vi.useRealTimers();
+  }
+  const response = await harness.waitForResponse(1);
+  expect(response.error?.message).toMatch(
+    /did not answer thread\/start within \d+ms \(startup steps: spawn \d+\.\ds, initialize \d+\.\ds, setup \d+\.\ds, thread\/start 1\d\d\.\ds\)$/,
+  );
 }, 30_000);

@@ -5,7 +5,7 @@ import {
   experimental_presentationTitle as presentationTitle,
   experimental_toolPresentation as toolPresentation,
   experimental_withTitle as withTitle,
-} from "@get-bb/plugin-sdk/provider-bridge";
+} from "@cloudroom/plugin-sdk/provider-bridge";
 
 const SHELL_WRAPPER_PATTERN =
   /^(?:\S*\/)?(?:sh|bash|zsh)\s+(?:-lc|-c)\s+([\s\S]+)$/;
@@ -57,6 +57,18 @@ export function commandPresentation(command: string): DeltaPresentation {
     presentationTitle(unwrapShellCommand(command)),
   );
 }
+
+/** Other threads see it, so it never names the command line (#1774). */
+export const BACKGROUND_COMMAND_LABEL = "background command";
+
+export const BACKGROUND_COMMAND_PRESENTATION: DeltaPresentation = {
+  label: {
+    pending: "Running background command",
+    completed: "Background command finished",
+  },
+  icon: { glyph: "Terminal" },
+  title: BACKGROUND_COMMAND_LABEL,
+};
 
 export function fileChangePresentation(
   paths: readonly string[],

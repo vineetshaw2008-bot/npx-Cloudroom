@@ -2,6 +2,159 @@
 
 Also on [cloudroom.dev/changelog](https://www.cloudroom.dev/changelog).
 
+## 181
+
+Slash commands open real controls (2026-12-02)
+
+### Changes
+
+- Typing / lists each agent's own commands, and /model, /mcp, /status and /loop open Cloudroom's pickers and cards.
+- A new Auto-compact plugin compacts a thread before its context fills up, and the context meter now counts 1M Claude models right.
+- The Director now runs in the Cloud and watches both your Local and Cloud threads.
+- Hermes in the Cloud lets you pick a model and switch it mid-thread.
+- Cloudroom opens when you log in. Turn it off during setup or in Settings.
+- Security fixes.
+
+## 180
+
+One Cloud setup per team or repo (2026-12-01)
+
+### Changes
+
+- Set up several named Cloud environments, each with its own GitHub accounts. Cloudroom picks the right one for each repo or organization.
+- Codex /plan now uses Codex's own Plan mode, and it stays on until you exit it.
+- Typing / in a Cloud thread lists every skill in its sandbox, for every agent.
+- Long threads open faster, and unchanged skills are no longer re-read on every prompt.
+- Hermes and Antigravity run the model you picked and explain startup errors clearly.
+- Security fixes.
+
+## 179
+
+Teleport works inside monorepos (2026-11-30)
+
+### Changes
+
+- Teleport and Fork now put files in the right place when your project is one folder inside a bigger repo.
+- Voice input works without a Codex login, and tells you clearly when you reach its weekly limit.
+- The context meter shows the right numbers, and compacting a Codex thread no longer crashes.
+- Shared thread links update on their own after new replies.
+- With your Mac off, the phone app now handles Cloud Loops, attachments, and Secret and GPU approvals.
+- Security fixes.
+
+## 178
+
+Codex is back on Linux (2026-11-30)
+
+### Changes
+
+- On Linux, Codex runs again on systems like Fedora Atomic, and Keep Awake never stops the lid or Suspend from sleeping the laptop.
+- At a plan limit, Continue with another agent now lets you pick its model too.
+- Settings warns when your Cloud GitHub login can't push GitHub Actions workflow changes, and Switch to GitHub App fixes it.
+- Up Arrow brings back your past prompts in Cloud threads.
+- Security fixes.
+
+## 177
+
+Stalled subagents now speak up (2026-11-30)
+
+### Changes
+
+- A parent agent now hears once when a subagent never starts or goes silent, so it never waits blind.
+- A computer you pick with Remember for a Cloud thread stays picked after its sandbox sleeps.
+- On Windows, no console window flashes when the app starts, and tools a closed Claude Code left behind no longer block every turn.
+- The phone app opens when your Mac is off or its lid just closed, instead of showing an old screen.
+- The Director now starts on an agent you are signed in to, with a strong model.
+- Pi updates now update the copy Cloudroom actually runs.
+- Popovers, tooltips, and the command palette open instantly and never get stuck in the window's corner. Onboarding follows your system's dark mode.
+- Security fixes.
+
+## 176
+
+Pick the computer that runs it (2026-11-29)
+
+### Changes
+
+- With two or more computers online, the chat asks which one should run a Cloud agent's command.
+- Cloud commits now use your private GitHub email by default, with a Commit email setting for a work address.
+- Antigravity threads can compact their chat, and the Cloud context meter now updates live for Antigravity and other ACP agents.
+- Five built-in plugins were rebuilt, plugin search is faster, and animations stay smooth when the window is not focused.
+- Security fixes.
+
+## 175
+
+Scan first, then steer (2026-11-28)
+
+### Changes
+
+- The Director now starts by scanning your threads, shows its progress as a checklist, and signs each message with its name and icon.
+- The Director compacts its own context once it is half full, and you can change that point in its settings.
+- Long chats no longer show blank gaps, and a new button jumps back to your last prompt when you scroll up.
+- Switching models in Cloud threads is instant and never blocks sending, and computer use asks once per thread and opens new tabs instead of new windows.
+- Security fixes.
+
+## 174
+
+The Director learns from any chat (2026-11-28)
+
+### Changes
+
+- The Director now learns from yes, no, and corrections you give in plain chat, and explains how it works the first time you open it.
+- Director settings got simpler: a clear on/off switch, pings as often as every minute, up to 5 threads per ping, a warning when its model is too weak, and a window that fits any zoom.
+- Each plugin now has one page in Settings, and paused loops get a Fix button that hands the error to an agent.
+- Fewer freezes: a server stall every 30 seconds and a burst of Cloud reconnects that locked up the app are fixed, and thread switching is smoother.
+- Cloud subagents can message their parent thread on your computer, and the cloud icon is electric lime again.
+- Old Claude Code threads keep working: their sessions are now kept for 10 years instead of 30 days.
+
+## 173
+
+Speed, Speed, Speed. (2026-11-27)
+
+### Changes
+
+- Switching threads is near-instant: recent threads stay open, the sidebar no longer redraws on every switch, and shortcuts like Cmd+E load their thread ahead of time.
+- The / and @ menus open right away and stay smooth while you type.
+- The running spinner turns smoothly, and the Working... icon now mixes each agent's logo with Cloudroom's grid.
+- Cloud threads keep showing as running through brief connection drops.
+- Claude usage bars survive restarts, and the Director row stays visible while you scroll the sidebar.
+
+## 172
+
+A new home for Scans (2026-11-27)
+
+### Changes
+
+- The Scans tab has two big scan cards. Clicking a running scan opens it instead of starting a second one.
+- The Cloudroom Agent icon now shows at the right size on iPhone and in Safari.
+- The Loops circle pauses when the window is in the background or scrolled away, so it no longer drains your battery.
+- A message that waited 10+ minutes in a busy thread's queue now says when it was sent.
+- Claude Desktop chats with messages typed while Claude was busy now import in full, and Hermes Agent installs on Windows.
+- Security fixes.
+
+## 171
+
+Meet the Director (2026-11-26)
+
+### Changes
+
+- Meet the Director: a built-in plugin that wakes on a timer, reads your stopped threads, and unblocks the obvious ones. It learns from your first 50 approvals and corrections.
+- The Plugins page now shows Cloudroom's own plugins at the top, then every other plugin by popularity.
+- Snippets expand instantly as you type, with no flicker, and have a new icon.
+- Free plan scans now finish, using far fewer Cloud threads.
+- Antigravity threads reconnect on their own after a short internet drop, and the Loops circle now animates when a run finishes.
+- Security fixes.
+
+## 170
+
+Computer Use from anywhere (2026-11-26)
+
+### Changes
+
+- Cloud threads can now use your Mac's Computer Use, with the blue highlight and an approval card for each app.
+- Local agents that an app restart cut off now pick up where they left off.
+- The Get started checklist has clearer steps, including a new "Enable a skill" step.
+- Full Access threads that started in Plan mode no longer ask for permission.
+- Security fixes.
+
 ## 169
 
 Full Access stops interrupting (2026-11-26)

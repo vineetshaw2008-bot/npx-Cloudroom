@@ -14,7 +14,7 @@ import {
 export const HUMAN_CLICK_HEADER = "x-cloudroom-human-click";
 export const HUMAN_CLICK_PUBLIC_KEY_ENV = "CLOUDROOM_HUMAN_CLICK_KEY";
 export const HUMAN_CLICK_REQUIRED_CODE = "human_click_required";
-/** The thread whose agent asks, so the app can say who wants it. Informational only. */
+/** The thread whose agent asks, so the app can say who wants it, and archive can tell an agent's own (#2880). */
 export const HUMAN_CLICK_THREAD_HEADER = "x-cloudroom-asking-thread";
 
 const MAX_AGE_MS = 30_000;
@@ -24,9 +24,11 @@ const ACTIONS = [
   ["plugin-install", /^\/api\/v1\/plugins\/install$/u],
   ["plugin-catalog-install", /^\/api\/v1\/plugin-catalog\/install$/u],
   ["plugin-update", /^\/api\/v1\/plugins\/[^/]+\/update$/u],
+  ["skill-registry-install", /^\/api\/v1\/skills-registry\/install$/u],
   ["approve", /^\/api\/v1\/human-clicks\/[^/]+\/approve$/u],
   ["decline", /^\/api\/v1\/human-clicks\/[^/]+\/decline$/u],
   ["mac-access", /^\/api\/v1\/cloudroom\/account\/mac-access$/u],
+  ["thread-access", /^\/api\/v1\/cloudroom\/account\/thread-access$/u],
   [
     "interaction-respond",
     /^\/api\/v1\/threads\/[^/]+\/interactions\/[^/]+\/respond$/u,

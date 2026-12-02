@@ -1,6 +1,12 @@
 // @vitest-environment jsdom
 
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import {
+  cleanup,
+  fireEvent,
+  render,
+  screen,
+  waitFor,
+} from "@testing-library/react";
 import { afterEach, describe, expect, it, vi, type Mock } from "vitest";
 import { MemoryRouter, useLocation } from "react-router";
 import type {
@@ -28,9 +34,9 @@ const MEMORY_ENTRY: PluginCatalogSearchEntry = {
   publishedAt: "2026-08-20T00:00:00Z",
   source: "builtin:memory",
   repositoryUrl: null,
-  marketplace: "bb-official",
+  marketplace: "room-official",
   marketplaceDisplayName: "Cloudroom Official",
-  publisherKey: "bb-official",
+  publisherKey: "room-official",
   publisherLabel: "Cloudroom Official",
   official: true,
   author: {
@@ -106,14 +112,12 @@ function renderBrowse({
   data,
   plugins = [],
   initialEntry = "/plugins",
-  selectedPluginId = null,
   onInstall = vi.fn(),
   onOpenPlugin = vi.fn(),
 }: {
   data: PluginCatalogSearchData;
   plugins?: InstalledPlugin[];
   initialEntry?: string;
-  selectedPluginId?: string | null;
   onInstall?: Mock<(initial: AddPluginInitial) => void>;
   onOpenPlugin?: Mock<(pluginId: string, trigger: HTMLButtonElement) => void>;
 }) {
@@ -123,7 +127,6 @@ function renderBrowse({
     <MemoryRouter initialEntries={[initialEntry]}>
       <BrowsePluginsTab
         actions={null}
-        selectedPluginId={selectedPluginId}
         onInstall={onInstall}
         onOpenPlugin={onOpenPlugin}
       />
@@ -146,13 +149,13 @@ afterEach(() => {
 });
 
 describe("BrowsePluginsTab", () => {
-  it("groups plugins by category with Install or an on/off switch", async () => {
+  it("ranks plugins by installs, narrowed by a category pill", async () => {
     renderBrowse({
       data: {
         entries: [
-          MEMORY_ENTRY,
-          { ...SECURITY_ENTRY, installed: true },
           TASKS_ENTRY,
+          { ...SECURITY_ENTRY, installed: true },
+          MEMORY_ENTRY,
         ],
         collections: [],
       },
@@ -162,15 +165,22 @@ describe("BrowsePluginsTab", () => {
     expect(
       await screen.findByRole("switch", { name: "Disable Security" }),
     ).toBeTruthy();
-    expect(groupLabels()).toEqual([
-      "Memory & Context",
-      "Security",
-      "Tasks & Workflows",
-    ]);
+    expect(groupLabels()).toEqual(["Most popular"]);
+    const titles = () =>
+      screen
+        .getAllByRole("button", { name: /^Open .* details$/u })
+        .map((button) => button.textContent);
+    expect(titles()).toEqual(["Memory", "Security", "Tasks"]);
     expect(screen.getByRole("button", { name: "Install Memory" })).toBeTruthy();
     expect(
       screen.queryByRole("button", { name: "Install Security" }),
     ).toBeNull();
+
+    fireEvent.click(screen.getByRole("button", { name: "Security, 1 plugin" }));
+    expect(screen.getByTestId("location-search").textContent).toBe(
+      "?category=security",
+    );
+    expect(titles()).toEqual(["Security"]);
   });
 
   it("filters by search, Installed, and Updates through the URL", async () => {
@@ -210,11 +220,22 @@ describe("BrowsePluginsTab", () => {
     fireEvent.change(screen.getByRole("textbox", { name: "Search plugins" }), {
       target: { value: "durable" },
     });
-    expect(screen.getByTestId("location-search").textContent).toBe(
-      "?query=durable",
-    );
     expect(screen.getByText("Memory")).toBeTruthy();
     expect(screen.queryByText("Security")).toBeNull();
+    await waitFor(() => {
+      expect(screen.getByTestId("location-search").textContent).toBe(
+        "?query=durable",
+      );
+    });
+
+    // A filter click before the search reaches the URL keeps both.
+    fireEvent.change(screen.getByRole("textbox", { name: "Search plugins" }), {
+      target: { value: "secur" },
+    });
+    fireEvent.click(screen.getByRole("radio", { name: "Installed" }));
+    expect(screen.getByTestId("location-search").textContent).toBe(
+      "?query=secur&view=installed",
+    );
   });
 
   it("uses the shared error state and retries the catalog", async () => {
@@ -240,7 +261,6 @@ describe("BrowsePluginsTab", () => {
       <MemoryRouter>
         <BrowsePluginsTab
           actions={null}
-          selectedPluginId={null}
           onInstall={() => undefined}
           onOpenPlugin={() => undefined}
         />
@@ -259,7 +279,6 @@ describe("BrowsePluginsTab", () => {
   it("installs from the row and opens details from anywhere on it", async () => {
     const { onInstall, onOpenPlugin } = renderBrowse({
       data: { entries: [MEMORY_ENTRY], collections: [] },
-      selectedPluginId: "memory",
     });
 
     fireEvent.click(
@@ -268,7 +287,7 @@ describe("BrowsePluginsTab", () => {
     expect(onInstall).toHaveBeenCalledWith({
       entryId: "memory",
       pluginId: "memory",
-      marketplace: "bb-official",
+      marketplace: "room-official",
       publisherLabel: "Cloudroom Official",
       displayName: "Memory",
       icon: "Brain",
@@ -279,8 +298,12 @@ describe("BrowsePluginsTab", () => {
     expect(onOpenPlugin).not.toHaveBeenCalled();
 
     const open = screen.getByRole("button", { name: "Open Memory details" });
-    expect(open.getAttribute("aria-current")).toBe("true");
     fireEvent.click(screen.getByText("Durable memory for agents."));
-    expect(onOpenPlugin).toHaveBeenCalledWith("memory", open);
+    expect(onOpenPlugin).toHaveBeenCalledWith(
+      "memory",
+      open,
+      "room-official",
+      "",
+    );
   });
 });

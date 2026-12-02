@@ -11,7 +11,7 @@ import { StringDecoder } from "node:string_decoder";
 import type { Readable, Writable } from "node:stream";
 import { MAX_JSON_RPC_LINE_BYTES } from "./bounded-line-reader.js";
 
-export const PROVIDER_BRIDGE_RECORD_DIR_ENV = "BB_PROVIDER_BRIDGE_RECORD_DIR";
+export const PROVIDER_BRIDGE_RECORD_DIR_ENV = "ROOM_PROVIDER_BRIDGE_RECORD_DIR";
 
 export const BRIDGE_RECORDING_DIRECTIONS = [
   "runtime→bridge",
@@ -163,7 +163,19 @@ const UNREDACTABLE_LINE = '{"redacted":"unparseable"}';
 
 function redactCredentials(value: unknown, inEnvMap: boolean): unknown {
   if (Array.isArray(value)) {
-    return value.map((entry) => redactCredentials(entry, false));
+    return value.map((entry) => {
+      // ACP represents an MCP server's environment as name/value pairs.
+      if (
+        inEnvMap &&
+        typeof entry?.name === "string" &&
+        SECRET_ENV_KEY.test(entry.name) &&
+        typeof entry.value === "string" &&
+        entry.value !== ""
+      ) {
+        entry = { ...entry, value: REDACTED };
+      }
+      return redactCredentials(entry, false);
+    });
   }
   if (typeof value !== "object" || value === null) {
     return value;

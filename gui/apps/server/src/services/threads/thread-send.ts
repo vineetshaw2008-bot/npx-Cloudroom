@@ -7,6 +7,7 @@ import type { DbConnection, DbTransaction, EnvironmentRow } from "@cloudroom/db"
 import type {
   ClientTurnRequestId,
   PromptInput,
+  PromptMode,
   ResolvedThreadExecutionOptions,
   Thread,
   ThreadTurnInitiator,
@@ -51,6 +52,7 @@ import {
   resolveThreadRuntimeState,
 } from "./thread-runtime-display.js";
 import { recordAcceptedPromptHistoryEntry } from "../prompt-history.js";
+import { planStamp } from "../providers/provider-plan-command.js";
 import { ensureHostSessionReadyForWork } from "../hosts/host-lifecycle.js";
 import {
   LIVE_DAEMON_COMMAND_TIMEOUT_MS,
@@ -111,6 +113,8 @@ interface SendThreadMessageArgs {
   /** Hears once whether the host started the new turn (null) or refused it. */
   onStartSettled?: (error: Error | null) => void;
   payload: SendThreadMessagePayload;
+  /** Pre-resolved execution tuple from the dispatch checkpoint, keeping caller `payload` sources intact. */
+  resolvedExecution?: ResolvedThreadExecutionOptions;
   thread: Thread;
   trigger: SendThreadMessageTrigger;
 }
@@ -165,6 +169,8 @@ interface AppendAndQueueSendThreadMessageArgs {
   initiator: ThreadTurnInitiator;
   input: PromptInput[];
   inputGroups?: PromptInput[][];
+  /** The mode the turn's command was sent in, for Codex's Plan mode (#3077). */
+  promptMode?: PromptMode;
   queueInTransaction: SendThreadMessageQueueRequest;
   requestId: ClientTurnRequestId;
   senderThreadId: string | null;
@@ -435,6 +441,7 @@ function appendAndQueueSendThreadMessageInTransaction({
   initiator,
   input,
   inputGroups,
+  promptMode,
   queueInTransaction,
   requestId,
   senderThreadId,
@@ -456,6 +463,7 @@ function appendAndQueueSendThreadMessageInTransaction({
             ...(queueDelivered ? { queueDelivered } : {}),
             input,
             ...(inputGroups !== undefined ? { inputGroups } : {}),
+            ...planStamp(thread.providerId, promptMode),
             execution,
             initiator,
             senderThreadId,
@@ -493,6 +501,7 @@ function appendAndQueueSendThreadMessageInTransaction({
 import { cloudroom } from "../cloudroom/commands.js";
 import { noteUserPrompt } from "../cloudroom/star-prompt.js";
 import { teleportBlocked } from "../cloudroom/store.js";
+import { releaseMovedOnChildNotices } from "./queued-message-dispatch.js";
 
 export async function sendThreadMessage(
   deps: LoggedPendingInteractionWorkSessionDeps,
@@ -512,8 +521,12 @@ export async function sendThreadMessage(
     });
     return;
   }
-  return withThreadSendGuard(args.thread.id, () =>
+  await withThreadSendGuard(args.thread.id, () =>
     sendThreadMessageWithoutContextClear(deps, args),
+  );
+  // A child given new input moved on: its parent hears a held report now (#2671).
+  void releaseMovedOnChildNotices(deps, args.thread.parentThreadId).catch(
+    () => undefined,
   );
 }
 
@@ -656,9 +669,11 @@ async function sendThreadMessageWithoutContextClear(
       thread,
     });
   }
-  const execution = await buildExecutionOptions(deps, payload, {
-    threadId: thread.id,
-  });
+  const execution =
+    args.resolvedExecution ??
+    (await buildExecutionOptions(deps, payload, {
+      threadId: thread.id,
+    }));
   // No hook pass here. User messages are decided ONCE, at the dispatch
   // checkpoint in `attemptDispatch`, before they reach this function. The two
   // other callers bypass the checkpoint deliberately: a manual compaction turn
@@ -681,6 +696,7 @@ async function sendThreadMessageWithoutContextClear(
     return;
   }
   const readyEnvironment = requireReadyThreadEnvironment(
+    deps,
     getEnvironment(deps.db, environment.id) ?? environment,
   );
   let target: TurnRequestTarget;
@@ -756,6 +772,7 @@ async function sendThreadMessageWithoutContextClear(
       initiator,
       input,
       inputGroups,
+      promptMode: command.command.options.promptMode,
       queueInTransaction: ({ tx }) => {
         const dispatchKind = command.mode;
         const currentThread = getThread(tx, thread.id);
@@ -846,6 +863,7 @@ async function sendThreadMessageWithoutContextClear(
     initiator,
     input,
     inputGroups,
+    promptMode: command.options.promptMode,
     queueInTransaction: () => {
       return { activeThread: null };
     },

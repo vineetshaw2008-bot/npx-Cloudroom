@@ -53,7 +53,7 @@ bin() {
 cache=$(sed -n 's/.*"cache_dir":"\([^"]*\)".*/\1/p' /etc/cloudroom/storage.json 2>/dev/null)
 [ -n "$cache" ] && bin "$cache/npm/_cacache"
 for c in ~/.npm/_cacache ~/.cache/pip ~/.cache/uv ~/.cache/yarn ~/.cache/pnpm ~/.cache/go-build ~/.cache/node-gyp ~/.local/share/pnpm/store ~/.bun/install/cache; do bin "$c"; done
-for repo in /code/*/ /repos/*/; do
+for repo in /code/*/ /repos/*/ /repos/*/*/; do
   [ -e "$repo.git" ] || continue
   git -C "$repo" ls-files -z --others --ignored --exclude-standard --directory 2>/dev/null | while IFS= read -r -d '' path; do
     case "$path" in */) ;; *) continue ;; esac
@@ -84,6 +84,12 @@ export function configuredWebsite(): string {
 export function trustedWebsite(value: string): boolean {
   const url = asOrigin(value);
   return url !== null && (value === HOSTED_WEBSITE || isLoopback(url) || value === configuredWebsite());
+}
+
+/** Dev copies never auto-sync local skills, MCPs, or logins with production cloudroom.dev (like connect-relay.ts).
+ *  Sync still runs against a local dev website, or when CLOUDROOM_DEV_SYNC=1 is set explicitly. */
+export function devProdSyncBlocked(isDevelopment: boolean, website: string | null | undefined): boolean {
+  return isDevelopment && (website === HOSTED_WEBSITE || website === "https://cloudroom.dev") && process.env.CLOUDROOM_DEV_SYNC !== "1";
 }
 
 export const accountSchema = z.object({ id: z.string().uuid(), email: z.string().email() }).strict();
@@ -217,15 +223,16 @@ export type PromptAttachment = { name: string; kind: "image" | "file"; localPath
 export type Landed = (error?: string, client?: CloudroomClient, partial?: string) => Promise<void>;
 /** What a label sends to a website that follows threads (#237): only the change made here. A new session's first
  *  stream sends all of it once, and every later run only fills the session. `switch` is an older Core's switch. */
-export type LabelChange = "start" | "backfill" | "title" | "model" | "parent" | "project" | "switch";
+export type LabelChange = "start" | "backfill" | "title" | "model" | "parent" | "project" | "pin" | "switch";
 
 export const LABEL_FIELDS: Record<LabelChange, string[]> = {
-  start: ["title", "project_name", "project", "session", "harness", "model", "parent"],
-  backfill: ["session"],
+  start: ["title", "project_name", "project", "session", "harness", "model", "parent", "hidden"],
+  backfill: ["session", "hidden"],
   title: ["title"],
   model: ["harness", "model"],
   parent: ["parent"],
   project: ["project", "project_name"],
+  pin: ["pinned_at"],
   switch: [],
 };
 
@@ -270,6 +277,13 @@ export function copyWorkspace(input: string | undefined): string | null {
 
 export function cloudTextContent(content: unknown): unknown {
   return Array.isArray(content) ? content.filter(part => part?.type === "text") : content;
+}
+
+/** Start options that reopen a session's folder: a Core workspace by its ID, a legacy one by its path (#2934).
+ *  Null when the folder is unknown. */
+export function folderWorkspace(folder: { id: string; path: string } | undefined, capabilities: Capabilities): { workspace?: string } | null {
+  if (!folder) return null;
+  return folder.id !== "legacy" ? { workspace: folder.id } : folder.path === capabilities.repository ? {} : { workspace: ROOT_WORKSPACE };
 }
 
 export function feature(capabilities: Capabilities | null | undefined, name: keyof Capabilities): boolean {
@@ -341,7 +355,8 @@ export function promptPayload(input: PromptInput[], harness: string, attachments
 export function coreModel(harness: CloudProvider, model: string, capabilities: Capabilities): { model: string; provider?: string } {
   const profile = harnessProfile(capabilities, harness);
   if (!profile) throw new ApiError(400, "cloudroom_harness", `Configure ${harness} on the cloud VM first.`);
-  if (harness !== "pi") return { model };
+  // GUI ACP threads use "acp-default" for the agent's default model; Core expects "default".
+  if (harness !== "pi") return { model: isAcpProvider(harness) && model === "acp-default" ? "default" : model };
   const separator = model.indexOf("/");
   const provider = model.slice(0, separator);
   if (separator <= 0 || separator === model.length - 1) throw new ApiError(400, "cloudroom_model", "Select a Pi provider and model.");
@@ -351,14 +366,15 @@ export function coreModel(harness: CloudProvider, model: string, capabilities: C
 
 export function reasoningLevels(harness: string, model: string, capabilities: Capabilities): string[] | undefined {
   const profile = harnessProfile(capabilities, harness);
-  if (harness === "acp-opencode" && (model === "default" || profile?.models === null)) return profile?.reasoning_levels;
-  if (harness === "acp-antigravity") return profile?.models?.find((item) => item.model === model)?.reasoning_levels ?? profile?.reasoning_levels;
+  const resolved = isAcpProvider(harness) && model === "acp-default" ? "default" : model;
+  if (harness === "acp-opencode" && (resolved === "default" || profile?.models === null)) return profile?.reasoning_levels;
+  if (harness === "acp-antigravity") return profile?.models?.find((item) => item.model === resolved)?.reasoning_levels ?? profile?.reasoning_levels;
   // Claude runs exact models its catalog omits, such as claude-opus-5-5[1m]; core allows any VM level (ADR 0133),
   // and `none`, which runs any model without an effort override (#1059).
   const anyLevel = harness === "claude-code"
     ? [...new Set(["none", ...(profile?.models ?? []).flatMap((item) => item.reasoning_levels)])]
     : undefined;
-  return profile?.models ? (profile.models.find((item) => item.model === model)?.reasoning_levels ?? anyLevel) : profile?.reasoning_levels;
+  return profile?.models ? (profile.models.find((item) => item.model === resolved)?.reasoning_levels ?? anyLevel) : profile?.reasoning_levels;
 }
 
 /** The model's own catalog row takes no effort, such as Claude's Haiku (#1059). */
@@ -469,11 +485,24 @@ export function refusal(error: unknown): { code: string | null; message: string 
   return { code, message: publicError(error) };
 }
 
-/** A sandbox put to sleep or stopped answers at its saved address with a 404 (Upstash, Vercel removed) or 410 (Vercel
- *  stopped) and no Cloudroom code: the address is stale, not a refusal (feedback #596). A codeless 401 is the same: every
- *  wake starts Core with a new token, so after a sleep (say, the dashboard's Restart) the saved token is stale. */
+/** A sandbox put to sleep or stopped answers at its saved address with a 404 or 410 and no Cloudroom code: the address
+ *  is stale, not a refusal (feedback #596). A codeless 401 is the same: every wake starts Core with a new token, so after
+ *  a sleep (say, the dashboard's Restart) the saved token is stale. */
 export function staleSandboxAddress(error: unknown): boolean {
   return error instanceof CloudroomError && (error.status === 404 || error.status === 410 || error.status === 401) && !error.code;
+}
+
+/** A sandbox that slept or lost its Core may still have its saved address here: a hosted one answers 404 or 410
+ *  there, a VPS one's relay a 502, or nothing answers at all (#1840). Its address is forgotten, so the next client asks
+ *  the website, which wakes it and restarts its Core. */
+export function staleOrSilent(error: unknown): boolean {
+  return staleSandboxAddress(error) || (error instanceof CloudroomError && noAnswer(error));
+}
+
+/** Proof a request never reached Core, so even a shell command may go again: a stale address answered, or the
+ *  connection never opened (#2958). A dropped connection or a proxy's other 5xx may come after Core ran it. */
+export function neverReached(error: unknown): boolean {
+  return staleSandboxAddress(error) || (error instanceof CloudroomConnectionError && ["ECONNREFUSED", "ENOTFOUND", "EAI_AGAIN", "UND_ERR_CONNECT_TIMEOUT"].includes(error.networkCode ?? ""));
 }
 
 /** Core's own 404 when the requested session does not exist on this Core (e.g. a pruned/fresh sandbox). */

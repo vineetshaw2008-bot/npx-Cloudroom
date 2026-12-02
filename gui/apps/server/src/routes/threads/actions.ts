@@ -1,6 +1,8 @@
 import { setTimeout as sleep } from "node:timers/promises";
+import { HUMAN_CLICK_THREAD_HEADER } from "@cloudroom/config/human-click";
 import { refreshProviderRetirement, restoreParkedWorktree } from "../../services/environments/environment-engine.js";
 import {
+  createEventId,
   deleteQueuedThreadMessage,
   getEnvironment,
   getQueuedThreadMessage,
@@ -23,8 +25,10 @@ import {
 } from "@cloudroom/server-contract";
 import type { Hono } from "hono";
 import {
+  THREAD_PLAN_EXIT_OPERATION,
   createStandaloneBuiltinCompactCommandInput,
   isStandaloneBuiltinTeleportCommand,
+  threadScope,
   type Thread,
   type ThreadQueuedMessage,
 } from "@cloudroom/domain";
@@ -48,8 +52,9 @@ import { parseSafeRelativeRoutePath } from "../relative-route-path.js";
 import { validatePromptAttachmentReferences } from "../../services/projects/attachments.js";
 import {
   createQueuedMessageForThread,
+  drainedQueuedMessageStatus,
+  queuedMessageAwaitingAcknowledgementError,
   sendQueuedMessageNow,
-  wasQueuedMessageDrainAccepted,
 } from "../../services/threads/queued-messages.js";
 import {
   ensureThreadIsNotAwaitingUserInteraction,
@@ -60,17 +65,24 @@ import {
 import { acceptThreadSendRequest } from "../../services/threads/thread-send-request.js";
 import { editThreadMessage } from "../../services/threads/thread-edit-message.js";
 import { clearThreadContext } from "../../services/threads/thread-context-clear.js";
+import { continueInFreshSession } from "../../services/threads/thread-harness-switch.js";
 import {
   installThreadMoves,
   moveThreadToProject,
 } from "../../services/threads/thread-move.js";
-import { requestThreadWorktreeMove } from "../../services/threads/thread-worktree-move.js";
+import { cancelPendingThreadTeleport } from "../../services/threads/thread-teleport.js";
+import {
+  cancelDirectorySwitchContinue,
+  requestThreadWorktreeMove,
+} from "../../services/threads/thread-worktree-move.js";
 import {
   buildExecutionOptions,
   dispatchThreadUnarchiveCommand,
   prepareTurnSubmitCommandPayload,
+  setThreadGoal,
 } from "../../services/threads/thread-commands.js";
 import {
+  appendThreadEvent,
   appendThreadInterruptedEventInTransaction,
   getLastProviderThreadId,
   isManualCompactionActive,
@@ -81,6 +93,10 @@ import {
   queueFirst,
 } from "../../services/threads/compact-follow-up.js";
 import { stopThreadForCurrentState } from "../../services/threads/thread-lifecycle.js";
+import {
+  getStickyPlanTurnId,
+  planModeStaysOn,
+} from "../../services/providers/provider-plan-command.js";
 import {
   getThreadPromptBannerActivity,
   toThreadListEntryResponses,
@@ -205,6 +221,7 @@ function buildActivePinnedThreadRootListResponse(
 }
 
 function assertPinnedThreadOrderResult(
+  db: AppDeps["db"],
   result: ReorderPinnedThreadResult,
 ): void {
   switch (result.kind) {
@@ -222,6 +239,19 @@ function assertPinnedThreadOrderResult(
         409,
         "invalid_request",
         "Pinned thread order is invalid",
+      );
+    case "grouped_pin":
+      try {
+        // Name the top-level pin only if the reorder API would accept it.
+        requirePublicThread(db, result.rootThreadId);
+      } catch (error) {
+        if (!(error instanceof ApiError)) throw error;
+        throw new ApiError(409, "invalid_request", "Pinned thread order changed");
+      }
+      throw new ApiError(
+        409,
+        "invalid_request",
+        `Pinned thread ${result.threadId} is grouped under its pinned parent ${result.parentThreadId}, so it has no top-level pin order. Reorder only top-level pins; its top-level pin is ${result.rootThreadId}.`,
       );
   }
 }
@@ -264,7 +294,14 @@ export function registerThreadActionRoutes(app: Hono, deps: AppDeps): void {
   post(routes.retry, async (context, payload) => {
     const thread = requirePublicThread(deps.db, context.req.param("id"));
     ensureThreadIsWritable(thread);
-    const result = await retryFailedTurn(deps, { request: payload, thread });
+    const result = payload.freshSession
+      ? await continueInFreshSession(
+          deps,
+          thread.id,
+          getLastProviderThreadId(deps, thread.id),
+          payload,
+        )
+      : await retryFailedTurn(deps, { request: payload, thread });
     return context.json(result);
   });
 
@@ -281,14 +318,14 @@ export function registerThreadActionRoutes(app: Hono, deps: AppDeps): void {
     const thread = requirePublicThread(deps.db, context.req.param("id"));
     ensureThreadQueueIsWritable(thread);
     // A delivered message stays "sent" even if its turn now asks the user (#1954).
-    if (
-      wasQueuedMessageDrainAccepted(deps.db, {
-        queuedMessageId: context.req.param("queuedMessageId"),
-        threadId: thread.id,
-      })
-    ) {
+    const drained = drainedQueuedMessageStatus(deps.db, {
+      queuedMessageId: context.req.param("queuedMessageId"),
+      threadId: thread.id,
+    });
+    if (drained === "sent") {
       return context.json({ ok: true, delivery: "sent" as const });
     }
+    if (drained === "awaiting") throw queuedMessageAwaitingAcknowledgementError();
     ensureThreadIsNotAwaitingUserInteraction(deps, thread.id);
     const result = await sendQueuedMessageNow(deps, {
       queuedMessageId: context.req.param("queuedMessageId"),
@@ -387,7 +424,9 @@ export function registerThreadActionRoutes(app: Hono, deps: AppDeps): void {
       thread,
     });
     teleports(deps).abandon(thread.id);
+    cancelPendingThreadTeleport(deps.db, thread.id);
     const cancelledRetries = cancelRetriesForExplicitStop(deps, thread.id);
+    cancelDirectorySwitchContinue(thread.id);
     cancelInterruptedThreadStartInput(deps.db, thread.id);
     if (thread.status === "error" && !isCloudThread(thread)) {
       deps.db.transaction((tx) =>
@@ -426,6 +465,33 @@ export function registerThreadActionRoutes(app: Hono, deps: AppDeps): void {
 
   post(routes.cancelPlan, async (context) => {
     const thread = requirePublicThread(deps.db, context.req.param("id"));
+    if (planModeStaysOn(thread.providerId)) {
+      // Codex stays in Plan mode until this exit; a Stop doesn't end it (#3077).
+      if (getStickyPlanTurnId(deps.db, thread) === null) {
+        throw new ApiError(409, "invalid_request", "Plan mode is not active");
+      }
+      if (thread.status === "active") {
+        const environment = requireThreadHostCommandEnvironment({
+          db: deps.db,
+          thread,
+        });
+        await stopThreadForCurrentState(deps, thread, environment, {
+          keepSession: true,
+        });
+      }
+      appendThreadEvent(deps, {
+        threadId: thread.id,
+        type: "system/operation",
+        scope: threadScope(),
+        data: {
+          operation: THREAD_PLAN_EXIT_OPERATION,
+          operationId: createEventId(),
+          status: "completed",
+          message: "Exited Plan mode",
+        },
+      });
+      return context.json({ ok: true });
+    }
     const activity = getThreadPromptBannerActivity(deps, thread);
     if (activity.activePlanModeCount === 0) {
       throw new ApiError(409, "invalid_request", "Plan mode is not active");
@@ -521,36 +587,7 @@ export function registerThreadActionRoutes(app: Hono, deps: AppDeps): void {
   post(routes.setGoal, async (context, payload) => {
     const thread = requirePublicThread(deps.db, context.req.param("id"));
     await requireGoalSupport(deps, thread);
-    const environment = await requireThreadCommandEnvironment(deps, {
-      thread,
-    });
-    requireConnectedHostSession(deps, environment.hostId);
-    const execution = await buildExecutionOptions(
-      deps,
-      {},
-      { threadId: thread.id },
-    );
-    const preparedRuntimeCommand = await prepareTurnSubmitCommandPayload(deps, {
-      environment,
-      execution,
-      input: [],
-      permissionEscalation: "ask",
-      target: { mode: "auto", expectedTurnId: null },
-      thread,
-    });
-    await runLiveHostCommand(deps, {
-      command: {
-        type: "thread.goal.set",
-        environmentId: environment.id,
-        threadId: thread.id,
-        ...payload,
-        options: preparedRuntimeCommand.options,
-        resumeContext: preparedRuntimeCommand.resumeContext,
-        bridgeLaunch: preparedRuntimeCommand.bridgeLaunch,
-      },
-      hostId: environment.hostId,
-      timeoutMs: LIVE_DAEMON_COMMAND_TIMEOUT_MS,
-    });
+    await setThreadGoal(deps, thread, payload);
     return context.json({ ok: true });
   });
 
@@ -623,6 +660,7 @@ export function registerThreadActionRoutes(app: Hono, deps: AppDeps): void {
   patch(routes.pinOrder, (context, payload) => {
     const thread = requirePublicThread(deps.db, context.req.param("id"));
     assertPinnedThreadOrderResult(
+      deps.db,
       reorderPinnedThread({
         db: deps.db,
         notifier: deps.hub,
@@ -638,12 +676,14 @@ export function registerThreadActionRoutes(app: Hono, deps: AppDeps): void {
     const thread = requirePublicThread(deps.db, context.req.param("id"));
     const family = listThreadWithDescendants(deps, thread);
     const includeLive = query.includeLive === "true";
+    // `room-cli thread archive --self` (#2880): the thread's own agent asks, so its turn may end first.
+    const self = context.req.header(HUMAN_CLICK_THREAD_HEADER) === thread.id;
     if (!family.some(item => isCloudThread(item) && item.archivedAt === null)) {
-      return context.json({ ok: true, ...archiveThreadAndChildren(deps, { parentThread: thread, includeLive }, family) });
+      return context.json({ ok: true, ...archiveThreadAndChildren(deps, { parentThread: thread, includeLive, self }, family) });
     }
     const checkOwner = await cloudroom(deps).threadOwnerCheck();
     // A child may have joined or been archived during the account read.
-    const result = archiveThreadAndChildren(deps, { parentThread: requirePublicThread(deps.db, thread.id), includeLive, checkOwner });
+    const result = archiveThreadAndChildren(deps, { parentThread: requirePublicThread(deps.db, thread.id), includeLive, self, checkOwner });
     return context.json({ ok: true, ...result });
   });
 
@@ -690,6 +730,8 @@ export function registerThreadActionRoutes(app: Hono, deps: AppDeps): void {
     );
     if (unarchivedThread !== null) {
       if (isCloudThread(unarchivedThread)) void cloudroom(deps).restore(unarchivedThread.id).catch((error: unknown) => deps.logger.warn({ threadId: unarchivedThread.id, error: error instanceof Error ? error.message : String(error) }, "The thread's sandbox could not be restored"));
+      // In the restore's own tick, before any wait: every list from now on, one already running too, keeps its archived parent (#2928).
+      if (keepParent && isCloudThread(unarchivedThread) && unarchivedThread.parentThreadId) void cloudroom(deps).sync.keptParent(unarchivedThread.id).catch(() => {});
       if (!isCloudThread(unarchivedThread) && unarchivedThread.environmentId !== null) {
         refreshProviderRetirement(deps, unarchivedThread.environmentId);
         void restoreParkedWorktree(deps, unarchivedThread.id, unarchivedThread.environmentId).catch((error: unknown) => deps.logger.warn({ threadId: unarchivedThread.id, error: error instanceof Error ? error.message : String(error) }, "The thread's worktree could not be restored"));

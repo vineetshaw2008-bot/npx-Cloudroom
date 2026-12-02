@@ -1,6 +1,7 @@
 import {
   chmodSync,
   existsSync,
+  mkdirSync,
   mkdtempSync,
   readFileSync,
   renameSync,
@@ -11,7 +12,8 @@ import {
 import { createConnection } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { DatabaseSync } from "node:sqlite";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createStandaloneBuiltinCompactCommandInput } from "@cloudroom/domain";
 import type { DynamicTool, ReasoningLevel } from "@cloudroom/domain";
@@ -240,6 +242,7 @@ function acpLaunchSpec(args: AgentLaunchArgs): Record<string, unknown> {
 }
 
 interface StartThreadArgs extends AgentLaunchArgs {
+  providerId?: string;
   permissionMode?: "accept-edits" | "full";
   permissionEscalation?: "ask" | "deny" | null;
   instructions?: string;
@@ -264,6 +267,7 @@ async function startThread(args?: StartThreadArgs): Promise<{
       ...args,
       providerOptions: {
         ...(args?.dialectId ? { acpDialect: args.dialectId } : {}),
+        ...(args?.providerId ? { acpProviderId: args.providerId } : {}),
         ...(args?.parameterizedModelPicker === true
           ? { parameterizedModelPicker: true }
           : {}),
@@ -1179,8 +1183,60 @@ describe("acp bridge", () => {
     const modelListId = sendModelList();
 
     expect((await waitForResponse(modelListId)).result).toMatchObject({
-      models: [{ id: "acp-default", isDefault: true }],
+      models: [
+        { id: "acp-default", displayName: "Agent default", isDefault: true },
+      ],
       selectedOnlyModels: [],
+    });
+  });
+
+  it("names the agent's current model when session discovery reports it with an empty list", async () => {
+    const modelListId = sendModelList({
+      envVars: { FAKE_ACP_MODELS_FIELD: "current-only" },
+    });
+
+    expect((await waitForResponse(modelListId)).result).toMatchObject({
+      models: [
+        {
+          id: "acp-default",
+          displayName: "codex:gpt-current",
+          isDefault: true,
+        },
+      ],
+      selectedOnlyModels: [],
+    });
+  });
+
+  it("names Hermes' configured default model when session discovery finds no list", async () => {
+    const hermes = {
+      dialectId: "hermes",
+      agent: { command: process.execPath, args: [FAKE_AGENT_PATH, "acp"] },
+    };
+    const named = await waitForResponse(
+      sendModelList({
+        ...hermes,
+        envVars: {
+          FAKE_ACP_DEFAULT_MODEL:
+            "default: anthropic/claude-opus-4.6\nprovider: auto",
+        },
+      }),
+    );
+    expect(named.result).toMatchObject({
+      models: [
+        {
+          id: "acp-default",
+          displayName: "anthropic/claude-opus-4.6",
+          isDefault: true,
+        },
+      ],
+    });
+
+    // No configured model: the label stays "Agent default".
+    const unnamed = await waitForResponse(
+      sendModelList({ ...hermes, envVars: { FAKE_ACP_DEFAULT_MODEL: "" } }),
+    );
+    expect(unnamed.result).toMatchObject({
+      models: [{ id: "acp-default", displayName: "Agent default" }],
     });
   });
 
@@ -1583,6 +1639,184 @@ describe("acp bridge", () => {
     ).rejects.toThrow('Model "fake/gone" rejected: model not found: fake/gone');
   });
 
+  it("retries a listed model the new session rejects, then names what it offers (#3036)", async () => {
+    // agy says "Unknown model ID" while its own model list failed to load, then loads it on the next request.
+    const envVars = { FAKE_ACP_MODEL_CONFIG: "1" };
+    const listed = await waitForResponse(sendModelList({ envVars }));
+    expect(JSON.stringify(listed.result)).toContain('"fake/strong"');
+
+    // Two starts at once; one agent rejects its first try (set_config_option, then set_model).
+    const threads = await Promise.all([
+      startThread({ envVars, model: "fake/strong" }),
+      startThread({
+        envVars: { ...envVars, FAKE_ACP_MODEL_REJECTS: "2" },
+        model: "fake/strong",
+      }),
+    ]);
+    for (const { providerThreadId } of threads) {
+      sendTurnRequest("turn/start", providerThreadId, {
+        input: [{ type: "text", text: "echo-selected-model", mentions: [] }],
+      });
+    }
+    await waitFor(
+      () =>
+        threadEventsOfType("turn/completed").length === 2 ? true : undefined,
+      "two turn/completed thread events",
+    );
+    expect(
+      agentMessageTexts().filter(
+        (text) => text === "selected-model:fake/strong",
+      ),
+    ).toHaveLength(2);
+
+    await expect(
+      startThread({
+        envVars: { ...envVars, FAKE_ACP_MODEL_REJECTS: "9" },
+        model: "fake/strong",
+      }),
+    ).rejects.toThrow(
+      'Model "fake/strong" rejected: Unknown model ID: fake/strong. This session offers: fake/default, fake/strong.',
+    );
+  }, 15_000);
+
+  it("still sets Antigravity's model when its session lists none (#3036)", async () => {
+    // agy lists no models when its own model list failed to load, then takes the model on a later try.
+    const agy = (rejects: string) => ({
+      dialectId: "antigravity",
+      envVars: { FAKE_ACP_MODEL_REJECTS: rejects, HOME: workspaceDir },
+      model: "fake/strong",
+    });
+    const { providerThreadId } = await startThread(agy("2"));
+    sendTurnRequest("turn/start", providerThreadId, {
+      input: [{ type: "text", text: "echo-selected-model", mentions: [] }],
+    });
+    await waitForTurnCompleted();
+    expect(agentMessageTexts()).toContain("selected-model:fake/strong");
+
+    await expect(startThread(agy("9"))).rejects.toThrow(
+      'Model "fake/strong" rejected: Unknown model ID: fake/strong. This session offers no models.',
+    );
+    // Other agents that list no models still run their own default.
+    await expect(
+      startThread({ ...agy("9"), dialectId: undefined }),
+    ).resolves.toBeDefined();
+
+    // A resumed session keeps its saved model: no blind switch, and the prompt goes out.
+    const requestLog = join(workspaceDir, "agy-resume.jsonl");
+    const threadId = "thread-agy-resume-unlisted";
+    const resumeId = sendRequest("thread/resume", {
+      threadId,
+      cwd: workspaceDir,
+      instructionMode: "append",
+      options: executionOptions({
+        model: "fake/strong",
+        providerOptions: {
+          acpDialect: "antigravity",
+          acpLaunchSpec: acpLaunchSpec({
+            envVars: {
+              ...agy("9").envVars,
+              FAKE_ACP_LOAD_SESSION: "1",
+              FAKE_ACP_REQUEST_LOG: requestLog,
+            },
+          }),
+        },
+      }),
+      providerThreadId: "agy-saved-session",
+    });
+    const resumed = providerThreadIdOf(await waitForResponse(resumeId));
+    expect(resumed).toBe("agy-saved-session");
+    startedProviderThreadIds.push(resumed);
+    roomThreadIdByProviderThreadId.set(resumed, threadId);
+    const turn = sendTurnRequest("turn/start", resumed, {
+      input: [{ type: "text", text: "hello", mentions: [] }],
+    });
+    expect((await waitForResponse(turn)).error).toBeUndefined();
+    const methods = await waitFor(() => {
+      const logged = loggedAcpRequests(requestLog).map(({ method }) => method);
+      return logged.includes("session/prompt") ? logged : undefined;
+    }, "the resumed prompt");
+    expect(methods).not.toContain("session/set_config_option");
+  }, 15_000);
+
+  it("ends a model retry wait on Stop or release, and sends no prompt (#3036)", async () => {
+    const promptLog = join(workspaceDir, "prompts.log");
+    const envVars = {
+      FAKE_ACP_MODEL_CONFIG: "1",
+      FAKE_ACP_PROMPT_LOG: promptLog,
+    };
+    // The new agent rejects its first model try (set_config_option, then set_model), then waits to retry.
+    const rejecting = (log: string) => ({
+      ...envVars,
+      FAKE_ACP_MODEL_REJECTS: "2",
+      FAKE_ACP_REQUEST_LOG: log,
+    });
+    const rejected = (log: string) =>
+      waitFor(
+        () =>
+          (existsSync(log) &&
+            readFileSync(log, "utf8").includes('"session/set_model"')) ||
+          undefined,
+        "the rejected model",
+      );
+
+    // Stop while a turn's new model rebuilds the session.
+    const { bbThreadId, providerThreadId } = await startThread({
+      envVars,
+      model: "fake/default",
+    });
+    const turn = sendTurnRequest("turn/start", providerThreadId, {
+      input: [{ type: "text", text: "one", mentions: [] }],
+      options: executionOptions({
+        model: "fake/strong",
+        envVars: rejecting(join(workspaceDir, "turn.log")),
+        providerOptions: { acpLaunchSpec: acpLaunchSpec({ envVars }) },
+      }),
+    });
+    await rejected(join(workspaceDir, "turn.log"));
+    handleLine(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        method: "thread/stopRequested",
+        params: { threadId: bbThreadId },
+      }),
+    );
+    expect((await waitForResponse(turn)).error).toMatchObject({
+      message: expect.stringContaining("not sent"),
+      data: { reason: "stopped_before_send" },
+    });
+    expect(existsSync(promptLog)).toBe(false);
+
+    // Release while a new thread waits: its start fails now, not a second later.
+    const threadId = "thread-release-during-model-retry";
+    const start = sendRequest("thread/start", {
+      threadId,
+      cwd: workspaceDir,
+      instructionMode: "append",
+      options: executionOptions({
+        model: "fake/strong",
+        providerOptions: {
+          acpLaunchSpec: acpLaunchSpec({
+            envVars: rejecting(join(workspaceDir, "start.log")),
+          }),
+        },
+      }),
+    });
+    await rejected(join(workspaceDir, "start.log"));
+    await waitForResponse(
+      sendRequest("thread/stop", {
+        threadId,
+        providerThreadId: threadId,
+        intent: "release",
+        activeTurnId: null,
+      }),
+    );
+    const released = Date.now();
+    expect((await waitForResponse(start)).error?.message).toContain(
+      "not running",
+    );
+    expect(Date.now() - released).toBeLessThan(500);
+  });
+
   it("rebuilds the session when a turn picks a different model", async () => {
     const envVars = { FAKE_ACP_MODEL_CONFIG: "1" };
     const { providerThreadId } = await startThread({
@@ -1603,6 +1837,134 @@ describe("acp bridge", () => {
     expect(
       output.messages.some((message) => message.method === "session/replaced"),
     ).toBe(true);
+  });
+
+  it("switches Hermes models in place and keeps the session alive when a model is rejected (#2822)", async () => {
+    const envVars = { FAKE_ACP_MODEL_CONFIG: "1" };
+    const { providerThreadId } = await startThread({
+      dialectId: "hermes",
+      envVars,
+      model: "fake/default",
+    });
+
+    // Rejected switch leaves the working session intact instead of tearing it down.
+    const rejected = sendTurnRequest("turn/start", providerThreadId, {
+      input: [{ type: "text", text: "echo-selected-model", mentions: [] }],
+      options: executionOptions({
+        model: "fake/gone",
+        providerOptions: {
+          acpDialect: "hermes",
+          acpLaunchSpec: acpLaunchSpec({ envVars }),
+        },
+      }),
+    });
+    expect((await waitForResponse(rejected)).error?.message).toContain(
+      'Model "fake/gone" rejected',
+    );
+
+    // Switching to a valid model works right away on the same session (no session/replaced).
+    const recovered = sendTurnRequest("turn/start", providerThreadId, {
+      input: [{ type: "text", text: "echo-selected-model", mentions: [] }],
+      options: executionOptions({
+        model: "fake/strong",
+        providerOptions: {
+          acpDialect: "hermes",
+          acpLaunchSpec: acpLaunchSpec({ envVars }),
+        },
+      }),
+    });
+    expect((await waitForResponse(recovered)).error).toBeUndefined();
+    await waitForTurnCompleted();
+
+    expect(agentMessageTexts()).toContain("selected-model:fake/strong");
+    expect(
+      output.messages.some((message) => message.method === "session/replaced"),
+    ).toBe(false);
+  });
+
+  it("restores the working session in the background when a rebuild rejects a new model (#2822)", async () => {
+    const envVars = { FAKE_ACP_MODEL_CONFIG: "1", FAKE_ACP_LOAD_SESSION: "1" };
+    const { providerThreadId } = await startThread({
+      envVars,
+      model: "fake/default",
+    });
+
+    const rejected = sendTurnRequest("turn/start", providerThreadId, {
+      input: [{ type: "text", text: "echo-selected-model", mentions: [] }],
+      options: executionOptions({
+        model: "fake/gone",
+        providerOptions: { acpLaunchSpec: acpLaunchSpec({ envVars }) },
+      }),
+    });
+    expect((await waitForResponse(rejected)).error?.message).toContain(
+      'Model "fake/gone" rejected',
+    );
+
+    // Next turn waits for the background restore instead of failing with "No active ACP session".
+    const recovered = sendTurnRequest("turn/start", providerThreadId, {
+      input: [{ type: "text", text: "echo-selected-model", mentions: [] }],
+      options: executionOptions({
+        model: "fake/default",
+        providerOptions: { acpLaunchSpec: acpLaunchSpec({ envVars }) },
+      }),
+    });
+    expect((await waitForResponse(recovered)).error).toBeUndefined();
+    await waitForTurnCompleted();
+
+    expect(agentMessageTexts()).toContain("selected-model:fake/default");
+  });
+
+  it("cancels a hung background restore on thread/stop without blocking (#2822)", async () => {
+    const requestLog = join(workspaceDir, "hung-restore-requests.jsonl");
+    const { bbThreadId, providerThreadId } = await startThread({
+      envVars: {
+        FAKE_ACP_MODEL_CONFIG: "1",
+        FAKE_ACP_LOAD_SESSION: "1",
+        FAKE_ACP_HANG_LOAD: "1",
+        FAKE_ACP_REQUEST_LOG: requestLog,
+      },
+      model: "fake/default",
+    });
+
+    // Rebuild with a rejected model uses non-hanging load, then schedules background restore with the hanging env.
+    const rejected = sendTurnRequest("turn/start", providerThreadId, {
+      input: [{ type: "text", text: "echo-selected-model", mentions: [] }],
+      options: executionOptions({
+        model: "fake/gone",
+        envVars: { FAKE_ACP_HANG_LOAD: "0" },
+        providerOptions: {
+          acpLaunchSpec: acpLaunchSpec({
+            envVars: {
+              FAKE_ACP_MODEL_CONFIG: "1",
+              FAKE_ACP_LOAD_SESSION: "1",
+              FAKE_ACP_HANG_LOAD: "1",
+              FAKE_ACP_REQUEST_LOG: requestLog,
+            },
+          }),
+        },
+      }),
+    });
+    expect((await waitForResponse(rejected)).error?.message).toContain(
+      'Model "fake/gone" rejected',
+    );
+
+    // Wait for the background restore's hanging session/load (2nd session/load after the rebuild's).
+    await waitFor(() => {
+      if (!existsSync(requestLog)) return false;
+      const loads = readFileSync(requestLog, "utf8")
+        .trim()
+        .split("\n")
+        .filter((line) => line.includes('"session/load"'));
+      return loads.length >= 2;
+    }, "background restore session/load");
+
+    const stopId = sendRequest("thread/stop", {
+      threadId: bbThreadId,
+      providerThreadId,
+      intent: "interrupt",
+      activeTurnId: null,
+    });
+    expect((await waitForResponse(stopId)).error).toBeUndefined();
   });
 
   it("selects ACP-native models from session models state", async () => {
@@ -2014,6 +2376,94 @@ describe("acp bridge", () => {
     },
   );
 
+  const compactionLimit = "The compaction request cannot be reduced further without losing the latest exchange or checkpoint";
+  it.each([
+    { dialectId: "opencode", message: compactionLimit, hint: true },
+    { dialectId: "opencode", message: "Internal error: Session too large to compact - context exceeds model limit even after stripping media", hint: true },
+    { dialectId: undefined, message: compactionLimit, hint: false },
+    { dialectId: "opencode", message: "Input file is too large to compact", hint: false },
+  ])("hints a new thread only for OpenCode's compaction limit error (#2780): %o", async ({ dialectId, message, hint }) => {
+    const envVars = { FAKE_ACP_CLOSED_STREAM_FILE: join(workspaceDir, "closed"), FAKE_ACP_CLOSED_STREAM_ERROR: JSON.stringify({ code: -32603, message }) };
+    const { providerThreadId } = await startThread({ envVars, ...(dialectId ? { dialectId } : {}) });
+    for (const [index, text] of ["one", "two"].entries()) {
+      sendTurnRequest("turn/start", providerThreadId, { input: [{ type: "text", text, mentions: [] }] });
+      await waitFor(() => threadEventsOfType("turn/completed")[index], text);
+    }
+    expect(notifications("error")[0]?.params).toMatchObject({
+      message: hint ? expect.stringMatching(/^This chat is too long.*child\)\. (?:The compaction request cannot|Internal error: Session too large)/) : message,
+    });
+  });
+
+  const firstReplyHint =
+    /^The agent's starting prompt and your message don't fit.*new thread with a shorter message.*larger window\. The compaction/;
+  it.each<{ restore?: Record<string, string>; fork?: true; hint: RegExp }>([
+    { restore: undefined, hint: firstReplyHint },
+    {
+      restore: { FAKE_ACP_REPLY_ON_LOAD: "1" },
+      hint: /^This chat is too long.*child\)\. The compaction/,
+    },
+    { restore: {}, hint: firstReplyHint },
+    {
+      restore: { FAKE_ACP_REPLY_ON_LOAD: "1", FAKE_ACP_FAIL_LOAD: "1" },
+      hint: firstReplyHint,
+    },
+    { fork: true, hint: /^This chat is too long.*child\)\. The compaction/ },
+  ])(
+    "advises a larger context window for OpenCode's compaction limit before the agent's first reply (#3107): %o",
+    async ({ restore, fork, hint }) => {
+      const envVars = {
+        ...restore,
+        FAKE_ACP_LOAD_SESSION: "1",
+        FAKE_ACP_FORK_SESSION: "1",
+        FAKE_ACP_PROMPT_ERROR: JSON.stringify({
+          code: -32603,
+          message: compactionLimit,
+        }),
+      };
+      const started = await startThread({ envVars, dialectId: "opencode" });
+      let { providerThreadId } = started;
+      const options = executionOptions({
+        providerOptions: {
+          acpDialect: "opencode",
+          acpLaunchSpec: acpLaunchSpec({ envVars }),
+        },
+      });
+      if (fork) {
+        const forkId = sendRequest("thread/fork", {
+          threadId: "thread-fork-3107",
+          cwd: workspaceDir,
+          instructionMode: "append",
+          options,
+          sourceProviderThreadId: providerThreadId,
+        });
+        providerThreadId = providerThreadIdOf(await waitForResponse(forkId));
+        startedProviderThreadIds.push(providerThreadId);
+      }
+      if (restore) {
+        await stopThread(providerThreadId);
+        const resumeId = sendRequest("thread/resume", {
+          threadId: started.bbThreadId,
+          cwd: workspaceDir,
+          instructionMode: "append",
+          options,
+          providerThreadId,
+        });
+        providerThreadId = providerThreadIdOf(await waitForResponse(resumeId));
+      }
+      for (const [index, text] of ["one", "two"].entries()) {
+        sendTurnRequest("turn/start", providerThreadId, {
+          input: [{ type: "text", text, mentions: [] }],
+        });
+        await waitFor(() => threadEventsOfType("turn/completed")[index], text);
+      }
+      expect(notifications("error").map((error) => error.params)).toEqual(
+        [0, 1].map(() =>
+          expect.objectContaining({ message: expect.stringMatching(hint) }),
+        ),
+      );
+    },
+  );
+
   it("authenticates ACP sessions with cached tokens when advertised", async () => {
     const { providerThreadId } = await startThread({
       envVars: { FAKE_ACP_AUTH_METHODS: "cached_token" },
@@ -2193,10 +2643,10 @@ describe("acp bridge", () => {
     const env = new Map(
       mcpServerConfig.env.map(({ name, value }) => [name, value]),
     );
-    const host = env.get("BB_ACP_DYNAMIC_TOOL_HOST");
-    const port = Number(env.get("BB_ACP_DYNAMIC_TOOL_PORT"));
-    const threadId = env.get("BB_ACP_DYNAMIC_TOOL_THREAD_ID");
-    const token = env.get("BB_ACP_DYNAMIC_TOOL_TOKEN");
+    const host = env.get("ROOM_ACP_DYNAMIC_TOOL_HOST");
+    const port = Number(env.get("ROOM_ACP_DYNAMIC_TOOL_PORT"));
+    const threadId = env.get("ROOM_ACP_DYNAMIC_TOOL_THREAD_ID");
+    const token = env.get("ROOM_ACP_DYNAMIC_TOOL_TOKEN");
     if (!host || !Number.isInteger(port) || !threadId || !token) {
       throw new Error("MCP server config is missing dynamic tool bridge env");
     }
@@ -2288,10 +2738,10 @@ describe("acp bridge", () => {
       const env = new Map(
         mcpServerConfig.env.map(({ name, value }) => [name, value]),
       );
-      const host = env.get("BB_ACP_DYNAMIC_TOOL_HOST");
-      const port = Number(env.get("BB_ACP_DYNAMIC_TOOL_PORT"));
-      const threadId = env.get("BB_ACP_DYNAMIC_TOOL_THREAD_ID");
-      const token = env.get("BB_ACP_DYNAMIC_TOOL_TOKEN");
+      const host = env.get("ROOM_ACP_DYNAMIC_TOOL_HOST");
+      const port = Number(env.get("ROOM_ACP_DYNAMIC_TOOL_PORT"));
+      const threadId = env.get("ROOM_ACP_DYNAMIC_TOOL_THREAD_ID");
+      const token = env.get("ROOM_ACP_DYNAMIC_TOOL_TOKEN");
       if (!host || !Number.isInteger(port) || !threadId || !token) {
         throw new Error("MCP server config is missing dynamic tool bridge env");
       }
@@ -2393,10 +2843,10 @@ describe("acp bridge", () => {
     const env = new Map(
       mcpServerConfig.env.map(({ name, value }) => [name, value]),
     );
-    const host = env.get("BB_ACP_DYNAMIC_TOOL_HOST");
-    const port = Number(env.get("BB_ACP_DYNAMIC_TOOL_PORT"));
-    const threadId = env.get("BB_ACP_DYNAMIC_TOOL_THREAD_ID");
-    const token = env.get("BB_ACP_DYNAMIC_TOOL_TOKEN");
+    const host = env.get("ROOM_ACP_DYNAMIC_TOOL_HOST");
+    const port = Number(env.get("ROOM_ACP_DYNAMIC_TOOL_PORT"));
+    const threadId = env.get("ROOM_ACP_DYNAMIC_TOOL_THREAD_ID");
+    const token = env.get("ROOM_ACP_DYNAMIC_TOOL_TOKEN");
     if (!host || !Number.isInteger(port) || !threadId || !token) {
       throw new Error("MCP server config is missing dynamic tool bridge env");
     }
@@ -2981,6 +3431,78 @@ describe("acp bridge", () => {
     expect(await waitForTurnCompleted()).toMatchObject({ status: "failed" });
   });
 
+  it("fails an Antigravity turn whose reply is its quota notice, as a limit", async () => {
+    const { providerThreadId } = await startThread({ dialectId: "antigravity" });
+    await waitForResponse(
+      sendTurnRequest("turn/start", providerThreadId, {
+        input: [{ type: "text", text: "quota-reply", mentions: [] }],
+      }),
+    );
+
+    expect(await waitForTurnCompleted()).toMatchObject({ status: "failed" });
+    expect(agentMessageTexts().join("")).not.toContain("Individual quota");
+    expect(threadEventsOfType("provider/error").at(-1)).toMatchObject({
+      detail: "Individual quota reached. Resets in 24m24s.",
+      errorInfo: { category: "rate-limit", httpStatusCode: 429 },
+    });
+  });
+
+  it.each([{ providerId: "acp-omp" }, { providerId: undefined }])(
+    "fails an omp turn whose whole reply is its relayed 429, blocked until its retry-after if the provider is known (#3217): %o",
+    async ({ providerId }) => {
+      const limit = `429 {"type":"error","error":{"type":"rate_limit_error","message":"This request would exceed your account's rate limit. Please try again later."},"request_id":"req_1"} retry-after-ms=1087000`;
+      const { providerThreadId } = await startThread({
+        dialectId: "omp",
+        ...(providerId ? { providerId } : {}),
+      });
+      const sentAt = Date.now();
+      await waitForResponse(
+        sendTurnRequest("turn/start", providerThreadId, {
+          input: [{ type: "text", text: `reply:${limit}`, mentions: [] }],
+        }),
+      );
+
+      expect(await waitForTurnCompleted()).toMatchObject({ status: "failed" });
+      expect(agentMessageTexts().join("")).not.toContain("rate_limit_error");
+      expect(threadEventsOfType("provider/error").at(-1)).toMatchObject({
+        detail: limit,
+        errorInfo: { category: "rate-limit", httpStatusCode: 429 },
+      });
+      const updates = threadEventsOfType("provider/rateLimits/updated") as {
+        rateLimits: { windows: { resetsAtMs: number }[] };
+      }[];
+      if (providerId === undefined) {
+        expect(updates).toHaveLength(0);
+        return;
+      }
+      expect(updates[0]?.rateLimits).toMatchObject({
+        providerId,
+        status: "blocked",
+        kind: "subscription-window",
+      });
+      expect(
+        updates[0]?.rateLimits.windows[0]?.resetsAtMs,
+      ).toBeGreaterThanOrEqual(sentAt + 1_087_000);
+    },
+  );
+
+  it("completes an omp reply that only quotes a 429 (#3217)", async () => {
+    const reply = `429 {"type":"error","error":{"type":"rate_limit_error"}} is Anthropic's rate-limit error.`;
+    const { providerThreadId } = await startThread({
+      dialectId: "omp",
+      providerId: "acp-omp",
+    });
+    await waitForResponse(
+      sendTurnRequest("turn/start", providerThreadId, {
+        input: [{ type: "text", text: `reply:${reply}`, mentions: [] }],
+      }),
+    );
+
+    expect(await waitForTurnCompleted()).toMatchObject({ status: "completed" });
+    expect(agentMessageTexts().join("")).toBe(reply);
+    expect(threadEventsOfType("provider/rateLimits/updated")).toHaveLength(0);
+  });
+
   it("delivers stacked steers on the same turn", async () => {
     const { providerThreadId } = await startThread();
     const turnId = sendTurnRequest("turn/start", providerThreadId, {
@@ -3285,14 +3807,14 @@ describe("acp bridge", () => {
     };
 
     /** Runs one prompt turn to its end, then returns how the agent sends updates on its own. */
-    async function afterFirstTurn(): Promise<{
+    async function afterFirstTurn(extraEnv?: Record<string, string>): Promise<{
       bbThreadId: string;
       providerThreadId: string;
       wake: (...updates: object[]) => Promise<void>;
     }> {
       const wakeFile = join(workspaceDir, "wake");
       const thread = await startThread({
-        envVars: { FAKE_ACP_WAKE_FILE: wakeFile },
+        envVars: { FAKE_ACP_WAKE_FILE: wakeFile, ...extraEnv },
       });
       vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
       sendTurnRequest("turn/start", thread.providerThreadId, {
@@ -3392,6 +3914,36 @@ describe("acp bridge", () => {
       });
       startedProviderThreadIds.pop();
     });
+
+    it("stays armed when a follow-up prompt fails on a live session", async () => {
+      const { providerThreadId, wake } = await afterFirstTurn({
+        FAKE_ACP_CLOSED_STREAM_FILE: join(workspaceDir, "closed-stream"),
+        FAKE_ACP_CLOSED_STREAM_ERROR: JSON.stringify({
+          code: -32000,
+          message: "Temporary prompt failure",
+        }),
+      });
+      sendTurnRequest("turn/start", providerThreadId, {
+        input: [{ type: "text", text: "follow-up", mentions: [] }],
+      });
+      await settle(() => count("turn/completed") === 2);
+      expect(threadEventsOfType("turn/completed")[1]).toMatchObject({
+        status: "failed",
+      });
+
+      await vi.advanceTimersByTimeAsync(2_000);
+      await wake(chunk("background done"));
+      await settle(() => agentMessageTexts().includes("background done"));
+      expect(turns()).toEqual([3, 2]);
+
+      // The failed follow-up's error must not hide an exit during the background turn.
+      process.kill(Number(providerThreadId.replace("fake-sess-", "")));
+      await settle(() => count("turn/completed") === 3);
+      expect(threadEventsOfType("turn/completed")[2]).toMatchObject({
+        status: "failed",
+      });
+      startedProviderThreadIds.pop();
+    });
   });
 
   it("rejects steers when no turn is active", async () => {
@@ -3459,6 +4011,70 @@ describe("acp bridge", () => {
     expect(notifications("error")).toEqual([]);
     startedProviderThreadIds.pop();
   }, 15_000);
+
+  it("settles the turn interrupted when a cancelled prompt rejects with a JSON-RPC error or stops with intent release", async () => {
+    const first = await startThread();
+    const firstTurnId = sendTurnRequest("turn/start", first.providerThreadId, {
+      input: [{ type: "text", text: "hang-cancel-error", mentions: [] }],
+    });
+    await waitForResponse(firstTurnId);
+
+    const firstStopId = sendRequest("thread/stop", {
+      threadId: first.bbThreadId,
+      providerThreadId: first.providerThreadId,
+      intent: "interrupt",
+      activeTurnId: null,
+    });
+    expect((await waitForResponse(firstStopId)).result).toEqual({ ok: true });
+    expect(threadEventsOfType("turn/completed")).toEqual([
+      expect.objectContaining({ status: "interrupted" }),
+    ]);
+    expect(notifications("error")).toEqual([]);
+    startedProviderThreadIds.pop();
+
+    const second = await startThread();
+    const secondTurnId = sendTurnRequest(
+      "turn/start",
+      second.providerThreadId,
+      {
+        input: [{ type: "text", text: "hang", mentions: [] }],
+      },
+    );
+    await waitForResponse(secondTurnId);
+
+    const releaseId = sendRequest("thread/stop", {
+      threadId: second.bbThreadId,
+      providerThreadId: second.providerThreadId,
+      intent: "release",
+      activeTurnId: null,
+    });
+    expect((await waitForResponse(releaseId)).result).toEqual({ ok: true });
+    expect(threadEventsOfType("turn/completed")).toHaveLength(2);
+    expect(threadEventsOfType("turn/completed")[1]).toMatchObject({
+      status: "interrupted",
+    });
+    startedProviderThreadIds.pop();
+  });
+
+  it("preserves a weekly-limit prompt error when the agent exits right after", async () => {
+    const limitMessage =
+      "You've hit your weekly limit · resets Nov 30 at 8pm (America/New_York)";
+    const { providerThreadId } = await startThread();
+    const turnId = sendTurnRequest("turn/start", providerThreadId, {
+      input: [{ type: "text", text: "weekly-limit-exit", mentions: [] }],
+    });
+    await waitForResponse(turnId);
+
+    const completed = await waitForTurnCompleted();
+    expect(completed).toMatchObject({ status: "failed" });
+    expect(threadEventsOfType("provider/error")).toEqual([
+      expect.objectContaining({
+        detail: limitMessage,
+        errorInfo: expect.objectContaining({ category: "rate-limit" }),
+      }),
+    ]);
+    startedProviderThreadIds.pop();
+  });
 
   it("forks an advertised ACP session with the target cwd and MCP servers", async () => {
     const forkLog = join(workspaceDir, "fork-params.json");
@@ -3638,6 +4254,108 @@ describe("acp bridge", () => {
     });
     expect(threadEventsOfType("provider/warning")).toHaveLength(0);
     startedProviderThreadIds.push(first.providerThreadId);
+  });
+
+  it("restores an Antigravity session where the thread is now, not in the folder saved in it (#3060)", async () => {
+    const id = "6c13c1c5-13cd-465f-8ae6-6bbabb1faac6";
+    const home = join(workspaceDir, "home");
+    const file = join(
+      home,
+      ".gemini",
+      "antigravity-cli",
+      "conversations",
+      `${id}.db`,
+    );
+    mkdirSync(dirname(file), { recursive: true });
+    // agy's saved workspace, where its commands run: field 1 holds the folder, field 7 lists it.
+    const field = (key: number, value: Buffer) =>
+      Buffer.concat([Buffer.from([key, value.length]), value]);
+    const workspace = (uri: string) =>
+      Buffer.concat([
+        field(0x0a, field(0x0a, Buffer.from(uri))),
+        field(0x3a, Buffer.from(uri)),
+      ]);
+    const db = new DatabaseSync(file);
+    db.exec(
+      'CREATE TABLE `trajectory_metadata_blob` (`id` text DEFAULT "main",`data` blob,PRIMARY KEY (`id`)); CREATE TABLE trajectory_meta (cascade_id text)',
+    );
+    db.prepare("INSERT INTO trajectory_meta VALUES (?)").run(id);
+    db.prepare("INSERT INTO trajectory_metadata_blob VALUES ('main', ?)").run(
+      workspace("file:///old/checkout"),
+    );
+    db.close();
+
+    const resumeId = sendRequest("thread/resume", {
+      threadId: "thread-agy-switched",
+      cwd: workspaceDir,
+      instructionMode: "append",
+      options: executionOptions({
+        providerOptions: {
+          acpDialect: "antigravity",
+          acpLaunchSpec: acpLaunchSpec({
+            envVars: { FAKE_ACP_LOAD_SESSION: "1", HOME: home },
+          }),
+        },
+      }),
+      providerThreadId: id,
+    });
+    expect((await waitForResponse(resumeId)).result).toMatchObject({
+      providerThreadId: id,
+      sessionRestorable: true,
+    });
+    startedProviderThreadIds.push(id);
+    const saved = new DatabaseSync(file, { readOnly: true });
+    const blob = Buffer.from(
+      saved.prepare("SELECT data FROM trajectory_metadata_blob").get()!
+        .data as Uint8Array,
+    );
+    saved.close();
+    expect(blob).toEqual(workspace(pathToFileURL(workspaceDir).href));
+  });
+
+  it("Stop ends a reopen whose session/load never answers, for any agent", async () => {
+    const first = await startThread({
+      envVars: { FAKE_ACP_LOAD_SESSION: "1" },
+    });
+    await stopThread(first.providerThreadId);
+    startedProviderThreadIds.pop();
+    const requestLog = join(workspaceDir, "requests.log");
+
+    const resumeId = sendRequest("thread/resume", {
+      threadId: first.bbThreadId,
+      cwd: workspaceDir,
+      instructionMode: "append",
+      options: executionOptions({
+        providerOptions: {
+          acpLaunchSpec: acpLaunchSpec({
+            envVars: {
+              FAKE_ACP_LOAD_SESSION: "1",
+              FAKE_ACP_HANG_LOAD: "1",
+              FAKE_ACP_REQUEST_LOG: requestLog,
+            },
+          }),
+        },
+      }),
+      providerThreadId: first.providerThreadId,
+    });
+    await waitFor(
+      () =>
+        existsSync(requestLog) &&
+        readFileSync(requestLog, "utf8").includes('"session/load"')
+          ? true
+          : undefined,
+      "the agent to get session/load",
+    );
+    handleLine(
+      JSON.stringify({
+        jsonrpc: "2.0",
+        method: "thread/stopRequested",
+        params: { threadId: first.bbThreadId },
+      }),
+    );
+
+    const response = await waitForResponse(resumeId);
+    expect(response.error).toBeDefined();
   });
 
   it("emits session.reset after identity at every construction (start, resume, fork)", async () => {
@@ -3984,6 +4702,14 @@ describe("acp bridge", () => {
       input: [{ type: "text", text: "die", mentions: [] }],
     });
     await waitForResponse(turnId);
+
+    const completed = await waitForTurnCompleted();
+    expect(completed).toMatchObject({ status: "failed" });
+    expect(threadEventsOfType("provider/error")).toEqual([
+      expect.objectContaining({
+        detail: expect.stringMatching(/exited unexpectedly/i),
+      }),
+    ]);
 
     const errors = await waitFor(() => {
       const errorNotifications = notifications("error");

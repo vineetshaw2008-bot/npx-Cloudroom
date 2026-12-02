@@ -6,6 +6,7 @@ import type { PluginThreadEventEmitter } from "./plugin-service.js";
 const pendingThreadEvents = new Map<string, ReturnType<typeof setTimeout>>();
 
 let emitter: PluginThreadEventEmitter | undefined;
+let onThreadIdle: ((threadId: string) => void) | undefined;
 
 export function setPluginThreadEventEmitter(
   next: PluginThreadEventEmitter | undefined,
@@ -13,6 +14,12 @@ export function setPluginThreadEventEmitter(
   for (const timer of pendingThreadEvents.values()) clearTimeout(timer);
   pendingThreadEvents.clear();
   emitter = next;
+}
+
+export function setThreadIdleListener(
+  next: ((threadId: string) => void) | undefined,
+): void {
+  onThreadIdle = next;
 }
 
 export function emitPluginThreadCreated(thread: Thread): void {
@@ -29,6 +36,14 @@ export function emitPluginThreadArchived(thread: Thread): void {
 
 export function emitPluginThreadUnarchived(thread: Thread): void {
   emitter?.emitThreadUnarchived(thread);
+}
+
+/** Called after a `threads.update` that moved the thread to another parent commits. */
+export function emitPluginThreadParentChanged(
+  thread: Thread,
+  previousParentThreadId: string | null,
+): void {
+  emitter?.emitThreadParentChanged(thread, previousParentThreadId);
 }
 
 export function emitPluginThreadDeleted(thread: Thread): void {
@@ -68,6 +83,25 @@ export function emitPluginTurnFailed(threadId: string): void {
   emitter?.emitTurnFailed(threadId);
 }
 
+const HELD_TURN_FAILURES_WAIT_MS = 30_000;
+
+/**
+ * Waits, at most 30 s, until turns that failed while plugins were starting have reached their handlers, so a
+ * restart's retry is already queued when a parent hears that its child failed. Resolves at once otherwise.
+ */
+export async function waitForHeldTurnFailures(): Promise<void> {
+  const settled = emitter?.turnFailuresSettled();
+  if (!settled) return;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  await Promise.race([
+    settled,
+    new Promise<void>(
+      (resolve) => (timer = setTimeout(resolve, HELD_TURN_FAILURES_WAIT_MS)),
+    ),
+  ]);
+  clearTimeout(timer);
+}
+
 /**
  * Called with every lifecycle-event outcome; forwards applied transitions
  * into `active`/`idle`/`error` as their curated plugin lifecycle events.
@@ -95,6 +129,7 @@ export function emitPluginThreadStatusEntered(thread: Thread): void {
     emitter?.emitThreadActive(thread);
   } else if (thread.status === "idle") {
     emitter?.emitThreadIdle(thread);
+    onThreadIdle?.(thread.id);
   } else if (thread.status === "error") {
     emitter?.emitThreadFailed(thread);
   }

@@ -1,23 +1,29 @@
 import type {
-  BbPluginApi,
+  RoomPluginApi,
   PluginCliContext,
   PluginCliResult,
   PluginInteractionResult,
-} from "@get-bb/plugin-sdk";
+} from "@cloudroom/plugin-sdk";
 import { z } from "zod";
 import {
   ACTIVE_CHANGED_CHANNEL,
   APPROVAL_RENDERER_ID,
+  BROWSER_SETUP_RENDERER_ID,
   approvalResponseSchema,
-  appSchema,
+  browserSetupResponseSchema,
   hostContract,
   rpcContract,
   type AppIdentity,
+  type BrowserControlStatus,
+  type GrantedThread,
   type HostStatus,
 } from "./contract.js";
 import {
   BLOCKED_TOOLS,
+  BROWSER_TOOLS,
   CLIPBOARD,
+  FREE_TOOLS,
+  ISOLATED_BROWSER,
   LIME_CURSOR_SUFFIX,
   PID_REQUIRED_TOOLS,
   WHOLE_SCREEN,
@@ -25,27 +31,26 @@ import {
 
 const APPROVAL_WAIT_MS = 90_000;
 const APP_BUSY_MS = 60_000;
-const ALWAYS_KEY = "always-allowed";
 
 export const commands = [
   {
     name: "status",
-    summary: "Show driver, macOS permission, and approval status",
+    summary: "Show driver, macOS permission, browser control, and approval status",
     usage: "room-cli computer-use status [--json]",
   },
   {
     name: "setup",
-    summary: "Ask macOS for Accessibility (and Screen Recording with --screen-recording)",
-    usage: "room-cli computer-use setup [--screen-recording]",
+    summary: "Ask macOS for permissions, or set up background browser control (--browser)",
+    usage: "room-cli computer-use setup [--screen-recording | --browser]",
   },
   {
     name: "tools",
-    summary: "List every Cua Driver tool, or describe one",
+    summary: "List the Cua Driver tools agents can call, or describe one",
     usage: "room-cli computer-use tools [<tool>]",
   },
   {
     name: "call",
-    summary: "Run one Cua Driver tool; Cloudroom asks the user before each new app",
+    summary: "Run one Cua Driver tool; Cloudroom asks the user once per thread",
     usage: "room-cli computer-use call <tool> ['<json-args>'] [--purpose <text>]",
   },
 ];
@@ -53,7 +58,22 @@ export const commands = [
 const threadHostSchema = z.object({
   host: z.object({ id: z.string() }).nullable().optional(),
   providerId: z.string().nullable().optional(),
+  executionTarget: z.string().nullable().optional(),
+  status: z.string().nullable().optional(),
 });
+
+function parseBrowserAppName(argv: string[]): string | null {
+  for (let index = 1; index < argv.length; index++) {
+    if (argv[index] === "--app") {
+      const value = argv[++index]?.trim();
+      if (value) return value.slice(0, 64);
+      continue;
+    }
+    const value = argv[index]?.trim();
+    if (value && !value.startsWith("-")) return value.slice(0, 64);
+  }
+  return null;
+}
 
 export function decideGate(args: {
   tool: string;
@@ -64,17 +84,21 @@ export function decideGate(args: {
   | { kind: "name"; name: string }
   | { kind: "screen" }
   | { kind: "clipboard" }
+  | { kind: "isolated_browser" }
   | { kind: "error"; message: string } {
   const { tool, input } = args;
   if (BLOCKED_TOOLS.has(tool))
     return { kind: "error", message: `${tool} is not available to agents in Cloudroom.` };
+  if (tool === "browser_prepare" && input.allow_launch === true)
+    return { kind: "isolated_browser" };
   if (tool === "launch_app") {
     const name = input.bundle_id ?? input.name;
     return typeof name === "string" && name
       ? { kind: "name", name }
       : { kind: "error", message: "launch_app needs bundle_id or name." };
   }
-  if (tool === "get_desktop_state") return { kind: "screen" };
+  if (tool === "get_desktop_state" || tool === "move_cursor" || tool === "start_recording")
+    return { kind: "screen" };
   // The clipboard can hold passwords and tokens, and a write replaces what the user copied (#1960).
   if (tool === "clipboard_read" || tool === "clipboard_write")
     return { kind: "clipboard" };
@@ -82,29 +106,158 @@ export function decideGate(args: {
   if (typeof input.pid === "number") return { kind: "pid", pid: input.pid };
   if (PID_REQUIRED_TOOLS.has(tool))
     return { kind: "error", message: `${tool} needs a pid so Cloudroom knows which app you are controlling. Find it with list_apps or list_windows.` };
-  return { kind: "free" };
+  if (input.delivery_mode === "foreground") return { kind: "screen" };
+  if (BROWSER_TOOLS.has(tool) || tool.startsWith("browser_"))
+    return { kind: "isolated_browser" };
+  if (FREE_TOOLS.has(tool)) return { kind: "free" };
+  return { kind: "screen" };
 }
 
-export function takesForeground(tool: string, input: Record<string, unknown>): boolean {
-  return tool === "bring_to_front" || tool === "move_cursor" || input.delivery_mode === "foreground";
+const CLOUDROOM_BUNDLE_ID = "dev.cloudroom.gui";
+
+export function isCloudroomApp(key: string, selfBundleId?: string | null): boolean {
+  const target = key.trim().toLowerCase();
+  if (!target) return false;
+  const ids = [CLOUDROOM_BUNDLE_ID];
+  const extra = selfBundleId?.trim().toLowerCase();
+  if (extra && extra !== "com.github.electron" && !ids.includes(extra)) ids.push(extra);
+  return ids.some((id) => target === id || target.startsWith(`${id}.`));
 }
 
+const BROWSER_APP_RE =
+  /^(?:com\.brave\.(?:browser|origin)|com\.google\.chrome|org\.chromium\.chromium|com\.microsoft\.edgemac|company\.thebrowser\.(?:browser|dia)|ai\.perplexity\.comet|com\.apple\.safari(?:technologypreview)?|org\.mozilla\.(?:firefox(?:developeredition)?|nightly)|com\.vivaldi\.vivaldi|com\.operasoftware\.opera(?:gx)?|app\.zen-browser\.zen|com\.kagi\.kagimacos|net\.imput\.helium)(?:$|\.)|^(?:brave|google-chrome|chrome|chromium|msedge|microsoft-edge|firefox|vivaldi|opera|zen)(?:[-.]|$)/i;
+const CHROMIUM_BROWSER_APP_RE =
+  /^(?:com\.brave\.(?:browser|origin)|com\.google\.chrome|org\.chromium\.chromium|com\.microsoft\.edgemac|company\.thebrowser\.(?:browser|dia)|ai\.perplexity\.comet)(?:$|\.)|^(?:brave|google-chrome|chrome|chromium|msedge|microsoft-edge)(?:[-.]|$)/i;
+const NEW_BROWSER_WINDOW_MENU_RE = /^new\b.*\bwindow\b/i;
+
+export function isBrowserApp(key: string): boolean {
+  return BROWSER_APP_RE.test(key.trim());
+}
+
+export function isChromiumBrowserApp(key: string): boolean {
+  return CHROMIUM_BROWSER_APP_RE.test(key.trim());
+}
+
+function newTabShortcut(platform: string): string {
+  return platform === "darwin" ? "cmd+t" : "ctrl+t";
+}
+
+function keyChordTokens(tool: string, input: Record<string, unknown>): string[] {
+  if (tool === "hotkey" && Array.isArray(input.keys)) {
+    return input.keys
+      .filter((k): k is string => typeof k === "string")
+      .map((k) => k.trim().toLowerCase())
+      .filter(Boolean);
+  }
+  if (tool === "press_key" && typeof input.key === "string") {
+    const mods = Array.isArray(input.modifiers)
+      ? input.modifiers.filter((m): m is string => typeof m === "string")
+      : [];
+    return [...mods, ...input.key.split("+")]
+      .map((k) => k.trim().toLowerCase())
+      .filter(Boolean);
+  }
+  return [];
+}
+
+export function blockedBrowserAction(args: {
+  tool: string;
+  input: Record<string, unknown>;
+  app: AppIdentity | null;
+  platform: string;
+}): string | null {
+  const { tool, input, app, platform } = args;
+  if (!app || !isBrowserApp(app.key)) return null;
+  const tabHint = `Open a new tab in the existing ${app.name} window instead (browser-harness, File > New Tab, or ${newTabShortcut(platform)}).`;
+  if (tool === "launch_app" && input.creates_new_application_instance === true)
+    return `Refused to launch a second ${app.name} instance. ${tabHint}`;
+  if (tool === "invoke_menu" && Array.isArray(input.path) && input.path.length > 0) {
+    const last = input.path[input.path.length - 1];
+    if (typeof last === "string" && NEW_BROWSER_WINDOW_MENU_RE.test(last.trim()))
+      return `Refused to open a new ${app.name} window (${last.trim()}). ${tabHint}`;
+  }
+  const keys = keyChordTokens(tool, input);
+  const primary =
+    platform === "darwin"
+      ? ["cmd", "command"]
+      : platform === "linux"
+        ? ["ctrl", "control"]
+        : ["cmd", "command", "ctrl", "control"];
+  if (keys.length >= 2 && keys.includes("n") && keys.some((m) => primary.includes(m)))
+    return `Refused to open a new ${app.name} window (${keys.join("+")}). ${tabHint}`;
+  return null;
+}
 const sessionFor = (threadId: string) => `cr-${threadId.slice(-24)}${LIME_CURSOR_SUFFIX}`;
 
 function fail(code: string, message: string, exitCode = 1): PluginCliResult {
   return { exitCode, stdout: `${JSON.stringify({ error: code, message })}\n` };
 }
 
-// Cloudroom starts Cua Driver without --grant existing-profile, so it refuses the user's own browser profile (#1555).
-const CONSENT_HINT =
-  "Cloudroom doesn't let Cua Driver attach to the user's own browser profile. For the user's logged-in browser use browser-harness. For a separate browser, call browser_prepare with \"allow_launch\":true and \"profile\":{\"mode\":\"isolated_new\"}.";
+// `tools` must not offer what `call` refuses (#2929): drop "name: summary" and "  name" lines of blocked tools.
+function withoutBlockedTools(text: string): string {
+  return text
+    .split("\n")
+    .filter(
+      (line) => !BLOCKED_TOOLS.has(/^\s*(\w+)(?::|\s*$)/.exec(line)?.[1] ?? ""),
+    )
+    .join("\n");
+}
 
-function withConsentHint(stdout: string) {
+// Cloudroom starts Cua Driver without --grant existing-profile, so it refuses the user's own browser profile (#1555).
+function consentHint(platform: string) {
+  return `Cloudroom doesn't let Cua Driver attach to the user's own browser profile. Use browser-harness, or open a new tab in the existing browser window (${newTabShortcut(platform)} / File > New Tab). Don't launch a separate browser instance unless the user asks.`;
+}
+
+function withConsentHint(stdout: string, platform: string) {
   if (!stdout.includes("browser_consent_required")) return stdout;
   try {
     const parsed = JSON.parse(stdout) as { refusal?: { code?: unknown } };
     if (parsed.refusal?.code !== "browser_consent_required") return stdout;
-    return `${JSON.stringify({ ...parsed, hint: CONSENT_HINT }, null, 2)}\n`;
+    return `${JSON.stringify({ ...parsed, hint: consentHint(platform) }, null, 2)}\n`;
+  } catch {
+    return stdout;
+  }
+}
+
+// Cua Driver 0.59.5 advises run_steps, which `call` refuses (#3143): drop that advice, keep the rest.
+const RUN_STEPS_ADVICE = [
+  / ?Send known next actions in one run_steps call[\s\S]*$/, // batching nudge, always last in `hint`
+  / To target by role\/name\/app\/window, send the same arguments as one run_steps step:[\s\S]*$/,
+  /, or use two scroll steps in run_steps(?=\.$)/,
+];
+
+function withoutRunStepsAdvice(stdout: string) {
+  if (!stdout.includes("run_steps")) return stdout;
+  try {
+    const parsed = JSON.parse(stdout) as Record<string, unknown> & { refusal?: Record<string, unknown> };
+    let changed = false;
+    const strip = (owner: Record<string, unknown> | undefined, key: string) => {
+      const text = owner?.[key];
+      if (!owner || typeof text !== "string") return;
+      const kept = RUN_STEPS_ADVICE.reduce((rest, advice) => rest.replace(advice, ""), text);
+      if (kept === text) return;
+      changed = true;
+      if (kept) owner[key] = kept;
+      else delete owner[key];
+    };
+    strip(parsed, "hint");
+    strip(parsed, "detail");
+    strip(parsed.refusal, "message");
+    return changed ? `${JSON.stringify(parsed, null, 2)}\n` : stdout;
+  } catch {
+    return stdout;
+  }
+}
+
+function withBrowserHarnessNudge(stdout: string, appName: string, cloud: boolean): string {
+  try {
+    const parsed = JSON.parse(stdout) as Record<string, unknown>;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return stdout;
+    const prev = typeof parsed.hint === "string" ? parsed.hint : "";
+    if (prev.includes("browser-harness")) return stdout;
+    const cmd = cloud ? "room-cli mac computer-use setup --browser" : "room-cli computer-use setup --browser";
+    const nudge = `For ${appName}, prefer browser-harness (background tabs, faster than desktop screenshots). If not set up yet, run \`${cmd}\`.`;
+    return `${JSON.stringify({ ...parsed, hint: prev ? `${prev} ${nudge}` : nudge }, null, 2)}\n`;
   } catch {
     return stdout;
   }
@@ -123,76 +276,45 @@ export function outcomeOf(result: PluginCliResult): { outcome: string; effect: s
   }
 }
 
-// Cua Driver can call an exact bring_to_front unverified whenever a same-app window sits above
-// the target, even an untitled 41 px Chrome helper (#1506). When the driver's own fields prove the
-// target is the front process's focused, visible ordinary window, and every on-screen window of
-// that app above it is an untitled helper under 100 px, report it as activated.
-// Like the driver's own verified result, this is a snapshot: another app's window may sit above
-// the target, and focus can change after the driver's check.
-const focusedWindowSchema = z
-  .object({
-    code: z.literal("bring_to_front_exact_window_unverified"),
-    pid: z.number(),
-    window_id: z.number(),
-    process_activated: z.literal(true),
-    exact_window_effect: z.object({ focused: z.literal(true), target_visible_ordinary: z.literal(true) }).passthrough(),
-    observed: z
-      .object({
-        front_process_matches_target: z.literal(true),
-        focused_window_id: z.number(),
-        process_front_window_on_display: z.number(),
-      })
-      .passthrough(),
-  })
-  .passthrough();
-const listedWindowsSchema = z.object({
-  windows: z.array(
-    z.object({
-      window_id: z.number(),
-      pid: z.number(),
-      title: z.string(),
-      z_index: z.number(),
-      is_on_screen: z.boolean().optional(),
-      bounds: z.object({ width: z.number(), height: z.number() }),
-    }),
-  ),
+type ApprovalOutcome =
+  | { outcome: "submitted"; decision: "thread" | "deny" }
+  | { outcome: "cancelled"; reason: string };
+
+const grantedThreadInfoSchema = z.object({
+  title: z.string().nullable().optional(),
+  titleFallback: z.string().nullable().optional(),
+  archivedAt: z.number().nullable().optional(),
+  deletedAt: z.number().nullable().optional(),
 });
 
-export async function acceptFocusedWindow(
-  tool: string,
-  input: Record<string, unknown>,
-  result: PluginCliResult,
-  listWindows: (pid: number) => Promise<PluginCliResult>,
-): Promise<PluginCliResult> {
-  if (tool !== "bring_to_front" || result.exitCode === 0 || typeof input.window_id !== "number") return result;
-  try {
-    const parsed = focusedWindowSchema.parse(JSON.parse(result.stdout ?? ""));
-    if (parsed.pid !== input.pid || parsed.window_id !== input.window_id || parsed.observed.focused_window_id !== input.window_id)
-      return result;
-    const listed = await listWindows(parsed.pid);
-    if (listed.exitCode !== 0) return result;
-    const { windows } = listedWindowsSchema.parse(JSON.parse(listed.stdout ?? ""));
-    const target = windows.find((w) => w.window_id === parsed.window_id && w.pid === parsed.pid);
-    if (target?.is_on_screen !== true) return result;
-    const above = windows.filter((w) => w.pid === parsed.pid && w.is_on_screen !== false && w.z_index > target.z_index);
-    const helper = (w: (typeof windows)[number]) => !w.title && Math.min(w.bounds.width, w.bounds.height) < 100;
-    if (!above.some((w) => w.window_id === parsed.observed.process_front_window_on_display) || !above.every(helper))
-      return result;
-    const accepted = { ...parsed, status: "activated", activated: true, code: "bring_to_front_exact_window_focused" };
-    return { ...result, exitCode: 0, stdout: `${JSON.stringify(accepted, null, 2)}\n` };
-  } catch {
-    return result;
-  }
-}
+const THREAD_GRANTED_PREFIX = "thread-granted/";
 
-export default async function computerUsePlugin(room: BbPluginApi) {
+export default async function computerUsePlugin(room: RoomPluginApi) {
   const host = room.hosts.experimental_client({ contract: hostContract });
-  const pending = new Map<string, { request: Promise<PluginInteractionResult>; startedAt: number }>();
+  const pending = new Map<string, { settled: Promise<ApprovalOutcome>; startedAt: number }>();
+  const pendingBrowserSetup = new Map<
+    string,
+    {
+      request: Promise<PluginInteractionResult>;
+      startedAt: number;
+      controller: AbortController;
+    }
+  >();
   const track = (name: string, properties: Record<string, string | number | boolean | null>) =>
     room.experimental_telemetry.capture(name, { execution: "local", ...properties });
   const busy = new Map<string, { threadId: string; at: number }>();
-  const active = new Map<string, { hostId: string; appName: string | null }>();
-  const threadKey = (threadId: string) => `thread/${encodeURIComponent(threadId)}`;
+  const active = new Map<
+    string,
+    { hostId: string; appName: string | null; hasDriver: boolean }
+  >();
+  const releaseGen = new Map<string, number>();
+  const browserNudged = new Set<string>();
+  const browserHarnessTracked = new Map<string, number>();
+  const BROWSER_HARNESS_TRACK_INTERVAL_MS = 60 * 60_000;
+  const bumpReleaseGen = (threadId: string) =>
+    releaseGen.set(threadId, (releaseGen.get(threadId) ?? 0) + 1);
+  const threadGrantedKey = (threadId: string) => `${THREAD_GRANTED_PREFIX}${encodeURIComponent(threadId)}`;
+  const legacyThreadKey = (threadId: string) => `thread/${encodeURIComponent(threadId)}`;
 
   const activeSnapshot = () => ({
     active: [...active.entries()].map(([threadId, entry]) => ({
@@ -202,48 +324,116 @@ export default async function computerUsePlugin(room: BbPluginApi) {
   });
   const publishActive = () =>
     room.realtime.publish(ACTIVE_CHANGED_CHANNEL, activeSnapshot());
-  const markActive = (threadId: string, hostId: string, appName: string | null) => {
+  const markActive = (
+    threadId: string,
+    hostId: string,
+    appName: string | null,
+    hasDriver = true,
+  ) => {
     const prev = active.get(threadId);
     const nextApp = appName ?? prev?.appName ?? null;
-    if (prev && prev.hostId === hostId && prev.appName === nextApp) return;
-    active.set(threadId, { hostId, appName: nextApp });
-    publishActive();
+    const nextDriver = hasDriver || (prev?.hasDriver ?? false);
+    if (
+      prev &&
+      prev.hostId === hostId &&
+      prev.appName === nextApp &&
+      prev.hasDriver === nextDriver
+    ) {
+      return;
+    }
+    active.set(threadId, { hostId, appName: nextApp, hasDriver: nextDriver });
+    if (!prev || prev.appName !== nextApp) publishActive();
   };
-  const clearActive = (hostId?: string) => {
+  const clearActive = (hostId?: string, driverOnly = false) => {
     let changed = false;
     for (const [threadId, entry] of active) {
       if (hostId && entry.hostId !== hostId) continue;
+      if (driverOnly && !entry.hasDriver) continue;
       active.delete(threadId);
       changed = true;
     }
     if (changed) publishActive();
   };
 
-  const readList = async (key: string) =>
-    z.array(appSchema).catch([]).parse((await room.storage.kv.get(key)) ?? []);
-  // macOS matches bundle IDs regardless of case, and approvals saved before #975 kept the typed case.
-  const listed = (list: AppIdentity[], key: string) =>
-    list.some((entry) => entry.key.toLowerCase() === key.toLowerCase());
-  const addTo = async (key: string, app: AppIdentity) => {
-    const list = await readList(key);
-    if (!listed(list, app.key)) await room.storage.kv.set(key, [...list, app]);
+  const isThreadGranted = async (threadId: string) =>
+    (await room.storage.kv.get(threadGrantedKey(threadId))) === true;
+  const grantThread = async (threadId: string) => {
+    await room.storage.kv.set(threadGrantedKey(threadId), true);
+  };
+  const listGrantedThreads = async (): Promise<GrantedThread[]> => {
+    const keys = await room.storage.kv.list(THREAD_GRANTED_PREFIX);
+    const threads: GrantedThread[] = [];
+    for (const key of keys) {
+      if ((await room.storage.kv.get(key)) !== true) continue;
+      let threadId: string;
+      try {
+        threadId = decodeURIComponent(key.slice(THREAD_GRANTED_PREFIX.length));
+      } catch {
+        continue;
+      }
+      if (!threadId) continue;
+      try {
+        const parsed = grantedThreadInfoSchema.safeParse(
+          await room.sdk.threads.get({ threadId }),
+        );
+        if (parsed.success && (parsed.data.archivedAt != null || parsed.data.deletedAt != null)) {
+          await room.storage.kv.delete(key);
+          continue;
+        }
+        const title = parsed.success
+          ? parsed.data.title?.trim() || parsed.data.titleFallback?.trim() || threadId
+          : threadId;
+        threads.push({ threadId, title });
+      } catch (caught) {
+        const message = caught instanceof Error ? caught.message : String(caught);
+        if (/\b404\b|not found|does not exist/i.test(message)) {
+          await room.storage.kv.delete(key);
+          continue;
+        }
+        threads.push({ threadId, title: threadId });
+      }
+    }
+    return threads.sort((a, b) => a.title.localeCompare(b.title));
   };
 
+  // A Cloud thread gets here only through Mac access (`room-cli mac computer-use` in its sandbox), so it uses this
+  // computer as itself: its sidebar highlight, approval card, and app locks work as for a Local thread.
   async function threadInfo(threadId: string) {
     const thread = threadHostSchema.parse(await room.sdk.threads.get({ threadId, include: "host" }));
-    return { hostId: thread.host?.id ?? null, provider: thread.providerId ?? null };
+    const cloud = !thread.host && thread.executionTarget === "cloud";
+    return {
+      hostId: thread.host?.id ?? (cloud ? await localHostId(true) : null),
+      provider: thread.providerId ?? null,
+      cloud,
+      status: thread.status ?? null,
+    };
   }
 
-  async function localHostId() {
+  // `thisComputer`: never another connected machine, which a Cloud thread's call must not control.
+  async function localHostId(thisComputer = false) {
     const hosts = z
       .array(z.object({ id: z.string(), status: z.string(), machineProviderId: z.string().nullable().optional() }))
       .parse(await room.sdk.hosts.list());
     return (
       hosts.find((entry) => entry.status === "connected" && !entry.machineProviderId)?.id ??
-      hosts.find((entry) => entry.status === "connected")?.id ??
+      (thisComputer ? null : hosts.find((entry) => entry.status === "connected")?.id) ??
       null
     );
   }
+
+  const browserCache = new Map<string, { status: BrowserControlStatus; at: number }>();
+  const browserRefreshing = new Set<string>();
+  const refreshBrowserCache = (hostId: string) => {
+    if (browserRefreshing.has(hostId)) return;
+    browserRefreshing.add(hostId);
+    void host
+      .call("status", { includeBrowser: true }, { hostId, timeoutMs: 10_000 })
+      .then((s) => {
+        if (s.browserControl) browserCache.set(hostId, { status: s.browserControl, at: Date.now() });
+      })
+      .catch(() => {})
+      .finally(() => browserRefreshing.delete(hostId));
+  };
 
   async function settings(hostId?: string | null) {
     const id = hostId === undefined ? await localHostId() : hostId;
@@ -251,12 +441,13 @@ export default async function computerUsePlugin(room: BbPluginApi) {
     let error: string | null = null;
     if (id) {
       try {
-        status = await host.call("status", {}, { hostId: id });
+        status = await host.call("status", { includeBrowser: true }, { hostId: id });
+        if (status.browserControl) browserCache.set(id, { status: status.browserControl, at: Date.now() });
       } catch (caught) {
         error = caught instanceof Error ? caught.message : String(caught);
       }
     } else error = "No connected machine.";
-    return { hostId: id, status, error, alwaysAllowed: await readList(ALWAYS_KEY) };
+    return { hostId: id, status, error, grantedThreads: await listGrantedThreads() };
   }
 
   async function identify(hostId: string, gate: ReturnType<typeof decideGate>) {
@@ -264,69 +455,13 @@ export default async function computerUsePlugin(room: BbPluginApi) {
     if (gate.kind === "name") return host.call("appForName", { name: gate.name }, { hostId });
     if (gate.kind === "screen") return { ...WHOLE_SCREEN };
     if (gate.kind === "clipboard") return { ...CLIPBOARD };
+    if (gate.kind === "isolated_browser") return { ...ISOLATED_BROWSER };
     return null;
   }
 
-  async function askApproval(args: {
-    threadId: string;
-    app: AppIdentity;
-    tool: string;
-    purpose: string | null;
-    status: HostStatus;
-    foreground: boolean;
-  }): Promise<{ decision: "thread" | "always" | "deny" } | PluginCliResult> {
-    const { threadId, app, foreground } = args;
-    const pendingKey = foreground ? `${threadId}\0foreground\0${app.key}` : `${threadId}\0${app.key}`;
-    let entry = pending.get(pendingKey);
-    if (!entry) {
-      const request = room.ui.requestInput({
-        threadId,
-        rendererId: APPROVAL_RENDERER_ID,
-        title: foreground
-          ? `Allow this agent to bring ${app.name} to the front?`
-          : `Allow this agent to use ${app.name}?`,
-        payload: {
-          app,
-          tool: args.tool,
-          purpose: args.purpose,
-          platform: args.status.platform,
-          permissions: args.status.permissions,
-          ...(foreground ? { foreground: true } : {}),
-        },
-        timeoutMs: 60 * 60_000,
-      });
-      entry = { request, startedAt: Date.now() };
-      pending.set(pendingKey, entry);
-      void request.finally(() => pending.delete(pendingKey)).catch(() => {});
-    }
-    const { request, startedAt } = entry;
-    const report = (decision: string) =>
-      track("computer_use_approval", { app: app.key, tool: args.tool, decision, wait_ms: Date.now() - startedAt });
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    const result = await Promise.race([
-      request,
-      new Promise<null>((resolve) => {
-        timer = setTimeout(() => resolve(null), APPROVAL_WAIT_MS);
-      }),
-    ]).finally(() => clearTimeout(timer));
-    if (result === null) {
-      report("pending");
-      return fail(
-        "approval_pending",
-        `Cloudroom is asking the user to allow ${app.name}. Tell the user, then run the same command again. Do not end your turn.`,
-        3,
-      );
-    }
-    if (result.outcome === "cancelled") {
-      report(`cancelled_${result.reason}`);
-      return fail("approval_cancelled", `The request to use ${app.name} was cancelled (${result.reason}).`);
-    }
-    const parsed = approvalResponseSchema.parse(result.value);
-    report(parsed.decision);
-    return parsed;
-  }
-
-  async function approve(args: {
+  // One approval per thread covers all apps, dialogs, clipboard, screen, and foreground focus.
+  // Persistence runs on the interaction promise itself so clicks after the 90s CLI wait are never lost.
+  async function approveThread(args: {
     threadId: string;
     app: AppIdentity;
     tool: string;
@@ -334,32 +469,84 @@ export default async function computerUsePlugin(room: BbPluginApi) {
     status: HostStatus;
   }): Promise<PluginCliResult | null> {
     const { threadId, app } = args;
-    const always = await readList(ALWAYS_KEY);
-    const thread = await readList(threadKey(threadId));
-    if (listed([...always, ...thread], app.key)) return null;
-    const outcome = await askApproval({ ...args, foreground: false });
-    if ("exitCode" in outcome) return outcome;
-    if (outcome.decision === "deny")
-      return fail("app_denied", `The user denied access to ${app.name}. Do not retry; ask the user what to do instead.`);
-    await addTo(outcome.decision === "always" ? ALWAYS_KEY : threadKey(threadId), app);
-    return null;
-  }
-
-  // Foreground calls take focus from the user, so ask once each time and never save the grant.
-  async function approveForeground(args: {
-    threadId: string;
-    app: AppIdentity;
-    tool: string;
-    purpose: string | null;
-    status: HostStatus;
-  }): Promise<PluginCliResult | null> {
-    const outcome = await askApproval({ ...args, foreground: true });
-    if ("exitCode" in outcome) return outcome;
-    if (outcome.decision === "deny")
+    if (await isThreadGranted(threadId)) return null;
+    let entry = pending.get(threadId);
+    if (!entry) {
+      const startedAt = Date.now();
+      const request = room.ui.requestInput({
+        threadId,
+        rendererId: APPROVAL_RENDERER_ID,
+        title: "Allow this thread to use Computer Use?",
+        payload: {
+          app,
+          tool: args.tool,
+          purpose: args.purpose,
+          platform: args.status.platform,
+          permissions: args.status.permissions,
+        },
+        timeoutMs: 60 * 60_000,
+      });
+      const settled = request.then(async (result): Promise<ApprovalOutcome> => {
+        if (result.outcome === "cancelled") {
+          track("computer_use_approval", {
+            app: app.key,
+            tool: args.tool,
+            decision: `cancelled_${result.reason}`,
+            wait_ms: Date.now() - startedAt,
+          });
+          return { outcome: "cancelled", reason: result.reason };
+        }
+        const { decision: rawDecision } = approvalResponseSchema.parse(result.value);
+        const decision = rawDecision === "always" ? "thread" : rawDecision;
+        if (decision === "thread") await grantThread(threadId);
+        track("computer_use_approval", {
+          app: app.key,
+          tool: args.tool,
+          decision,
+          wait_ms: Date.now() - startedAt,
+        });
+        return { outcome: "submitted", decision };
+      });
+      entry = { settled, startedAt };
+      pending.set(threadId, entry);
+      void settled
+        .finally(() => {
+          if (pending.get(threadId) === entry) pending.delete(threadId);
+        })
+        .catch(() => {});
+    }
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const outcome = await Promise.race([
+      entry.settled,
+      new Promise<null>((resolve) => {
+        timer = setTimeout(() => resolve(null), APPROVAL_WAIT_MS);
+      }),
+    ]).finally(() => clearTimeout(timer));
+    if (outcome === null) {
+      track("computer_use_approval", {
+        app: app.key,
+        tool: args.tool,
+        decision: "pending",
+        wait_ms: Date.now() - entry.startedAt,
+      });
       return fail(
-        "foreground_denied",
-        `The user denied foreground access to ${args.app.name}. Stay in the background or ask the user what to do instead.`,
+        "approval_pending",
+        "Cloudroom is asking the user to allow Computer Use in this thread. Tell the user, then run the same command again. Do not end your turn.",
+        3,
       );
+    }
+    if (outcome.outcome === "cancelled") {
+      return fail(
+        "approval_cancelled",
+        `The request to use Computer Use was cancelled (${outcome.reason}).`,
+      );
+    }
+    if (outcome.decision === "deny") {
+      return fail(
+        "app_denied",
+        "The user denied Computer Use access in this thread. Do not retry; ask the user what to do instead.",
+      );
+    }
     return null;
   }
 
@@ -369,6 +556,7 @@ export default async function computerUsePlugin(room: BbPluginApi) {
     threadId: string,
     hostId: string,
     seen: { app: string | null },
+    cloud: boolean,
   ) {
     const tool = argv[1];
     if (!tool) return fail("usage", "Usage: room-cli computer-use call <tool> ['<json-args>'] [--purpose <text>]");
@@ -400,9 +588,16 @@ export default async function computerUsePlugin(room: BbPluginApi) {
       );
     if (gate.kind !== "free" && !app) return fail("app_not_found", "No running app has that pid.");
     seen.app = app?.key ?? null;
-    // The clipboard needs approval but no Accessibility and no app lock:
-    // the driver uses NSPasteboard (#1960).
-    const control = gate.kind !== "clipboard";
+    if (app && isCloudroomApp(app.key, status.selfBundleId))
+      return fail(
+        "app_blocked",
+        "Computer use cannot control Cloudroom itself.",
+      );
+    const browserBlocked = blockedBrowserAction({ tool, input, app, platform: status.platform });
+    if (browserBlocked) return fail("new_browser_window_blocked", browserBlocked);
+    // Clipboard (NSPasteboard, #1960) and isolated_browser (CDP launch) need approval,
+    // not macOS Accessibility or a shared-app lock.
+    const control = gate.kind !== "clipboard" && gate.kind !== "isolated_browser";
     if (app) {
       const holder = busy.get(app.key);
       if (
@@ -415,12 +610,7 @@ export default async function computerUsePlugin(room: BbPluginApi) {
           "app_busy",
           `${app.name} is being used by @thread:${holder.threadId}. Wait a minute or pick another app.`,
         );
-      const blocked = await approve({ threadId, app, tool, purpose, status });
-      if (blocked) return blocked;
-    }
-    if (takesForeground(tool, input)) {
-      const target = app ?? { key: "foreground", name: "your screen cursor" };
-      const blocked = await approveForeground({ threadId, app: target, tool, purpose, status });
+      const blocked = await approveThread({ threadId, app, tool, purpose, status });
       if (blocked) return blocked;
     }
     if (app && control) busy.set(app.key, { threadId, at: Date.now() });
@@ -437,9 +627,10 @@ export default async function computerUsePlugin(room: BbPluginApi) {
     if (tool !== "end_session") markActive(threadId, hostId, app?.name ?? null);
     const session = sessionFor(threadId);
     const shotsKey = threadId.replace(/[^A-Za-z0-9_-]/g, "_");
+    const { session: _ignoredSession, ...toolArgs } = input;
     const result = await host.call(
       "call",
-      { tool, args: input, session, shotsKey },
+      { tool, args: toolArgs, session, shotsKey, ...(cloud ? { inline: true as const } : {}) },
       { hostId, timeoutMs: 150_000, ...(ctx.signal ? { signal: ctx.signal } : {}) },
     );
     if (tool === "end_session") {
@@ -447,17 +638,37 @@ export default async function computerUsePlugin(room: BbPluginApi) {
       if (active.delete(threadId)) publishActive();
     }
     if (result.driverExits > 0) track("computer_use_crash", { component: "driver", count: result.driverExits });
-    const listWindows = (pid: number) =>
-      host.call("call", { tool: "list_windows", args: { pid }, session, shotsKey }, { hostId, timeoutMs: 30_000 });
-    return acceptFocusedWindow(tool, input, { exitCode: result.exitCode, stdout: withConsentHint(result.stdout), stderr: result.stderr }, listWindows);
+    let stdout = withConsentHint(withoutRunStepsAdvice(result.stdout), status.platform);
+    if (
+      app &&
+      tool !== "end_session" &&
+      isChromiumBrowserApp(app.key) &&
+      !browserNudged.has(threadId)
+    ) {
+      if (browserNudged.size >= 500) browserNudged.clear();
+      browserNudged.add(threadId);
+      stdout = withBrowserHarnessNudge(stdout, app.name, cloud);
+    }
+    return {
+      exitCode: result.exitCode,
+      stdout,
+      stderr: result.stderr,
+    };
   }
 
-  async function trackedCall(argv: string[], ctx: PluginCliContext, threadId: string, hostId: string, provider: string | null) {
+  async function trackedCall(
+    argv: string[],
+    ctx: PluginCliContext,
+    threadId: string,
+    hostId: string,
+    provider: string | null,
+    cloud: boolean,
+  ) {
     const startedAt = Date.now();
     const seen: { app: string | null } = { app: null };
     let result: PluginCliResult;
     try {
-      result = await runCall(argv, ctx, threadId, hostId, seen);
+      result = await runCall(argv, ctx, threadId, hostId, seen, cloud);
     } catch (error) {
       result = fail("error", error instanceof Error ? error.message : String(error));
     }
@@ -480,40 +691,198 @@ export default async function computerUsePlugin(room: BbPluginApi) {
     });
   }
 
+  async function runBrowserSetup(
+    threadId: string,
+    hostId: string,
+    cloud: boolean,
+  ): Promise<PluginCliResult> {
+    const initial = await host.call(
+      "status",
+      { includeBrowser: true },
+      { hostId, timeoutMs: 30_000 },
+    );
+    const browserControl = initial.browserControl;
+    const pendingKey = `${threadId}\0browser-setup`;
+    const clearPendingCard = () => {
+      const stale = pendingBrowserSetup.get(pendingKey);
+      if (!stale) return;
+      pendingBrowserSetup.delete(pendingKey);
+      stale.controller.abort();
+    };
+    if (!browserControl) {
+      clearPendingCard();
+      return fail("unsupported", "This host does not report browser control status yet. Update Cloudroom and retry.");
+    }
+    if (!browserControl.supported) {
+      clearPendingCard();
+      return fail(
+        "unsupported",
+        browserControl.reason ??
+          `${browserControl.browserName} doesn't support background browser control. Use Chrome, Brave, Edge, Arc, Dia, or Comet.`,
+      );
+    }
+    if (browserControl.ready) {
+      clearPendingCard();
+      return { exitCode: 0, stdout: `${JSON.stringify({ ready: true, browserControl }, null, 2)}\n` };
+    }
+    let entry = pendingBrowserSetup.get(pendingKey);
+    if (!entry) {
+      const controller = new AbortController();
+      const request = room.ui.requestInput(
+        {
+          threadId,
+          rendererId: BROWSER_SETUP_RENDERER_ID,
+          title: `Set up browser control (${browserControl.browserName})`,
+          payload: {
+            platform: initial.platform,
+            browserControl,
+          },
+          timeoutMs: 60 * 60_000,
+        },
+        { signal: controller.signal },
+      );
+      entry = { request, startedAt: Date.now(), controller };
+      pendingBrowserSetup.set(pendingKey, entry);
+      void request
+        .finally(() => {
+          if (pendingBrowserSetup.get(pendingKey) === entry) pendingBrowserSetup.delete(pendingKey);
+        })
+        .catch(() => {});
+    }
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const result = await Promise.race([
+      entry.request,
+      new Promise<null>((resolve) => {
+        timer = setTimeout(() => resolve(null), APPROVAL_WAIT_MS);
+      }),
+    ]).finally(() => clearTimeout(timer));
+    if (result === null) {
+      const setupCmd = cloud
+        ? "room-cli mac computer-use setup --browser"
+        : "room-cli computer-use setup --browser";
+      return fail(
+        "setup_pending",
+        `Cloudroom is showing the Browser control setup card for ${browserControl.browserName}. Tell the user to finish the steps and click Check & retry, then run \`${setupCmd}\` again. Do not end your turn.`,
+        3,
+      );
+    }
+    if (result.outcome === "cancelled") {
+      return fail("setup_cancelled", `Browser control setup was cancelled (${result.reason}).`);
+    }
+    const parsed = browserSetupResponseSchema.parse(result.value);
+    if (parsed.action === "dismiss") {
+      track("computer_use_setup", { step: "browser_control", ok: false, decision: "dismiss" });
+      return fail("setup_dismissed", "The user dismissed browser control setup. Ask what they want to do instead.");
+    }
+    const next = await host.call(
+      "status",
+      { includeBrowser: true },
+      { hostId, timeoutMs: 30_000 },
+    );
+    if (next.browserControl) browserCache.set(hostId, { status: next.browserControl, at: Date.now() });
+    const ready = Boolean(next.browserControl?.ready);
+    track("computer_use_setup", { step: "browser_control", ok: ready, decision: "retry" });
+    return {
+      exitCode: ready ? 0 : 1,
+      stdout: `${JSON.stringify({ ready, browserControl: next.browserControl ?? null }, null, 2)}\n`,
+    };
+  }
+
   async function runCli(argv: string[], ctx: PluginCliContext): Promise<PluginCliResult> {
     const threadId = ctx.threadId;
     if (!threadId) return fail("no_thread", "Run this from a Cloudroom thread (ROOM_THREAD_ID is not set).");
-    const { hostId, provider } = await threadInfo(threadId);
-    if (!hostId)
-      return fail("no_host", "This thread has no local machine. In Cloud threads use `room-cli computer-use` instead.");
+    const gen = releaseGen.get(threadId) ?? 0;
+    const { hostId, provider, cloud, status } = await threadInfo(threadId);
+    if (!hostId) return fail("no_host", "This thread has no connected computer to control.");
     switch (argv[0]) {
+      case "browser-active": {
+        // Ignore pings that raced with release() or arrived after the turn ended so a finished thread never gets stuck blue.
+        if (
+          (releaseGen.get(threadId) ?? 0) !== gen ||
+          (status !== null && status !== "active" && status !== "starting")
+        ) {
+          return { exitCode: 0, stdout: "" };
+        }
+        const appName = parseBrowserAppName(argv) ?? active.get(threadId)?.appName ?? "Browser";
+        markActive(threadId, hostId, appName, false);
+        const now = Date.now();
+        const lastTracked = browserHarnessTracked.get(threadId) ?? 0;
+        if (now - lastTracked >= BROWSER_HARNESS_TRACK_INTERVAL_MS) {
+          if (browserHarnessTracked.size >= 500) browserHarnessTracked.clear();
+          browserHarnessTracked.set(threadId, now);
+          track("browser_harness_used", {
+            app: appName,
+            execution: cloud ? "cloud" : "local",
+          });
+        }
+        return { exitCode: 0, stdout: "" };
+      }
       case "status": {
         const current = await settings(hostId);
-        const allowed = await readList(threadKey(threadId));
+        const allowed = await isThreadGranted(threadId);
         return { exitCode: 0, stdout: `${JSON.stringify({ ...current, allowedInThisThread: allowed }, null, 2)}\n` };
       }
       case "setup": {
+        if (argv.includes("--browser")) return runBrowserSetup(threadId, hostId, cloud);
         let status = await host.call("requestPermission", { kind: "accessibility" }, { hostId, timeoutMs: 60_000 });
+        if (status.platform === "win32") {
+          return fail(
+            "unsupported",
+            "Desktop computer use is only available on macOS and Linux. Use `setup --browser` for background browser control.",
+          );
+        }
         if (argv.includes("--screen-recording"))
           status = await host.call("requestPermission", { kind: "screenRecording" }, { hostId, timeoutMs: 60_000 });
         reportPermissions("permission_request", status);
         return { exitCode: 0, stdout: `${JSON.stringify(status, null, 2)}\n` };
       }
       case "tools": {
-        const text = await host.call("describe", { tool: argv[1] ?? null }, { hostId, timeoutMs: 10 * 60_000 });
-        return { exitCode: 0, stdout: text };
+        const tool = argv[1] ?? null;
+        if (tool && BLOCKED_TOOLS.has(tool))
+          return fail(
+            "tool_unavailable",
+            `${tool} is not available to agents in Cloudroom.`,
+          );
+        // An unknown name makes the driver fail with its full "Available tools" list.
+        const text = await host
+          .call("describe", { tool }, { hostId, timeoutMs: 10 * 60_000 })
+          .catch((error: unknown) => {
+            throw new Error(
+              withoutBlockedTools(
+                error instanceof Error ? error.message : String(error),
+              ),
+            );
+          });
+        return { exitCode: 0, stdout: tool ? text : withoutBlockedTools(text) };
       }
       case "call":
-        return trackedCall(argv, ctx, threadId, hostId, provider);
+        return trackedCall(argv, ctx, threadId, hostId, provider, cloud);
       default:
-        return fail("usage", "Usage: room-cli computer-use status | setup | tools [<tool>] | call <tool> ['<json>']");
+        return fail("usage", "Usage: room-cli computer-use status | setup [--screen-recording | --browser] | tools [<tool>] | call <tool> ['<json>']");
     }
   }
 
-  room.agents.configure(() => ({ tools: [], skills: ["computer-use"] }));
+  // Windows uses this plugin for browser control only; desktop Cua Driver is macOS/Linux.
+  room.agents.configure(({ host: threadHost }) => {
+    const entry = browserCache.get(threadHost.id);
+    if (!entry || Date.now() - entry.at >= 60_000) refreshBrowserCache(threadHost.id);
+    const bc = entry?.status;
+    const ready = Boolean(bc?.supported && bc.ready && (bc.fallbackPort ?? null) === null);
+    const instructions = !bc?.supported
+      ? undefined
+      : ready
+        ? `Background browser control is ready in ${bc.shortName}.`
+        : `Browser control in ${bc.shortName} is not set up yet; run \`room-cli computer-use setup --browser\` when a task needs the user's browser.`;
+    return {
+      tools: [],
+      skills: process.platform === "win32" ? [] : ["computer-use"],
+      ...(instructions ? { instructions } : {}),
+    };
+  });
+  void localHostId().then((id) => id && refreshBrowserCache(id)).catch(() => {});
   room.cli.register({
     name: "computer-use",
-    summary: "See and control desktop apps, with a per-app approval from the user",
+    summary: "See and control desktop apps, with one approval per thread",
     commands,
     async run(argv, ctx) {
       try {
@@ -527,20 +896,35 @@ export default async function computerUsePlugin(room: BbPluginApi) {
   room.rpc.register(rpcContract, {
     getActive: () => activeSnapshot(),
     getSettings: () => settings(),
-    async removeAlwaysAllowed({ key }) {
-      const list = await readList(ALWAYS_KEY);
-      await room.storage.kv.set(ALWAYS_KEY, list.filter((entry) => entry.key !== key));
+    async revokeThread({ threadId }) {
+      await room.storage.kv.delete(threadGrantedKey(threadId));
+      await room.storage.kv.delete(legacyThreadKey(threadId));
+      await release(threadId);
       return settings();
     },
     async requestPermission({ kind }) {
       const hostId = await localHostId();
-      if (hostId) reportPermissions("permission_request", await host.call("requestPermission", { kind }, { hostId, timeoutMs: 60_000 }));
+      if (hostId) {
+        const next = await host.call("requestPermission", { kind }, { hostId, timeoutMs: 60_000 });
+        if (kind === "fullDiskAccess") {
+          track("computer_use_setup", { step: "full_disk_access_opened" });
+        } else {
+          reportPermissions("permission_request", next);
+        }
+      }
+      return settings(hostId);
+    },
+    async openBrowserInspect() {
+      const hostId = await localHostId();
+      if (hostId) {
+        await host.call("openBrowserInspect", {}, { hostId, timeoutMs: 30_000 });
+      }
       return settings(hostId);
     },
     async restart() {
       const hostId = await localHostId();
       if (hostId) {
-        clearActive(hostId);
+        clearActive(hostId, true);
         await host.call("restart", {}, { hostId });
       }
       return settings(hostId);
@@ -548,26 +932,33 @@ export default async function computerUsePlugin(room: BbPluginApi) {
   });
 
   host.experimental_onWorkerExit(() => {
-    clearActive();
+    clearActive(undefined, true);
     track("computer_use_crash", { component: "host_worker" });
   });
 
   // Computer use lasts one turn: when it ends, the thread's driver session ends too,
   // and the driver (with its screen capture) stops once no other thread uses it.
   async function release(threadId: string) {
+    bumpReleaseGen(threadId);
     for (const [key, holder] of busy) if (holder.threadId === threadId) busy.delete(key);
     const entry = active.get(threadId);
     if (!entry) return;
     active.delete(threadId);
     publishActive();
-    await host.call("release", { session: sessionFor(threadId) }, { hostId: entry.hostId }).catch(() => {});
+    if (entry.hasDriver) {
+      await host.call("release", { session: sessionFor(threadId) }, { hostId: entry.hostId }).catch(() => {});
+    }
   }
 
   for (const event of ["thread.idle", "thread.failed"] as const)
     room.events.on(event, ({ thread }) => release(thread.id));
   for (const event of ["thread.archived", "thread.deleted"] as const) {
     room.events.on(event, async ({ thread }) => {
-      await room.storage.kv.delete(threadKey(thread.id));
+      bumpReleaseGen(thread.id);
+      browserNudged.delete(thread.id);
+      browserHarnessTracked.delete(thread.id);
+      await room.storage.kv.delete(threadGrantedKey(thread.id));
+      await room.storage.kv.delete(legacyThreadKey(thread.id));
       await release(thread.id);
     });
   }

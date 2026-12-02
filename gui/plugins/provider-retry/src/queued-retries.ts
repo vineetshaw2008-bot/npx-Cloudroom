@@ -1,15 +1,20 @@
-import type { BbPluginApi } from "@get-bb/plugin-sdk";
+import type { RoomPluginApi } from "@cloudroom/plugin-sdk";
 
 /**
  * A queued retry as this plugin's surfaces need it. Structural rather than
  * imported from the server contract: a plugin reads what the SDK returns, and
- * only these three fields decide anything here.
+ * only these fields decide anything here.
  */
 export interface QueuedRetry {
   id: string;
   threadId: string;
   /** When core's due sweep will re-attempt it; null when it is already due. */
   sendAt: number | null;
+  /**
+   * Why its last attempt failed, or null. Core's due sweep skips a failed row,
+   * so it stays queued past `sendAt` until someone sends or cancels it.
+   */
+  failureReason: string | null;
 }
 
 /**
@@ -26,7 +31,7 @@ export interface QueuedRetry {
  * whoever asked for it, which is exactly what these surfaces act on.
  */
 export async function listQueuedRetries(
-  room: BbPluginApi,
+  room: RoomPluginApi,
   threadId?: string,
 ): Promise<QueuedRetry[]> {
   const rows = await room.sdk.threads.queue.list(
@@ -38,11 +43,12 @@ export async function listQueuedRetries(
       id: row.id,
       threadId: row.threadId,
       sendAt: row.sendAt,
+      failureReason: row.failureReason,
     }));
 }
 
 export async function findQueuedRetry(
-  room: BbPluginApi,
+  room: RoomPluginApi,
   threadId: string,
 ): Promise<QueuedRetry | null> {
   const rows = await listQueuedRetries(room, threadId);

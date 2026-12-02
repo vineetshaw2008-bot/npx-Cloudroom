@@ -1,8 +1,9 @@
 // Risky local actions need a human click (ADR 0260, docs/scopes/security.md).
 // A click is a request the desktop app signed. A signed-in phone also counts,
 // but only for Mac access and app-only cards (GPU). Anyone else who asks for a
-// plugin install or update gets a request ID instead: the server checks the
-// request and says what it would do, the app shows that, and a click there runs it.
+// plugin or skill install, or a plugin update, gets a request ID instead: the
+// server checks the request and says what it would do, the app shows that, and
+// a click there runs it.
 import { randomUUID } from "node:crypto";
 import { CALLER_TOKEN_HEADER } from "@cloudroom/config/caller-proof";
 import {
@@ -18,6 +19,7 @@ import { pluginIdSchema } from "@cloudroom/domain";
 import {
   pluginCatalogInstallRequestSchema,
   pluginInstallRequestSchema,
+  registrySkillInstallRequestSchema,
   type PluginCatalogResolvedSource,
 } from "@cloudroom/server-contract";
 import type { Context, Hono } from "hono";
@@ -25,6 +27,8 @@ import { ApiError } from "./errors.js";
 import { getGateAuthKind } from "./request-context.js";
 import type { PluginCatalogService } from "./services/plugin-catalog/plugin-catalog-service.js";
 import type { PluginService } from "./services/plugins/plugin-service.js";
+import { packageRefForSource } from "./services/skills/registry-parse.js";
+import { resolveRegistrySkillById } from "./services/skills/registry-proxy.js";
 import type { ServerAppDeps } from "./types.js";
 
 const HUMAN_CLICK_CONTEXT_KEY = "cloudroomHumanClick";
@@ -50,6 +54,7 @@ const TOO_MANY_MESSAGE =
   "Too many requests are already waiting for a click in the Cloudroom app. Ask the user to answer them first.";
 
 type Status = "waiting" | "running" | "done" | "declined" | "expired";
+type ClickRequestAction = HumanClickAction | "teleport-local";
 
 interface Row {
   label: string;
@@ -59,7 +64,7 @@ interface Row {
 /** What a kept request would do, worked out here: the app prints it as is. */
 interface Described {
   title: string;
-  verb: "Install" | "Update";
+  verb: "Install" | "Update" | "Teleport";
   rows: Row[];
   /** The checked request a click runs, never the asker's raw path or body. */
   path: string;
@@ -68,7 +73,7 @@ interface Described {
 
 interface ClickRequest extends Described {
   id: string;
-  action: HumanClickAction;
+  action: ClickRequestAction;
   /** The asking thread's title, when room-cli ran in one. The asker says which, so it is only a hint. */
   askedBy: string | null;
   createdAt: number;
@@ -76,6 +81,36 @@ interface ClickRequest extends Described {
   status: Status;
   /** What the action answered, once a person approved it. */
   response: { status: number; body: unknown } | null;
+  onSettled?: (outcome: "declined" | "expired") => void;
+}
+
+export interface InternalHumanClickInput extends Described {
+  action: "teleport-local";
+  askedBy: string | null;
+  onSettled?: (outcome: "declined" | "expired") => void;
+}
+
+interface HumanClickRegistry {
+  enqueue(input: InternalHumanClickInput): { id: string } | null;
+  dismiss(filter: { action: "teleport-local"; path: string }): boolean;
+}
+
+const humanClickRegistries = new WeakMap<object, HumanClickRegistry>();
+
+/** Queues a one-click approval dialog from a trusted server hook (e.g. scoped Cloud agent requesting Teleport to Local). */
+export function enqueueHumanClickRequest(
+  db: object,
+  input: InternalHumanClickInput,
+): { id: string } | null {
+  return humanClickRegistries.get(db)?.enqueue(input) ?? null;
+}
+
+/** Dismisses waiting internal approval dialogs matching `action` and `path` (e.g. when a user stops or cancels). */
+export function dismissHumanClickRequests(
+  db: object,
+  filter: { action: "teleport-local"; path: string },
+): boolean {
+  return humanClickRegistries.get(db)?.dismiss(filter) ?? false;
 }
 
 interface HumanClickReader {
@@ -145,6 +180,26 @@ async function describe(
       ]),
       path: `/api/v1/plugins/${plugin.id}/update`,
       body: {},
+    };
+  }
+  if (action === "skill-registry-install") {
+    const input = registrySkillInstallRequestSchema.safeParse(body);
+    if (!input.success) throw new Error("expected { registrySkillId }");
+    const skill = await resolveRegistrySkillById(input.data.registrySkillId);
+    // A source the installer would refuse is never shown.
+    packageRefForSource(skill.source);
+    return {
+      title: "Install this skill?",
+      verb: "Install",
+      rows: rows([
+        ["skill", skill.name],
+        ["registry ID", skill.id],
+        ["source", skill.source],
+        ["reviewed", "no: anyone can publish to skills.sh"],
+      ]),
+      path,
+      // The source is part of the ID, so the ID shown is the source installed.
+      body: { registrySkillId: skill.id },
     };
   }
   if (action === "plugin-catalog-install") {
@@ -223,8 +278,8 @@ export function installHumanClick(
     !verifier.enabled
       ? "Human clicks: off, the desktop app did not start this server"
       : verifier.broken
-        ? "Human clicks: the desktop app's key is unreadable, so plugin installs and raising Mac access are refused"
-        : "Human clicks: plugin installs and raising Mac access need a click in the app",
+        ? "Human clicks: the desktop app's key is unreadable, so plugin and skill installs and raising Mac access are refused"
+        : "Human clicks: plugin and skill installs and raising Mac access need a click in the app",
   );
   const requests = new Map<string, ClickRequest>();
   const approved = new WeakSet<Request>();
@@ -233,12 +288,69 @@ export function installHumanClick(
   const dispatch = app.fetch;
   const changed = (): void => deps.hub.notifySystem(["plugins-changed"]);
 
+  humanClickRegistries.set(deps.db, {
+    enqueue(input) {
+      sweep();
+      const existing = [...requests.values()].find(
+        (request) =>
+          request.status === "waiting" &&
+          request.action === input.action &&
+          request.path === input.path,
+      );
+      if (existing !== undefined) return { id: existing.id };
+      const waiting = [...requests.values()].filter(
+        (request) => request.status === "waiting",
+      );
+      if (waiting.length >= MAX_WAITING) return null;
+      const request: ClickRequest = {
+        ...input,
+        id: randomUUID(),
+        createdAt: Date.now(),
+        answeredAt: null,
+        status: "waiting",
+        response: null,
+      };
+      requests.set(request.id, request);
+      if (request.onSettled) {
+        const timer = setTimeout(() => sweep(), WAIT_MS + 1_000);
+        timer.unref?.();
+      }
+      changed();
+      return { id: request.id };
+    },
+    dismiss(filter) {
+      sweep();
+      let dismissed = false;
+      const now = Date.now();
+      for (const request of requests.values()) {
+        if (
+          request.status === "waiting" &&
+          request.action === filter.action &&
+          request.path === filter.path
+        ) {
+          request.status = "declined";
+          request.answeredAt = now;
+          dismissed = true;
+        }
+      }
+      if (dismissed) changed();
+      return dismissed;
+    },
+  });
+
   function sweep(): void {
     const now = Date.now();
+    let expiredAny = false;
     for (const request of requests.values()) {
       if (request.status === "waiting" && now - request.createdAt > WAIT_MS) {
         request.status = "expired";
         request.answeredAt = now;
+        expiredAny = true;
+        try {
+          request.onSettled?.("expired");
+        } catch {
+          // Expiry notifications must never break sweeping.
+        }
       }
       if (
         request.answeredAt !== null &&
@@ -247,6 +359,7 @@ export function installHumanClick(
         requests.delete(request.id);
       }
     }
+    if (expiredAny) changed();
   }
 
   const refuse = (
@@ -272,17 +385,20 @@ export function installHumanClick(
       !verifier.enabled ||
       approved.has(context.req.raw) ||
       verifier.verify(header, method, path) ||
-      // A signed-in phone may change Mac access or answer an app-only card (GPU), nothing else.
+      // A signed-in phone may change Mac or Thread access or answer an app-only card (GPU), nothing else.
       // The relay runs in this process; a machine on the relay is not a person.
-      ((action === "mac-access" || action === "interaction-respond") &&
+      ((action === "mac-access" ||
+        action === "thread-access" ||
+        action === "interaction-respond") &&
         getGateAuthKind(context) === "session" &&
         deps.callerProofs.isInternal(context.req.header(CALLER_TOKEN_HEADER)));
     context.set(HUMAN_CLICK_CONTEXT_KEY, human);
-    // Mac access and interaction responses check for themselves: only raising Mac access or answering an app-only card needs a click.
+    // Mac and Thread access and interaction responses check for themselves: only raising either access or answering an app-only card needs a click.
     if (
       human ||
       action === null ||
       action === "mac-access" ||
+      action === "thread-access" ||
       action === "interaction-respond"
     )
       return next();
@@ -342,6 +458,7 @@ export function installHumanClick(
     answeredAt: _answeredAt,
     path: _path,
     body: _body,
+    onSettled: _onSettled,
     ...shown
   }: ClickRequest) => shown;
 
@@ -402,6 +519,11 @@ export function installHumanClick(
     if (request.status === "waiting") {
       request.status = "declined";
       request.answeredAt = Date.now();
+      try {
+        request.onSettled?.("declined");
+      } catch {
+        // Decline notifications must never block answering the dialog.
+      }
       changed();
     }
     return context.json(view(request));

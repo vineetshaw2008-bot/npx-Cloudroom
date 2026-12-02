@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 
-import type { PluginComposerThreadRowStatus } from "@get-bb/plugin-sdk";
+import type { PluginComposerThreadRowStatus } from "@cloudroom/plugin-sdk";
 import { QueryClient } from "@tanstack/react-query";
 import { createElement } from "react";
 import { createRoot } from "react-dom/client";
@@ -853,6 +853,33 @@ describe("reconcilePluginFrontends", () => {
     });
   });
 
+  it("drops an invalid default shortcut without disabling the rest of the frontend", async () => {
+    const state = createPluginFrontendReconcileState();
+    const deps = makeDeps([candidate("hello", "v1")]);
+    const mount = vi.fn();
+    deps.importModule.mockResolvedValueOnce(
+      contentScriptModule((app) => {
+        app.contentScripts.register({ id: "script", mount });
+        app.commands.register({
+          id: "open",
+          title: "Open thing",
+          defaultShortcut: { key: "K", shift: true },
+          run() {},
+        });
+      }),
+    );
+    await reconcilePluginFrontends(state, deps);
+
+    expect(mount).toHaveBeenCalledTimes(1);
+    expect(
+      deps.setRegistrations.mock.calls[0]?.[1].commandPaletteActions,
+    ).toMatchObject([{ id: "open", defaultShortcut: null }]);
+    expect(state.diagnostics.get("hello")).toMatchObject({
+      status: "active",
+      shortcutWarnings: [expect.stringContaining('"Open thing"')],
+    });
+  });
+
   it("times out a stuck async mount without preventing another plugin from activating", async () => {
     const state = createPluginFrontendReconcileState();
     const deps = makeDeps([candidate("stuck", "v1"), candidate("fine", "v1")]);
@@ -1381,20 +1408,20 @@ describe("applyPluginCss", () => {
     vi.useFakeTimers();
     const paletteCss = ":root { --canvas: rebeccapurple; }";
     applyAppThemeCss(paletteCss);
-    const palette = document.getElementById("bb-app-theme");
+    const palette = document.getElementById("room-app-theme");
     expect(palette?.textContent).toBe(paletteCss);
 
     applyPluginCss("palette-owner", "/assets/app.css?h=palette-owner");
     preloads("palette-owner")[0]?.dispatchEvent(new Event("load"));
     expect(links("palette-owner")).toHaveLength(0);
-    expect(document.getElementById("bb-app-theme")).toBe(palette);
+    expect(document.getElementById("room-app-theme")).toBe(palette);
     expect(palette?.textContent).toBe(paletteCss);
 
     const release = retainPluginCss("palette-owner");
     release();
     await vi.advanceTimersByTimeAsync(1_500);
     expect(links("palette-owner")).toHaveLength(0);
-    expect(document.getElementById("bb-app-theme")).toBe(palette);
+    expect(document.getElementById("room-app-theme")).toBe(palette);
     expect(palette?.textContent).toBe(paletteCss);
 
     applyAppThemeCss("");

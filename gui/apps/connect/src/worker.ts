@@ -3,6 +3,11 @@ import { OFFLINE_HEADER, codePage, messagePage, offlinePage, reconnectingPage } 
 import {
   GATE_AUTH_HEADER,
   GATE_MACHINE_ID_HEADER,
+  LEGACY_GATE_AUTH_HEADER,
+  LEGACY_GATE_MACHINE_ID_HEADER,
+  LEGACY_MACHINE_CREDENTIAL_HEADER,
+  LEGACY_TUNNEL_SESSION_HEADER,
+  LEGACY_TUNNEL_TARGET_HEADER,
   MACHINE_CREDENTIAL_HEADER,
   PHONE_SESSION_HEADER,
   RELAY_SIGNAL_HEADER,
@@ -57,7 +62,7 @@ import {
   type Server,
   type Session,
 } from "./store.js";
-import { TUNNEL_ERROR_HEADER, TUNNEL_OFFLINE_HEADER, TunnelDO, type Env } from "./tunnel-do.js";
+import { LEGACY_TUNNEL_OFFLINE_HEADER, TUNNEL_ERROR_HEADER, TUNNEL_OFFLINE_HEADER, TunnelDO, type Env } from "./tunnel-do.js";
 import { RelayTimeout, timedDb, withTimeout } from "./timeout.js";
 
 export { TunnelDO };
@@ -73,10 +78,11 @@ const PUBLIC_APP_FILES =
 const INSTALL_FILES = new Map([
   ["/install.sh", "text/x-shellscript; charset=utf-8"],
   ["/install/version", "application/json"],
+  ["/install/room-runtime.tgz", "application/gzip"],
   ["/install/bb-app.tgz", "application/gzip"],
 ]);
 /** The only Mac headers a download keeps, so no Mac can answer it with a web page or a cookie for cloudroom.run. */
-const INSTALL_HEADERS = new Set(["cache-control", "content-encoding", "content-length", "etag", "vary", "x-bb-artifact-sha256"]);
+const INSTALL_HEADERS = new Set(["cache-control", "content-encoding", "content-length", "etag", "vary", "x-room-artifact-sha256", "x-bb-artifact-sha256"]);
 const MAC_ONLY_CONNECT_RPCS = new Set(["relayCredential", "revokeMachine", "remoteAccess", "runSetupJob", "setupJobStatus", "macs", "listSessions", "revokeSession", "signOutPhones"]);
 /** Phones never run Mac-to-Mac host setup jobs; only the desktop app's Mac-to-Mac session calls them. */
 const PHONE_REFUSED_CONNECT_RPCS = new Set(["runSetupJob", "setupJobStatus"]);
@@ -84,6 +90,10 @@ const SESSION_ID = /^[a-f0-9-]{16,64}$/;
 const APP_HANDLE = "app";
 const LOGIN_TOKEN = /^[\w-]+\.[\w-]+\.[\w-]+$/;
 const MAC_HEADER = "x-cloudroom-mac";
+const EDGE_FALLBACK_HEADER = "x-cloudroom-edge-fallback";
+const PHONE_SESSION_ID_HEADER = "x-cloudroom-phone-session-id";
+const EDGE_STATIC_PATHS = /^\/(?:assets\/.+|edge-plugins\/.+|edge-plugins\.json|sw\.js|app-files\.json|gitlab\.svg)$/;
+const EDGE_PLUGIN_ASSET = /^\/api\/v1\/plugins\/(automations|secrets|gpu)\/assets\/(app\.js|app\.css)$/;
 // Non-secret browser marker for the offline snippet library. It grants no server access.
 const OFFLINE_COOKIE = "__Host-cloudroom-offline-session";
 const NEXT_COOKIE = "__Host-cloudroom-next";
@@ -205,10 +215,12 @@ async function openComputer(request: Request, env: Env, ctx: ExecutionContext, s
   const origin = `https://${target.handle}.${env.BASE_DOMAIN}`;
   const expiresAt = Date.now() + DESKTOP_SESSION_TTL_MS;
   const label = self.name ?? "Mac";
-  const value = await createMacSession(env.DB, target.id, self, label);
-  if (value === null) return json({ error: "Unknown Mac." }, 401);
-  notifySessionConnected(env, ctx, target.handle, { label, kind: "mac", at: Date.now() });
-  return json({ url: origin, cookie: { name: SESSION_COOKIE, value, expiresAt } });
+  const created = await createMacSession(env.DB, target.id, self, label);
+  if (created === null) return json({ error: "Unknown Mac." }, 401);
+  if (!created.replaced) {
+    notifySessionConnected(env, ctx, target.handle, { label, kind: "mac", at: Date.now() });
+  }
+  return json({ url: origin, cookie: { name: SESSION_COOKIE, value: created.token, expiresAt } });
 }
 
 function redirect(location: string, ...setCookies: string[]): Response {
@@ -253,11 +265,16 @@ export function requestForTunnelDo(
   const headers = new Headers(request.headers);
   for (const name of [
     TUNNEL_TARGET_HEADER,
+    LEGACY_TUNNEL_TARGET_HEADER,
     TUNNEL_SESSION_HEADER,
+    LEGACY_TUNNEL_SESSION_HEADER,
     TUNNEL_MACHINE_HEADER,
     MACHINE_CREDENTIAL_HEADER,
+    LEGACY_MACHINE_CREDENTIAL_HEADER,
     GATE_AUTH_HEADER,
+    LEGACY_GATE_AUTH_HEADER,
     GATE_MACHINE_ID_HEADER,
+    LEGACY_GATE_MACHINE_ID_HEADER,
     TUNNEL_VPS_HEADER,
     RELAY_SIGNAL_HEADER,
   ]) {
@@ -274,13 +291,16 @@ export function requestForTunnelDo(
   const upgrade = request.headers.get("upgrade")?.toLowerCase() === "websocket";
   if (machineId !== null) {
     headers.set(GATE_AUTH_HEADER, "machine");
+    headers.set(LEGACY_GATE_AUTH_HEADER, "machine");
     headers.set(GATE_MACHINE_ID_HEADER, machineId);
+    headers.set(LEGACY_GATE_MACHINE_ID_HEADER, machineId);
     if (upgrade) headers.set(TUNNEL_MACHINE_HEADER, machineId);
     return new Request(request, { headers });
   }
   const token = readCookie(request.headers.get("cookie"), SESSION_COOKIE);
   if (upgrade && token) headers.set(TUNNEL_SESSION_HEADER, token);
   headers.set(GATE_AUTH_HEADER, "session");
+  headers.set(LEGACY_GATE_AUTH_HEADER, "session");
   return new Request(request, { headers });
 }
 
@@ -316,7 +336,7 @@ function isPhoneRefused(method: string, pathname: string): boolean {
 function withRevokedSession(response: Response): Response {
   const marked = new Response(response.body, response);
   marked.headers.set(SESSION_REVOKED_HEADER, "1");
-  marked.headers.append("set-cookie", `${SESSION_COOKIE}=; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=0`);
+  marked.headers.append("set-cookie", clearSessionCookie());
   return marked;
 }
 
@@ -329,6 +349,7 @@ export function returnUrl(origin: string, value: string | null): string {
 }
 
 const clearOfflineCookie = () => `${OFFLINE_COOKIE}=; Path=/; Secure; SameSite=Strict; Max-Age=0`;
+const clearSessionCookie = () => `${SESSION_COOKIE}=; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=0`;
 
 function sessionCookie(token: string): string {
   return `${SESSION_COOKIE}=${token}; Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=${SESSION_TTL_MS / 1000}`;
@@ -447,7 +468,7 @@ async function vpsRegister(request: Request, env: Env): Promise<Response> {
  *  only carries the bytes: no phone session, cookie, or cache, since cached responses would skip those tokens. */
 function vpsForward(request: Request, env: Env, server: Server, target: string): Promise<Response> {
   const headers = new Headers(request.headers);
-  for (const name of [TUNNEL_SESSION_HEADER, TUNNEL_MACHINE_HEADER, MACHINE_CREDENTIAL_HEADER, GATE_AUTH_HEADER, GATE_MACHINE_ID_HEADER, RELAY_SIGNAL_HEADER, "cookie"]) {
+  for (const name of [TUNNEL_SESSION_HEADER, LEGACY_TUNNEL_SESSION_HEADER, TUNNEL_MACHINE_HEADER, MACHINE_CREDENTIAL_HEADER, LEGACY_MACHINE_CREDENTIAL_HEADER, GATE_AUTH_HEADER, LEGACY_GATE_AUTH_HEADER, GATE_MACHINE_ID_HEADER, LEGACY_GATE_MACHINE_ID_HEADER, RELAY_SIGNAL_HEADER, "cookie"]) {
     headers.delete(name);
   }
   headers.set(TUNNEL_TARGET_HEADER, target);
@@ -457,7 +478,12 @@ function vpsForward(request: Request, env: Env, server: Server, target: string):
 
 /** A remote host's daemon asks for its own address, which carries the ports it shares. */
 async function machineLabel(request: Request, env: Env): Promise<Response> {
-  const machine = await machineByCredential(env.DB, request.headers.get(MACHINE_CREDENTIAL_HEADER) ?? "");
+  const machine = await machineByCredential(
+    env.DB,
+    request.headers.get(MACHINE_CREDENTIAL_HEADER) ??
+      request.headers.get(LEGACY_MACHINE_CREDENTIAL_HEADER) ??
+      "",
+  );
   if (!machine) return json({ error: "unauthorized" }, 401);
   const name = computerName((await readJson(request)).desiredName);
   if (name !== null && name !== machine.name) await setServerName(env.DB, machine.id, name).catch(() => {});
@@ -484,6 +510,31 @@ async function controlAll(env: Env, handles: string[], action: string): Promise<
   return !done.includes(false);
 }
 
+function phoneEventsStub(env: Env, userId: string): DurableObjectStub {
+  return env.TUNNEL_DO.get(env.TUNNEL_DO.idFromName(`phone:${userId}`));
+}
+
+/** Upgrades a signed-in Mac-off PWA to its account-scoped live-events WebSocket (no Mac tunnel needed). */
+function phoneEventsSocket(
+  request: Request,
+  url: URL,
+  env: Env,
+  userId: string,
+  sessionId?: string,
+): Promise<Response> | Response {
+  if (request.headers.get("upgrade")?.toLowerCase() !== "websocket") {
+    return text("expected websocket\n", 426);
+  }
+  const origin = request.headers.get("origin");
+  if (origin !== null && origin !== url.origin) return json({ error: "Wrong origin." }, 403);
+  const headers = new Headers(request.headers);
+  headers.delete("cookie");
+  if (sessionId) headers.set(PHONE_SESSION_ID_HEADER, sessionId);
+  return phoneEventsStub(env, userId).fetch(
+    new Request(`https://phone.${env.BASE_DOMAIN}/__phone-events`, { method: "GET", headers }),
+  );
+}
+
 /** The website signed the account out everywhere (password reset, account deleted; #1920): its phones and codes go,
  *  and its Mac keys retire, so an old key can't open its Macs. With `delete_servers`, all server rows go too. Safe to repeat. */
 export async function accountSignedOut(request: Request, env: Env): Promise<Response> {
@@ -497,7 +548,13 @@ export async function accountSignedOut(request: Request, env: Env): Promise<Resp
     : await retireAccountMacs(env.DB, userId);
   const { revoked, tokenHashes } = await beginRevokeAllSessions(env.DB, userId);
   // Both always run: a phone stream that would not close must not keep every tunnel open.
-  const closed = await Promise.all([controlAll(env, await accountHandles(env.DB, userId), "revoke-visitors"), controlAll(env, toClose, "close")]);
+  const closed = await Promise.all([
+    controlAll(env, await accountHandles(env.DB, userId), "revoke-visitors"),
+    controlAll(env, toClose, "close"),
+    phoneEventsStub(env, userId)
+      .fetch(new Request(`https://phone.${env.BASE_DOMAIN}/__control/revoke-visitors`, { method: "POST" }))
+      .then((response) => response.ok, () => false),
+  ]);
   if (!closed.every(Boolean)) return json({ error: "Could not close connections. Try again." }, 503);
   await completeRevokeSessions(env.DB, tokenHashes);
   if (deleteServers) await deleteAccountServers(env.DB, userId);
@@ -506,13 +563,18 @@ export async function accountSignedOut(request: Request, env: Env): Promise<Resp
 
 /** Apps seen in this window get "threads changed"; older installs that never come back don't. */
 const SIGNAL_SEEN_MS = 30 * 86_400_000;
-/** The website says an account's Cloud threads changed (#237): each of its app computers online fetches them. Only
- *  the website may send it, with the shared secret; VPS hosts, remote hosts and phones never get it. */
+/** The website says an account's Cloud threads changed (#237): notifies connected Mac-off PWAs and (unless
+ *  `scope: "phones"`) each online app computer. Only the website may send it, with the shared secret. */
 async function threadsChanged(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
   const verified = await websiteCall(request, env);
   if (verified instanceof Response) return verified;
-  const { userId } = verified;
+  const { userId, body } = verified;
+  const phonesOnly = body.scope === "phones";
   ctx.waitUntil((async () => {
+    await phoneEventsStub(env, userId)
+      .fetch(new Request(`https://phone.${env.BASE_DOMAIN}/__control/phone-notify`, { method: "POST" }))
+      .catch(() => {});
+    if (phonesOnly) return;
     const seen = Date.now() - SIGNAL_SEEN_MS;
     for (const server of await accountServers(env.DB, userId)) {
       if ((server.lastSeenAt ?? 0) < seen) continue;
@@ -523,8 +585,21 @@ async function threadsChanged(request: Request, env: Env, ctx: ExecutionContext)
   return json({ ok: true }, 202);
 }
 
+async function phonesChanged(request: Request, env: Env, ctx: ExecutionContext): Promise<Response> {
+  const verified = await websiteCall(request, env);
+  if (verified instanceof Response) return verified;
+  const { userId } = verified;
+  ctx.waitUntil(
+    phoneEventsStub(env, userId)
+      .fetch(new Request(`https://phone.${env.BASE_DOMAIN}/__control/phone-notify`, { method: "POST" }))
+      .catch(() => {}),
+  );
+  return json({ ok: true }, 202);
+}
+
 async function apex(request: Request, url: URL, env: Env, ctx: ExecutionContext): Promise<Response> {
   if (request.method === "POST" && url.pathname === "/api/threads-changed") return threadsChanged(request, env, ctx);
+  if (request.method === "POST" && url.pathname === "/api/phones-changed") return phonesChanged(request, env, ctx);
   if (request.method === "POST" && url.pathname === "/api/account-signed-out") return accountSignedOut(request, env);
   if (request.method === "POST" && url.pathname === "/api/register") {
     return register(request, env);
@@ -556,19 +631,29 @@ async function apex(request: Request, url: URL, env: Env, ctx: ExecutionContext)
       }
       const { sessionIds, tokenHashes } = await beginRevokeSession(env.DB, server.userId, sessionId);
       if (sessionIds.length > 0) {
-        const closed = await Promise.all(
-          (await accountHandles(env.DB, server.userId)).map((handle) =>
+        const revokeBody = JSON.stringify({ sessionIds });
+        const closed = await Promise.all([
+          ...(await accountHandles(env.DB, server.userId)).map((handle) =>
             env.TUNNEL_DO.get(env.TUNNEL_DO.idFromName(handle))
               .fetch(
                 new Request(`https://${handle}.${env.BASE_DOMAIN}/__control/revoke-session`, {
                   method: "POST",
                   headers: { "content-type": "application/json" },
-                  body: JSON.stringify({ sessionIds }),
+                  body: revokeBody,
                 }),
               )
               .then((response) => response.ok, () => false),
           ),
-        );
+          phoneEventsStub(env, server.userId)
+            .fetch(
+              new Request(`https://phone.${env.BASE_DOMAIN}/__control/revoke-session`, {
+                method: "POST",
+                headers: { "content-type": "application/json" },
+                body: revokeBody,
+              }),
+            )
+            .then((response) => response.ok, () => false),
+        ]);
         if (closed.includes(false)) {
           return json({ error: "Could not close that session's connections. Try again." }, 503);
         }
@@ -595,7 +680,13 @@ async function apex(request: Request, url: URL, env: Env, ctx: ExecutionContext)
     }
     if (url.pathname === "/api/phone-sessions/revoke") {
       const { revoked, tokenHashes } = await beginRevokeAllSessions(env.DB, server.userId);
-      if (!(await controlAll(env, await accountHandles(env.DB, server.userId), "revoke-visitors"))) {
+      const closed = await Promise.all([
+        controlAll(env, await accountHandles(env.DB, server.userId), "revoke-visitors"),
+        phoneEventsStub(env, server.userId)
+          .fetch(new Request(`https://phone.${env.BASE_DOMAIN}/__control/revoke-visitors`, { method: "POST" }))
+          .then((response) => response.ok, () => false),
+      ]);
+      if (!closed.every(Boolean)) {
         return json({ error: "Could not close phone connections. Try again." }, 503);
       }
       await completeRevokeSessions(env.DB, tokenHashes);
@@ -692,7 +783,9 @@ async function visitor(
     if (installType !== undefined) {
       return installFile(await callMac(stub, requestForTunnelDo(request, null)), installType);
     }
-    const presented = request.headers.get(MACHINE_CREDENTIAL_HEADER);
+    const presented =
+      request.headers.get(MACHINE_CREDENTIAL_HEADER) ??
+      request.headers.get(LEGACY_MACHINE_CREDENTIAL_HEADER);
     if (presented !== null) {
       const machine = await machineByCredential(env.DB, presented);
       const path = decodedPath(url.pathname);
@@ -704,7 +797,14 @@ async function visitor(
       if (isHostManagement(request.method, path)) {
         return text("Remote hosts cannot manage machines\n", 403);
       }
-      return callMac(stub, requestForTunnelDo(request, null, machine.id));
+      const response = await callMac(stub, requestForTunnelDo(request, null, machine.id));
+      if (response.status !== 503 || response.headers.get(TUNNEL_OFFLINE_HEADER) !== "1") return response;
+      // The host may be a Linux box, so "this Mac" reads as itself. Name the computer it reaches Cloudroom through (#3274).
+      const who = server.name ? `"${server.name}"` : "The computer running your Cloudroom server";
+      return new Response(
+        `cloudroom: ${who} is offline. This host reaches Cloudroom through it: wake it or open Cloudroom on it, then try again.\n`,
+        { status: 503, headers: response.headers },
+      );
     }
     if (url.pathname.startsWith("/internal")) return text("Not found\n", 404);
   }
@@ -757,6 +857,9 @@ async function visitor(
       const denied = json({ error: "Sign in required." }, 401);
       return sessionRevoked ? withRevokedSession(denied) : denied;
     }
+    if (cloudPath === "events") {
+      return phoneEventsSocket(request, url, env, session?.userId ?? server.userId, session?.id);
+    }
     return cloud(request, cloudPath, url, env, token);
   }
 
@@ -788,6 +891,48 @@ async function visitor(
     return sessionRevoked ? withRevokedSession(hop) : hop;
   }
   return forward(request, env, ctx, server, target, session?.isPhone ?? false);
+}
+
+/** Serves the Cloudflare-hosted PWA static shell/assets while the user's Mac is offline or slow to answer,
+ *  or when an online Mac returns 404 for a content-hashed `/assets/*` bundle from an edge-served build. */
+async function edgeAppFallback(
+  request: Request,
+  pathname: string,
+  env: Env,
+  server: Server,
+): Promise<Response | null> {
+  if (!env.ASSETS || (request.method !== "GET" && request.method !== "HEAD")) return null;
+  const pluginAsset = EDGE_PLUGIN_ASSET.exec(pathname);
+  if (pluginAsset) {
+    const origin = new URL(request.url).origin;
+    const asset = await env.ASSETS.fetch(
+      new Request(`${origin}/edge-plugins/${pluginAsset[1]}/${pluginAsset[2]}`, { method: request.method }),
+    ).catch(() => null);
+    if (!asset?.ok) return null;
+    const response = new Response(asset.body, asset);
+    response.headers.set(EDGE_FALLBACK_HEADER, "edge");
+    return response;
+  }
+  if (EDGE_STATIC_PATHS.test(pathname) || PUBLIC_APP_FILES.test(pathname)) {
+    const asset = await env.ASSETS.fetch(request).catch(() => null);
+    if (!asset?.ok) return null;
+    const response = new Response(asset.body, asset);
+    response.headers.set(EDGE_FALLBACK_HEADER, "edge");
+    return response;
+  }
+  if (wantsHtml(request)) {
+    const origin = new URL(request.url).origin;
+    // Request "/" rather than "/index.html": Cloudflare Workers Static Assets redirects /index.html -> / (307).
+    const asset = await env.ASSETS.fetch(new Request(`${origin}/`, { method: request.method })).catch(() => null);
+    if (!asset?.ok || !(asset.headers.get("content-type") ?? "").startsWith("text/html")) return null;
+    const response = new Response(asset.body, asset);
+    // Use "edge" (not "1") so phones still on v175's sw.js don't discard this HTML for a stale Mac shell.
+    response.headers.set(EDGE_FALLBACK_HEADER, "edge");
+    response.headers.set(MAC_HEADER, server.handle);
+    response.headers.set("cache-control", "no-store");
+    return response;
+  }
+  return null;
 }
 
 async function shareRedirect(env: Env, mac: Server, url: URL, token: string): Promise<Response> {
@@ -853,7 +998,20 @@ async function forward(
           },
         )
       ).response;
-  const offline = response.status === 503 && response.headers.get(TUNNEL_OFFLINE_HEADER) === "1";
+  const offline =
+    response.status === 503 &&
+    (response.headers.get(TUNNEL_OFFLINE_HEADER) === "1" ||
+      response.headers.get(LEGACY_TUNNEL_OFFLINE_HEADER) === "1");
+  const timedOut = response.status === 504 && response.headers.get(TUNNEL_ERROR_HEADER) === "1";
+  const isEdgePluginAsset = EDGE_PLUGIN_ASSET.test(pathname);
+  const missingAsset = response.status === 404 && (pathname.startsWith("/assets/") || isEdgePluginAsset);
+  if ((offline || timedOut || missingAsset) && target === null && (!bypassCache || isEdgePluginAsset)) {
+    const fallback = await edgeAppFallback(request, pathname, env, server);
+    if (fallback) {
+      void response.body?.cancel().catch(() => {});
+      return fallback;
+    }
+  }
   if (response.status >= 502 && response.status <= 504) {
     console.log({
       event: "phone_request_failed",
@@ -864,7 +1022,7 @@ async function forward(
       reason: offline ? "mac offline" : response.status === 504 ? "timed out" : "mac error",
     });
   }
-  if (offline && wantsHtml(request)) return offlinePage(server.lastSeenAt);
+  if (offline && (target !== null || !bypassCache) && wantsHtml(request)) return offlinePage(server.lastSeenAt);
   // A dropped page load gets a page that retries, not plain text. The Mac's own errors and API calls pass through.
   if (response.headers.get(TUNNEL_ERROR_HEADER) === "1" && request.method === "GET" && wantsHtml(request)) {
     return reconnectingPage(response.status);
@@ -884,13 +1042,7 @@ async function signIn(request: Request, env: Env, ctx: ExecutionContext): Promis
   if (userId === 403) return messagePage("No access yet", "This Cloudroom account can't use the app yet.", 403);
   if (userId === null) return messagePage("Try again", "Cloudroom could not check your sign-in. Try again soon.", 503);
   const [mac] = (await accountServers(env.DB, userId)).sort((a, b) => (b.lastSeenAt ?? 0) - (a.lastSeenAt ?? 0));
-  if (!mac) {
-    return messagePage(
-      "Open Cloudroom on your computer",
-      "Sign in to the Cloudroom desktop app once, then open cloudroom.dev/m again.",
-      409,
-    );
-  }
+  if (!mac) return redirect(`${setup}?setup=computer`, clearSessionCookie(), homeCookie(null));
   const label = deviceLabelFromUserAgent(request.headers.get("user-agent"), "Phone");
   const token = await createPhoneSession(env.DB, mac.id, userId, label);
   // A login signed out while this ran (password reset, #1920) must not leave a session, so it is checked again.
@@ -973,7 +1125,7 @@ async function phoneApp(request: Request, url: URL, env: Env, ctx: ExecutionCont
       }
       url.searchParams.delete("signin");
       const hop = redirect(
-        `${new URL(env.WEBSITE_URL).origin}/m`,
+        `${new URL(env.WEBSITE_URL).origin}/m?share=1`,
         `${NEXT_COOKIE}=${encodeURIComponent(url.pathname + url.search)}; Path=/; Secure; HttpOnly; SameSite=None; Max-Age=900`,
       );
       return sessionRevoked ? withRevokedSession(hop) : hop;
@@ -994,11 +1146,25 @@ async function phoneApp(request: Request, url: URL, env: Env, ctx: ExecutionCont
   if (url.pathname === "/__share") {
     const handle = url.searchParams.get("mac") ?? "";
     const mac = HANDLE.test(handle) ? await serverByHandle(env.DB, handle, true) : null;
-    if (!mac || mac.userId !== session.userId || mac.ownerServerId !== null || mac.vps) return text("Not found\n", 404);
+    if (!mac || mac.userId !== session.userId || mac.ownerServerId !== null || mac.vps) {
+      // Unknown and other accounts' handles get the same page, so it never confirms a handle exists (#1679).
+      // Signing out of the website keeps this relay session, so a private window is the way in.
+      if (mac?.userId === session.userId || !wantsHtml(request)) return text("Not found\n", 404);
+      return messagePage(
+        "Page not found",
+        "This page wasn't found. If someone shared it with you, it may belong to another Cloudroom account: open it in a private window and sign in with that account.",
+        404,
+      );
+    }
     return shareRedirect(env, mac, url, token);
   }
   const cloudPath = CLOUD_PATH.exec(url.pathname)?.[1];
-  if (cloudPath !== undefined) return cloud(request, cloudPath, url, env, token);
+  if (cloudPath !== undefined) {
+    if (cloudPath === "events") {
+      return phoneEventsSocket(request, url, env, session.userId, session.id);
+    }
+    return cloud(request, cloudPath, url, env, token);
+  }
   if (url.pathname.startsWith("/__")) return text("Not found\n", 404);
   const { server, home } = request.method === "GET" && wantsHtml(request) ? await pageMac(request, env, token, picked) : { server: picked };
   const proxied =
@@ -1023,7 +1189,7 @@ function guardFromOtherAddresses(request: Request, response: Response): Response
   const previous = readCookie(request.headers.get("cookie"), OFFLINE_COOKIE);
   const snippets = new URL(request.url).pathname === "/__cloud/snippets";
   const signingIn = previous && response.headers.getAll("Set-Cookie").some(cookie => cookie.startsWith(SESSION_COOKIE + "="));
-  const loginPage = wantsHtml(request) && (response.headers.get("location")?.endsWith("/m") || !sessionToken(request));
+  const loginPage = wantsHtml(request) && (/\/m(\?(?:share=1|setup=computer))?$/.test(response.headers.get("location") ?? "") || !sessionToken(request));
   if (previous && (signingIn || loginPage || (response.status === 401 && (snippets || wantsHtml(request))))) {
     guarded.headers.append("set-cookie", clearOfflineCookie());
   } else if (!previous && response.ok && snippets) {
@@ -1032,6 +1198,7 @@ function guardFromOtherAddresses(request: Request, response: Response): Response
   if (request.headers.get("sec-fetch-mode") === "navigate" && request.headers.get("sec-fetch-site") === "same-site") {
     guarded.headers.delete(OFFLINE_HEADER);
     guarded.headers.delete(TUNNEL_OFFLINE_HEADER);
+    guarded.headers.delete(LEGACY_TUNNEL_OFFLINE_HEADER);
   }
   return guarded;
 }

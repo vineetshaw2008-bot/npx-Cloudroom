@@ -23,8 +23,11 @@ import { ApiError } from "../../errors.js";
 import {
   LIVE_DAEMON_COMMAND_TIMEOUT_MS,
   countThreadStartsSent,
+  runLiveHostCommand,
   startLiveHostCommand,
 } from "../hosts/live-command.js";
+import { requireConnectedHostSession } from "../lib/entity-lookup.js";
+import { requireThreadCommandEnvironment } from "./thread-command-environment.js";
 import { getLastProviderThreadId } from "./thread-events.js";
 import { prepareCustomInstructionInput } from "./custom-instructions.js";
 import type { ThreadForkDescriptor } from "./thread-startup-store.js";
@@ -40,7 +43,10 @@ import {
 } from "./thread-execution-plan.js";
 import { clampPermissionModeToHost } from "../hosts/permission-ceiling.js";
 import type { ProviderRegistryService } from "../providers/provider-registry.js";
-import { resolveProviderPlanCommand } from "../providers/provider-plan-command.js";
+import {
+  getStickyPlanTurnId,
+  resolveProviderPlanCommand,
+} from "../providers/provider-plan-command.js";
 import { workspaceContextFromPath } from "../environments/workspace-command-target.js";
 import {
   requireBridgeLaunchForProviderId,
@@ -86,7 +92,7 @@ export interface ThreadStartCommandArgs {
 interface PreparedTurnSubmitCommandBuildArgs {
   deps: Pick<
     AppDeps,
-    "config" | "db" | "providerRegistry" | "pluginHostArtifacts"
+    "config" | "db" | "hub" | "providerRegistry" | "pluginHostArtifacts"
   >;
   environmentId: string;
   hostId: string;
@@ -178,15 +184,23 @@ function providerSupportsThreadArchiveForwarding(
 }
 
 function resolvePromptMode(
-  registry: ProviderRegistryService,
-  args: { input: PromptInput[]; providerId: string },
+  deps: RuntimeExecutionOptionsArgs["deps"],
+  args: { input: PromptInput[]; providerId: string; threadId: string },
 ): PromptMode | undefined {
-  const planCommand = resolveProviderPlanCommand(registry, args.providerId);
+  const planCommand = resolveProviderPlanCommand(
+    deps.providerRegistry,
+    args.providerId,
+  );
   if (planCommand === null) return undefined;
+  // Codex keeps every turn in Plan mode until the user exits it (#3077).
   return promptInputHasCommandMention(args.input, {
     trigger: planCommand.trigger,
     name: planCommand.name,
-  })
+  }) ||
+    getStickyPlanTurnId(deps.db, {
+      id: args.threadId,
+      providerId: args.providerId,
+    }) !== null
     ? "plan"
     : undefined;
 }
@@ -199,9 +213,10 @@ function toRuntimeExecutionOptions(
     permissionMode: args.execution.permissionMode,
     providerId: args.providerId,
   });
-  const promptMode = resolvePromptMode(args.deps.providerRegistry, {
+  const promptMode = resolvePromptMode(args.deps, {
     input: args.input,
     providerId: args.providerId,
+    threadId: args.threadId,
   });
   const providerOptions =
     args.deps.providerRegistry.get(args.providerId)?.deriveProviderOptions({
@@ -246,7 +261,8 @@ function toRuntimeExecutionOptions(
 }
 
 export async function buildExecutionOptions(
-  deps: Pick<AppDeps, "db" | "hub" | "providerRegistry">,
+  deps: Pick<AppDeps, "db" | "hub" | "providerRegistry"> &
+    Partial<Pick<AppDeps, "lifecycleDedupers">>,
   request: ExecutionOptionsRequest,
   args: BuildExecutionOptionsArgs,
 ): Promise<ResolvedThreadExecutionOptions> {
@@ -392,6 +408,42 @@ export async function prepareTurnSubmitCommandPayload(
     runtimeContext,
     target: args.target,
     threadId: args.thread.id,
+  });
+}
+
+/** Pauses, resumes, or replaces a thread's Goal on its provider (Codex today). */
+export async function setThreadGoal(
+  deps: AppDeps,
+  thread: Thread,
+  goal: { status?: "active" | "paused"; objective?: string },
+): Promise<void> {
+  const environment = await requireThreadCommandEnvironment(deps, { thread });
+  requireConnectedHostSession(deps, environment.hostId);
+  const execution = await buildExecutionOptions(
+    deps,
+    {},
+    { threadId: thread.id },
+  );
+  const preparedRuntimeCommand = await prepareTurnSubmitCommandPayload(deps, {
+    environment,
+    execution,
+    input: [],
+    permissionEscalation: "ask",
+    target: { mode: "auto", expectedTurnId: null },
+    thread,
+  });
+  await runLiveHostCommand(deps, {
+    command: {
+      type: "thread.goal.set",
+      environmentId: environment.id,
+      threadId: thread.id,
+      ...goal,
+      options: preparedRuntimeCommand.options,
+      resumeContext: preparedRuntimeCommand.resumeContext,
+      bridgeLaunch: preparedRuntimeCommand.bridgeLaunch,
+    },
+    hostId: environment.hostId,
+    timeoutMs: LIVE_DAEMON_COMMAND_TIMEOUT_MS,
   });
 }
 

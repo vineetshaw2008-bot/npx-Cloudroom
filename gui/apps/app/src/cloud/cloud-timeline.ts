@@ -1,5 +1,6 @@
 import {
   CLOUD_AGENT_GONE_STATES,
+  PROMPT_HISTORY_ENTRY_LIMIT,
   cloudBackgroundCommandEnd,
   cloudBackgroundCommandEvent,
   type CloudBackgroundCommand,
@@ -7,16 +8,19 @@ import {
   cloudItemEvent,
   codexItemEvent,
   encodeClientTurnRequestIdNumber,
+  takeVisiblePromptHistoryEntries,
   threadEventSchema,
   threadScope,
   turnScope,
+  type CompletedTurnDisplay,
+  type PromptHistoryEntry,
+  type PromptInput,
 } from "@cloudroom/domain";
 import {
   buildThreadTimelineFromEvents,
   buildThreadTimelineTurnDetailsFromEvents,
   type ThreadEventWithMeta,
 } from "@cloudroom/thread-view";
-import type { CompletedTurnDisplay } from "@cloudroom/domain";
 import type { TimelineRow } from "@cloudroom/server-contract";
 
 export interface CloudRecord {
@@ -64,15 +68,26 @@ function promptInput(input: Data) {
         : part,
     )
     .filter((part) => part.type !== "text" || text(part.text).trim());
-  return content.length
-    ? content
-    : [
-        {
-          type: "text",
-          text: text(input.text).replace(HIDDEN, ""),
-          mentions: [],
-        },
-      ];
+  if (content.length) return content;
+  const out: Data[] = [];
+  const cleaned = text(input.text).replace(HIDDEN, "");
+  if (cleaned.trim()) {
+    out.push({ type: "text", text: cleaned, mentions: [] });
+  }
+  const attachments = Array.isArray(input.attachments)
+    ? input.attachments.map(object)
+    : [];
+  for (const att of attachments) {
+    const path = text(att.path);
+    if (!path) continue;
+    const name = text(att.name);
+    out.push(
+      att.kind === "image"
+        ? { type: "localImage", path }
+        : { type: "localFile", path, ...(name ? { name } : {}) },
+    );
+  }
+  return out.length ? out : [{ type: "text", text: cleaned, mentions: [] }];
 }
 
 export const promptText = (input: Data) =>
@@ -151,6 +166,9 @@ export class CloudThreadEvents {
   }
 
   private project(record: CloudRecord): unknown[] {
+    if (record.kind === "secret_request" || record.kind === "gpu_request") {
+      return [];
+    }
     const data = object(record.data);
     const piText = record.kind === "text_delta" && !data.item_id;
     const out: unknown[] =
@@ -408,4 +426,70 @@ export function cloudTurnDetails(
     },
   });
   return details.kind === "missing-match" ? null : details.rows;
+}
+
+export interface CloudQueuedPrompt {
+  id: string;
+  createdAt: number;
+  content: readonly PromptInput[];
+  initiator?: string;
+  senderThreadId?: string | null;
+}
+
+function visiblePromptInput(input: readonly PromptInput[]): PromptInput[] {
+  const visible = input.filter((part) => part.visibility !== "agent-only");
+  return visible.some(
+    (part) => part.type !== "text" || part.text.trim().length > 0,
+  )
+    ? visible
+    : [];
+}
+
+export function cloudPromptHistory(
+  feed: CloudThreadEvents,
+  queued: readonly CloudQueuedPrompt[],
+  limit = PROMPT_HISTORY_ENTRY_LIMIT,
+): PromptHistoryEntry[] {
+  if (limit <= 0) return [];
+  const queuedEntries: PromptHistoryEntry[] = [];
+  for (const item of queued) {
+    if ((item.initiator ?? "user") !== "user" || item.senderThreadId) continue;
+    const input = visiblePromptInput(item.content);
+    if (input.length === 0) continue;
+    queuedEntries.push({
+      id: `queued-message:${item.id}`,
+      createdAt: item.createdAt,
+      input,
+    });
+  }
+  queuedEntries.sort((left, right) =>
+    left.createdAt !== right.createdAt
+      ? right.createdAt - left.createdAt
+      : right.id.localeCompare(left.id),
+  );
+
+  const acceptedEntries: PromptHistoryEntry[] = [];
+  for (let index = feed.events.length - 1; index >= 0; index--) {
+    const { event, meta } = feed.events[index]!;
+    if (
+      event.type !== "client/turn/requested" ||
+      event.initiator !== "user" ||
+      event.senderThreadId ||
+      event.retryOfRequestId
+    ) {
+      continue;
+    }
+    const input = visiblePromptInput(event.input);
+    if (input.length === 0) continue;
+    acceptedEntries.push({
+      id: `cloud-event:${meta.seq}`,
+      createdAt: meta.createdAt,
+      input,
+    });
+  }
+
+  return takeVisiblePromptHistoryEntries({
+    entries: [...queuedEntries, ...acceptedEntries],
+    limit,
+  });
 }

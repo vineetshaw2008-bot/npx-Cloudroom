@@ -6,7 +6,7 @@ import {
   normalizeProviderCommandOutput,
   textBlockSchema,
   toNonNegativeNumber,
-} from "@get-bb/plugin-sdk/provider-bridge";
+} from "@cloudroom/plugin-sdk/provider-bridge";
 import type { SDKResultMessage } from "@anthropic-ai/claude-agent-sdk";
 import {
   claudeAssistantUsageMessageSchema,
@@ -30,6 +30,7 @@ interface ClaudeContextWindowUsageArgs {
   fallbackModelContextWindow: number | null;
   latestRequestContextTokens: number | undefined;
   message: ClaudeResultMessage | SDKResultMessage;
+  selectedModel?: string | null | undefined;
 }
 
 interface ClaudeToolUseBlockData {
@@ -82,6 +83,8 @@ const LARGE_CLAUDE_CONTEXT_MODELS = new Set([
   "claude-fable-5-2",
   "claude-mythos-5",
   "claude-mythos-5-1",
+  "claude-opus-5-5",
+  "claude-sonnet-5-5",
   "fable",
 ]);
 
@@ -152,6 +155,20 @@ export function extractStreamTextDelta(
   return parsed.data.content_block.text.length > 0
     ? { contentIndex: parsed.data.index, delta: parsed.data.content_block.text }
     : undefined;
+}
+
+export function extractStreamThinkingStart(
+  message: ClaudeStreamEventMessage,
+): { contentIndex: number } | undefined {
+  const parsed = streamEventSchema.safeParse(message.event);
+  if (
+    !parsed.success ||
+    parsed.data.type !== "content_block_start" ||
+    parsed.data.content_block.type !== "thinking"
+  ) {
+    return undefined;
+  }
+  return { contentIndex: parsed.data.index };
 }
 
 export function extractStreamThinkingDelta(
@@ -287,17 +304,43 @@ export function extractClaudeResultTokenUsage(
   };
 }
 
+export function inferClaudeContextWindowFromUsage(
+  modelContextWindow: number | null,
+  usedTokens: number | null,
+): number | null {
+  if (usedTokens === null) {
+    return modelContextWindow;
+  }
+  if (
+    modelContextWindow === null
+      ? usedTokens > DEFAULT_CLAUDE_CONTEXT_WINDOW
+      : usedTokens > modelContextWindow &&
+        modelContextWindow < LARGE_CLAUDE_CONTEXT_WINDOW
+  ) {
+    return LARGE_CLAUDE_CONTEXT_WINDOW;
+  }
+  return modelContextWindow;
+}
+
 export function extractClaudeContextWindowUsage(
   args: ClaudeContextWindowUsageArgs,
 ): ThreadEventContextWindowUsage | undefined {
   const parsedModelUsage = claudeModelUsageSchema.safeParse(
     args.message.modelUsage,
   );
-  const modelContextWindow = parsedModelUsage.success
-    ? (extractModelContextWindow(parsedModelUsage.data) ??
-      args.fallbackModelContextWindow)
-    : args.fallbackModelContextWindow;
+  const extractedModelContextWindow = parsedModelUsage.success
+    ? extractModelContextWindow(parsedModelUsage.data, args.selectedModel)
+    : null;
   const usedTokens = args.latestRequestContextTokens ?? null;
+  const resolvedWindow =
+    extractedModelContextWindow !== null &&
+    args.fallbackModelContextWindow !== null
+      ? Math.max(extractedModelContextWindow, args.fallbackModelContextWindow)
+      : (extractedModelContextWindow ?? args.fallbackModelContextWindow);
+  const modelContextWindow = inferClaudeContextWindowFromUsage(
+    resolvedWindow,
+    usedTokens,
+  );
 
   if (usedTokens === null && modelContextWindow === null) {
     return undefined;
@@ -357,21 +400,72 @@ function toClaudeCurrentContextTokens(usage: ClaudeSdkUsage): number | null {
   );
 }
 
+function stripClaudeModelSuffixes(model: string): string {
+  return model.replace(/\[1m\]$/u, "").replace(/-\d{8}$/u, "");
+}
+
+function modelMatchesSelection(
+  reportedModel: string,
+  selectedModel: string,
+): boolean {
+  const reported = stripClaudeModelSuffixes(reportedModel);
+  const selected = stripClaudeModelSuffixes(selectedModel);
+  if (reported === selected) return true;
+  if (
+    selected === "opus" ||
+    selected === "sonnet" ||
+    selected === "haiku" ||
+    selected === "fable"
+  ) {
+    return reported.startsWith(`claude-${selected}-`);
+  }
+  return false;
+}
+
+function resolveReportedWindow(
+  model: string,
+  reportedContextWindow: number,
+): number {
+  const modelContextWindow = resolveClaudeModelContextWindowHint(model);
+  return modelContextWindow === null
+    ? reportedContextWindow
+    : Math.max(reportedContextWindow, modelContextWindow);
+}
+
 function extractModelContextWindow(
   modelUsage: Record<string, { contextWindow: number }> | undefined,
+  selectedModel?: string | null,
 ): number | null {
   if (!modelUsage) return null;
 
-  let largestContextWindow: number | null = null;
-  for (const [model, usage] of Object.entries(modelUsage)) {
-    const reportedContextWindow = toPositiveNumber(usage.contextWindow);
-    if (reportedContextWindow === undefined) continue;
+  const entries = Object.entries(modelUsage).flatMap(([model, usage]) => {
+    const reported = toPositiveNumber(usage.contextWindow);
+    return reported === undefined ? [] : [[model, reported] as const];
+  });
+  if (entries.length === 0) return null;
 
-    const modelContextWindow = resolveClaudeModelContextWindowHint(model);
-    const contextWindow =
-      modelContextWindow === null
-        ? reportedContextWindow
-        : Math.max(reportedContextWindow, modelContextWindow);
+  // Prefer the thread's selected model so a 1M subagent in modelUsage never inflates a 200k thread.
+  if (
+    selectedModel &&
+    selectedModel !== "default" &&
+    selectedModel !== "best"
+  ) {
+    const matched = entries.filter(([model]) =>
+      modelMatchesSelection(model, selectedModel),
+    );
+    if (matched.length > 0) {
+      let best: number | null = null;
+      for (const [model, reported] of matched) {
+        const window = resolveReportedWindow(model, reported);
+        if (best === null || window > best) best = window;
+      }
+      return best;
+    }
+  }
+
+  let largestContextWindow: number | null = null;
+  for (const [model, reported] of entries) {
+    const contextWindow = resolveReportedWindow(model, reported);
     if (largestContextWindow === null || contextWindow > largestContextWindow) {
       largestContextWindow = contextWindow;
     }
@@ -383,9 +477,11 @@ function extractModelContextWindow(
 export function resolveClaudeModelContextWindowHint(
   selectedModel: string,
 ): number | null {
+  const normalized = selectedModel.replace(/-\d{8}$/u, "");
   if (
     selectedModel.endsWith("[1m]") ||
-    LARGE_CLAUDE_CONTEXT_MODELS.has(selectedModel)
+    LARGE_CLAUDE_CONTEXT_MODELS.has(selectedModel) ||
+    LARGE_CLAUDE_CONTEXT_MODELS.has(normalized)
   ) {
     return LARGE_CLAUDE_CONTEXT_WINDOW;
   }

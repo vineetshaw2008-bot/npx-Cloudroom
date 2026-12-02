@@ -1,6 +1,7 @@
-// An agent or room-cli asked to install or update a plugin. Only a click here
-// runs it (ADR 0260): the server holds the request until a person answers,
-// and it says what the request would do. This only prints that.
+// An agent or room-cli asked to install or update a plugin, or to install a
+// skill from skills.sh. Only a click here runs it (ADR 0260): the server holds
+// the request until a person answers, and it says what the request would do.
+// This only prints that.
 import { useEffect, useState } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Button } from "@cloudroom/shared-ui/button";
@@ -19,8 +20,9 @@ import { FullTrustWarning } from "./management/plugin-ui";
 
 interface ClickRequest {
   id: string;
+  action: string;
   title: string;
-  verb: "Install" | "Update";
+  verb: "Install" | "Update" | "Teleport";
   rows: { label: string; value: string }[];
   askedBy: string | null;
   response: { status: number; body: unknown } | null;
@@ -28,6 +30,12 @@ interface ClickRequest {
 
 // A dialog that appears under the pointer mid-click must not take that click as a yes.
 const ARM_DELAY_MS = 500;
+
+const isSkill = (request: ClickRequest): boolean =>
+  request.action === "skill-registry-install";
+
+const isTeleport = (request: ClickRequest): boolean =>
+  request.action === "teleport-local";
 
 const text = (value: unknown): string | null =>
   typeof value === "string" && value.length > 0 ? value : null;
@@ -74,14 +82,32 @@ export function HumanClickRequests() {
     onSuccess: (answered, args) => {
       if (!args.approve) return;
       const result = answered.response;
+      if (isTeleport(answered)) {
+        if (result !== null && result.status < 400) {
+          const deferred = record(result.body).deferred === true;
+          appToast.success(
+            deferred
+              ? "Teleport to Local queued for when the turn ends"
+              : "Moving thread to Local",
+          );
+          return;
+        }
+        const failure = record(result?.body);
+        appToast.error("Could not move thread to Local", {
+          description:
+            text(failure.error) ?? text(failure.message) ?? "Unknown error",
+        });
+        return;
+      }
       const done = answered.verb === "Update" ? "updated" : "installed";
+      const noun = isSkill(answered) ? "Skill" : "Plugin";
       if (result !== null && result.status < 400) {
-        appToast.success(`Plugin ${done}`);
-        void invalidatePluginList({ queryClient });
+        appToast.success(`${noun} ${done}`);
+        if (!isSkill(answered)) void invalidatePluginList({ queryClient });
         return;
       }
       const failure = record(result?.body);
-      appToast.error(`Plugin was not ${done}`, {
+      appToast.error(`${noun} was not ${done}`, {
         description:
           text(failure.error) ?? text(failure.message) ?? "Unknown error",
       });
@@ -136,7 +162,20 @@ export function HumanClickRequests() {
             </div>
           ))}
         </dl>
-        <FullTrustWarning />
+        {isTeleport(shown) ? (
+          <p className="text-2xs leading-snug text-subtle-foreground">
+            Moving to Local copies cloud code changes into your project folder.
+            Later turns and loop runs will run directly on this computer with
+            access to your local files and keys.
+          </p>
+        ) : isSkill(shown) ? (
+          <p className="text-2xs leading-snug text-subtle-foreground">
+            Agents follow a skill's instructions in any thread. Only install
+            from sources you trust.
+          </p>
+        ) : (
+          <FullTrustWarning />
+        )}
         <DialogFooter>
           <Button
             variant="outline"
@@ -150,7 +189,7 @@ export function HumanClickRequests() {
             onClick={() => answer.mutate({ request: shown, approve: true })}
           >
             {answer.isPending && answer.variables?.approve
-              ? `${shown.verb === "Update" ? "Updating" : "Installing"}…`
+              ? `${shown.verb === "Update" ? "Updating" : shown.verb === "Teleport" ? "Moving" : "Installing"}…`
               : shown.verb}
           </Button>
         </DialogFooter>

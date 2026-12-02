@@ -12,7 +12,7 @@ import {
   isApprovalInteractionOutcome,
   userQuestionInteractionOutcomeSchema,
   ProviderResponseEncodeError,
-} from "@get-bb/plugin-sdk/provider-bridge";
+} from "@cloudroom/plugin-sdk/provider-bridge";
 import { z } from "zod";
 
 export const claudeInteractionOutcomeSchema = z.union([
@@ -156,7 +156,9 @@ export function buildClaudeUserQuestionPayload(
         options: question.options.map((option, optionIndex) => ({
           value: buildClaudeUserQuestionOptionValue(questionId, optionIndex),
           label: option.label,
-          description: option.description,
+          ...(option.description.trim()
+            ? { description: option.description }
+            : {}),
         })),
         allowFreeText: true,
       };

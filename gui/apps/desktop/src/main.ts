@@ -68,7 +68,10 @@ import {
   ensureRoomCliShim,
   resolveBundledRoomCliPath,
 } from "./room-cli-shim.js";
-import { ensureLinuxDesktopEntry } from "./linux-desktop-entry.js";
+import {
+  ensureLinuxDesktopEntry,
+  setLinuxAutostartEntry,
+} from "./linux-desktop-entry.js";
 import {
   resolveRoomAppProcessRuntime,
   type RoomAppProcess,
@@ -102,7 +105,7 @@ import {
   writeOwnedRuntimePidFile,
 } from "./owned-runtime-supervisor.js";
 import {
-  probeRoomServer,
+  probeLocalServer,
   waitForCompatibleServer,
   type CompatibleServerProbeResult,
   type ServerProbeResult,
@@ -165,7 +168,7 @@ import {
   type DesktopAboutFacts,
 } from "./desktop-about-panel.js";
 import { registerDesktopContextMenu } from "./desktop-context-menu.js";
-import { saveCrash, startCrashReports, watchWindowCrashes } from "./desktop-crash-report.js";
+import { isSessionEnding, saveCrash, startCrashReports, watchWindowCrashes } from "./desktop-crash-report.js";
 import {
   getDesktopVersion,
   resolveRoomDesktopPlatform,
@@ -216,6 +219,7 @@ import {
   ROOM_DESKTOP_INSTALL_UPDATE_CHANNEL,
   ROOM_DESKTOP_MOVE_TO_APPLICATIONS_CHANNEL,
   ROOM_DESKTOP_OPEN_EXTERNAL_URL_CHANNEL,
+  ROOM_DESKTOP_SET_OPEN_AT_LOGIN_CHANNEL,
   ROOM_DESKTOP_SET_THEME_CHANNEL,
   ROOM_DESKTOP_FOCUS_WINDOW_CHANNEL,
   ROOM_DESKTOP_SET_BADGE_COUNT_CHANNEL,
@@ -259,8 +263,15 @@ import {
   ROOM_DESKTOP_BROWSER_OPEN_FULL_DISK_ACCESS_SETTINGS_CHANNEL,
 } from "./desktop-browser-ipc.js";
 import { parseDesktopSystemConfig } from "./desktop-system-config.js";
-import { ensurePackagedUserShellPath } from "./desktop-shell-path.js";
-import { resolveDesktopReloadShortcut } from "./desktop-reload-shortcut.js";
+import {
+  dropOwnAppImageMountPaths,
+  dropStaleAppImageMountPaths,
+  ensurePackagedUserShellPath,
+} from "./desktop-shell-path.js";
+import {
+  reloadWhenRendererGone,
+  resolveDesktopReloadShortcut,
+} from "./desktop-reload-shortcut.js";
 import { registerAltChordMenuGuard } from "./desktop-alt-chord-menu-guard.js";
 import {
   createLogTailer,
@@ -301,7 +312,7 @@ const FOREIGN_RUNTIME_KILL_TIMEOUT_MS = 3_000;
 const REMOTE_SYSTEM_CONFIG_POLL_INTERVAL_MS = 5 * 60 * 1000;
 
 interface DesktopRuntime {
-  bbProcess: RoomAppProcess | null;
+  roomProcess: RoomAppProcess | null;
   ownership: RuntimeOwnership;
   serverUrl: string;
   userDataPath: string | null;
@@ -403,6 +414,7 @@ let currentAppKeybindings: AppKeybindings = [];
 let currentApplicationMenuAccelerators = DEFAULT_APPLICATION_MENU_ACCELERATORS;
 let desktopUpdateService: DesktopUpdateService | null = null;
 let desktopAutoUpdateService: DesktopAutoUpdateService | null = null;
+let openAtLoginState: boolean | undefined;
 let idleInstall: ReturnType<typeof startIdleInstall> | null = null;
 let macVitals: RoomDesktopVitals | undefined;
 let currentRuntime: DesktopRuntime | null = null;
@@ -488,7 +500,7 @@ let serverUrlDialogPreloadPath: string | null = null;
 let existingServerDialogPreloadPath: string | null = null;
 
 function resolveDesktopServerUrl(args: ResolveDesktopServerUrlArgs): string {
-  const rawPort = args.env.BB_SERVER_PORT?.trim();
+  const rawPort = args.env.ROOM_SERVER_PORT?.trim();
   if (rawPort === undefined || rawPort.length === 0) {
     return DEFAULT_ROOM_SERVER_URL;
   }
@@ -498,11 +510,11 @@ function resolveDesktopServerUrl(args: ResolveDesktopServerUrlArgs): string {
     return `http://127.0.0.1:${port}`;
   }
 
-  throw new Error("BB_SERVER_PORT must be a valid TCP port");
+  throw new Error("ROOM_SERVER_PORT must be a valid TCP port");
 }
 
 function resolveDesktopWindowUrl(args: ResolveDesktopWindowUrlArgs): string {
-  const rawAppUrl = args.env.BB_DESKTOP_APP_URL?.trim();
+  const rawAppUrl = args.env.ROOM_DESKTOP_APP_URL?.trim();
   if (rawAppUrl === undefined || rawAppUrl.length === 0) {
     return args.serverUrl;
   }
@@ -510,10 +522,10 @@ function resolveDesktopWindowUrl(args: ResolveDesktopWindowUrlArgs): string {
   try {
     parsedAppUrl = new URL(rawAppUrl);
   } catch {
-    throw new Error("BB_DESKTOP_APP_URL must be a valid URL");
+    throw new Error("ROOM_DESKTOP_APP_URL must be a valid URL");
   }
   if (parsedAppUrl.protocol !== "http:" && parsedAppUrl.protocol !== "https:") {
-    throw new Error("BB_DESKTOP_APP_URL must be an http(s) URL");
+    throw new Error("ROOM_DESKTOP_APP_URL must be an http(s) URL");
   }
   return rawAppUrl;
 }
@@ -534,7 +546,7 @@ function canReplaceAppImage(appImagePath: string): boolean {
 function resolveDesktopUpdateFeedUrl(
   args: ResolveDesktopUpdateFeedUrlArgs,
 ): string {
-  const rawFeedUrl = args.env.BB_DESKTOP_VERSION_FEED_URL?.trim();
+  const rawFeedUrl = args.env.ROOM_DESKTOP_VERSION_FEED_URL?.trim();
   if (rawFeedUrl === undefined || rawFeedUrl.length === 0) {
     return createDesktopUpdateFeedUrl(args.platform);
   }
@@ -544,16 +556,16 @@ function resolveDesktopUpdateFeedUrl(
 function readDesktopAboutFacts(applicationName: string): DesktopAboutFacts {
   return {
     applicationName,
-    buildDate: process.env.BB_DESKTOP_BUILD_DATE ?? "",
+    buildDate: process.env.ROOM_DESKTOP_BUILD_DATE ?? "",
     channel: DESKTOP_RELEASE_CHANNEL,
-    commit: process.env.BB_DESKTOP_COMMIT ?? "",
+    commit: process.env.ROOM_DESKTOP_COMMIT ?? "",
     electronVersion: process.versions.electron,
     osArch: arch(),
     osRelease: release(),
     osType: osType(),
     platform: process.platform,
-    pluginSdkVersion: process.env.BB_DESKTOP_PLUGIN_SDK_VERSION ?? "",
-    version: getDesktopVersion(process.env.BB_DESKTOP_VERSION),
+    pluginSdkVersion: process.env.ROOM_DESKTOP_PLUGIN_SDK_VERSION ?? "",
+    version: getDesktopVersion(process.env.ROOM_DESKTOP_VERSION),
   };
 }
 
@@ -591,6 +603,7 @@ function getCurrentDesktopInfo(): RoomDesktopInfo | null {
     ...info,
     computers: describeComputers(),
     ...(updateNeedsMove ? { installNeedsMove: true } : {}),
+    ...(openAtLoginState !== undefined ? { openAtLogin: openAtLoginState } : {}),
     serverDaemonLogsAvailable: shouldEnableServerDaemonLogsMenu(),
     ...(macVitals ? { vitals: macVitals } : {}),
   };
@@ -706,7 +719,7 @@ function sendDesktopWindowStateChanged(
   );
 }
 
-const hideWindowsForTests = process.env.BB_DESKTOP_HIDE_WINDOWS === "1";
+const hideWindowsForTests = process.env.ROOM_DESKTOP_HIDE_WINDOWS === "1";
 
 // Linux launchers can exit and close the pipe behind stdout/stderr. The next
 // log write then fails (EPIPE) and Electron shows a crash dialog. Logs are
@@ -747,7 +760,7 @@ const otherMacRequestLog = createOtherMacRequestLog({
 });
 
 function resolveDataDirFromEnv(args: ResolveDataDirFromEnvArgs): string {
-  const rawDataDir = args.env.BB_DATA_DIR?.trim();
+  const rawDataDir = args.env.ROOM_DATA_DIR?.trim();
   if (rawDataDir === undefined || rawDataDir.length === 0) {
     return join(args.homeDir, ".gui-cloudroom");
   }
@@ -909,10 +922,10 @@ function buildMenuServerItems(connectServers: ConnectServerRef[]): Array<{
   return items;
 }
 
-// The app's Settings → Updates route; loading views (data: URLs) stay as they are.
-function settingsUpdatesWindowUrl(): string | null {
+// The app's Settings → General route (About / updates); loading views (data: URLs) stay as they are.
+function settingsWindowUrl(): string | null {
   return currentWindowUrl !== null && routeFromUrl(currentWindowUrl) !== null
-    ? applyRoute(currentWindowUrl, "/settings/updates")
+    ? applyRoute(currentWindowUrl, "/settings")
     : currentWindowUrl;
 }
 
@@ -939,9 +952,9 @@ function refreshApplicationMenu(): void {
       });
       const browserWindow = getFocusedApplicationWindow();
       if (browserWindow === null) {
-        // Mac keeps running with every window closed. Settings → Updates checks when it loads.
+        // Mac keeps running with every window closed. Open Settings so the user sees the update status.
         void createApplicationWindow({
-          initialUrl: settingsUpdatesWindowUrl(),
+          initialUrl: settingsWindowUrl(),
           stateKey: null,
         });
         return;
@@ -1428,19 +1441,27 @@ async function ensureBuiltinRuntimeAttached(): Promise<boolean> {
     return false;
   }
 
-  const existingProbe = await probeRoomServer({
+  const existingProbe = await probeLocalServer({
     serverUrl: builtinServerUrl,
     timeoutMs: ATTACH_PROBE_TIMEOUT_MS,
   });
 
   if (existingProbe.kind === "compatible") {
     setCurrentRuntime({
-      bbProcess: null,
+      roomProcess: null,
       ownership: "attached",
       serverUrl: existingProbe.serverUrl,
       userDataPath: null,
     });
     return true;
+  }
+
+  // Never start a second server onto a held port, and stop nothing: showThisMac offers Try again (#2806).
+  if (existingProbe.kind === "busy") {
+    desktopLogger.warn(
+      `[desktop] ${builtinServerUrl} is in use but does not answer (${existingProbe.reason}); no server started`,
+    );
+    return false;
   }
 
   if (existingProbe.kind === "incompatible") {
@@ -1477,7 +1498,13 @@ async function retryStartup(): Promise<void> {
 }
 
 /** `useThisMac`: the chosen Mac can't be reached and the user picked "Use this Mac", so show this Mac without trying it. */
-async function applyServerTarget({ useThisMac = false }: { useThisMac?: boolean } = {}): Promise<void> {
+async function applyServerTarget({
+  useThisMac = false,
+  preopened,
+}: {
+  useThisMac?: boolean;
+  preopened?: { handle: string; opened: OpenedComputer };
+} = {}): Promise<void> {
   startupRetryUrl = null;
   desktopBrowserBrokerClient?.reconnect();
   if (serverTargetStore === null) {
@@ -1505,7 +1532,12 @@ async function applyServerTarget({ useThisMac = false }: { useThisMac?: boolean 
         `[desktop] ${target.server.name} was a getbb.app address, which no longer works — opening ${BUILTIN_SERVER_NAME}`,
       );
       await serverTargetStore.setTarget("builtin");
-    } else if (!useThisMac && (await openOtherMac(target.server.handle, isCurrent))) {
+    } else if (
+      !useThisMac &&
+      (preopened?.handle === target.server.handle
+        ? await loadOtherMac(target.server.handle, preopened.opened, isCurrent)
+        : await openOtherMac(target.server.handle, isCurrent))
+    ) {
       refreshApplicationMenu();
       return;
     } else {
@@ -1544,7 +1576,8 @@ async function showThisMac(isCurrent: () => boolean): Promise<boolean> {
     if (startupRetryUrl === null) {
       await loadStartupError({
         details:
-          `Could not connect to the local Cloudroom server on this ${COMPUTER}. Check that the port is free or that a compatible Cloudroom server is running.`,
+          `Could not connect to the local Cloudroom server on this ${COMPUTER}. Check that the port is free or that a compatible Cloudroom server is running. ` +
+          `Port ${new URL(builtinServerUrl).port || 80} is in use; if an older Cloudroom is still closing, Try again in a moment.`,
         logs: "",
         retryable: true,
         title: "Could not connect",
@@ -1638,7 +1671,7 @@ async function returnToPickedMac(handle: string): Promise<void> {
     const opened = await openOnRelay(handle);
     if (!opened.ok || computerFallback?.handle !== handle || computerFallback.chosen) return;
     desktopLogger.info(`[desktop] ${computerFallback.name} is back — showing it again`);
-    await applyServerTarget();
+    await applyServerTarget({ preopened: { handle, opened: opened.value } });
     // Back on this Mac: the page didn't load. The Switch toast takes over, so this Mac reloads at most once.
     if (computerFallback !== null) computerFallback = { ...computerFallback, chosen: true };
   } finally {
@@ -2102,7 +2135,7 @@ async function loadRoomApp(serverUrl: string): Promise<void> {
 }
 
 function shouldOpenDevTools(): boolean {
-  return process.env.BB_DESKTOP_OPEN_DEVTOOLS === "1";
+  return process.env.ROOM_DESKTOP_OPEN_DEVTOOLS === "1";
 }
 
 async function createApplicationWindow(
@@ -2131,7 +2164,7 @@ async function stopOwnedRuntime(): Promise<void> {
 
   setCurrentRuntime(null);
   try {
-    await runtime.bbProcess?.stop({
+    await runtime.roomProcess?.stop({
       killSignal: "SIGKILL",
       killTimeoutMs: OWNED_RUNTIME_KILL_TIMEOUT_MS,
       signal: "SIGTERM",
@@ -2253,7 +2286,7 @@ async function installDownloadedUpdate(): Promise<void> {
     if (process.platform === "win32" && pendingVersion) {
       await saveWindowsUpdateMarker(
         app.getPath("userData"),
-        getDesktopVersion(process.env.BB_DESKTOP_VERSION),
+        getDesktopVersion(process.env.ROOM_DESKTOP_VERSION),
         pendingVersion,
       ).catch((error: unknown) => {
         desktopLogger.error(`Saving the update marker failed: ${String(error)}`);
@@ -2264,7 +2297,7 @@ async function installDownloadedUpdate(): Promise<void> {
       // reasons Squirrel.Mac never installs, so the failure report carries them.
       await saveUpdateAttempt(
         attemptDir,
-        getDesktopVersion(process.env.BB_DESKTOP_VERSION),
+        getDesktopVersion(process.env.ROOM_DESKTOP_VERSION),
         displayVersion(pendingVersion),
         { location: macAppLocation(process.execPath), needs_password: installNeedsPassword(process.execPath) },
       ).catch((error: unknown) => {
@@ -2369,6 +2402,60 @@ async function moveToApplications(): Promise<boolean> {
   return moved;
 }
 
+const isMacOrWin = process.platform === "darwin" || process.platform === "win32";
+const openAtLoginFile = (userDataPath: string) => join(userDataPath, "open-at-login");
+
+async function applyOpenAtLoginToOs(enabled: boolean, appImagePath: string): Promise<void> {
+  if (isMacOrWin) {
+    if (!updateNeedsMove) app.setLoginItemSettings({ openAtLogin: enabled });
+    return;
+  }
+  await setLinuxAutostartEntry({
+    appImagePath,
+    applicationName: DESKTOP_RELEASE_INFO.applicationName,
+    configHome: process.env.XDG_CONFIG_HOME?.trim() || join(homedir(), ".config"),
+    dataHome: process.env.XDG_DATA_HOME?.trim() || join(homedir(), ".local", "share"),
+    desktopName: process.env.CHROME_DESKTOP,
+    enabled,
+  });
+}
+
+async function initOpenAtLogin(userDataPath: string, appImagePath: string): Promise<void> {
+  if (!app.isPackaged || DESKTOP_RELEASE_INFO.channel !== "latest" || (!isMacOrWin && appImagePath.length === 0)) return;
+  const saved = await readFile(openAtLoginFile(userDataPath), "utf8").then((t) => t.trim(), () => null);
+  try {
+    if (saved === null) {
+      await applyOpenAtLoginToOs(true, appImagePath);
+      if (!updateNeedsMove) await writeFile(openAtLoginFile(userDataPath), "1", "utf8");
+      openAtLoginState = true;
+    } else if (isMacOrWin) {
+      openAtLoginState = updateNeedsMove ? saved === "1" : app.getLoginItemSettings().openAtLogin;
+    } else {
+      if (saved === "1") await applyOpenAtLoginToOs(true, appImagePath);
+      openAtLoginState = saved === "1";
+    }
+  } catch (error) {
+    desktopLogger.warn(`[desktop] Open at login init failed: ${error instanceof Error ? error.message : String(error)}`);
+    openAtLoginState = saved === "1";
+  }
+}
+
+async function setOpenAtLogin(enabled: boolean): Promise<boolean> {
+  if (openAtLoginState === undefined || desktopUserDataPath === null) return false;
+  const file = openAtLoginFile(desktopUserDataPath);
+  try {
+    await applyOpenAtLoginToOs(enabled, process.env.APPIMAGE?.trim() ?? "");
+    // On macOS before Move to Applications, clearing the file on re-enable lets the first run from /Applications register it.
+    if (updateNeedsMove && enabled) await rm(file, { force: true });
+    else await writeFile(file, enabled ? "1" : "0", "utf8");
+    openAtLoginState = enabled;
+  } catch (error) {
+    desktopLogger.warn(`[desktop] Open at login update failed: ${error instanceof Error ? error.message : String(error)}`);
+  }
+  sendDesktopInfoChanged();
+  return openAtLoginState;
+}
+
 // Shares a check that is still running, so the Updates page's own check joins it if it starts before this one ends.
 async function checkForDesktopUpdates(): Promise<void> {
   await Promise.all([
@@ -2418,6 +2505,15 @@ function registerDesktopUpdateIpc(): void {
     if (!isPrivilegedAppSender(event)) return false;
     return moveToApplications();
   });
+  ipcMain.handle(
+    ROOM_DESKTOP_SET_OPEN_AT_LOGIN_CHANNEL,
+    async (event, payload: unknown) => {
+      if (!isPrivilegedAppSender(event) || typeof payload !== "boolean") {
+        return openAtLoginState ?? false;
+      }
+      return setOpenAtLogin(payload);
+    },
+  );
   ipcMain.on(ROOM_DESKTOP_SET_THEME_CHANNEL, (event, payload: unknown) => {
     if (!isPrivilegedAppSender(event)) return;
     const parsed = roomDesktopThemeSchema.safeParse(payload);
@@ -2546,8 +2642,8 @@ async function startOwnedRuntime(
       [APP_SURFACE_ENV_NAME]: APP_SURFACE_DESKTOP,
       // Only the public half: the server it starts trusts this app's clicks (ADR 0260).
       [HUMAN_CLICK_PUBLIC_KEY_ENV]: humanClickSigner.publicKey,
-      BB_DESKTOP_VERSION: process.env.BB_DESKTOP_VERSION,
-      BB_DESKTOP_UPDATE_NEEDS_PASSWORD: appUpdateNeedsPassword() ? "1" : undefined,
+      ROOM_DESKTOP_VERSION: process.env.ROOM_DESKTOP_VERSION,
+      ROOM_DESKTOP_UPDATE_NEEDS_PASSWORD: appUpdateNeedsPassword() ? "1" : undefined,
     },
     logLineLimit: PROCESS_LOG_LINE_LIMIT,
     runtime: resolveRoomAppProcessRuntime({
@@ -2558,7 +2654,7 @@ async function startOwnedRuntime(
     }),
   });
   const runtime: DesktopRuntime = {
-    bbProcess: roomProcess,
+    roomProcess,
     ownership: "spawned",
     serverUrl: args.serverUrl,
     userDataPath: args.userDataPath,
@@ -2678,16 +2774,16 @@ function shouldAskBeforeAttaching(): boolean {
   ) {
     return false;
   }
-  if (process.env.BB_DESKTOP_ATTACH_WITHOUT_PROMPT === "1") {
+  if (process.env.ROOM_DESKTOP_ATTACH_WITHOUT_PROMPT === "1") {
     return false;
   }
-  return (process.env.BB_DESKTOP_APP_URL ?? "").trim().length === 0;
+  return (process.env.ROOM_DESKTOP_APP_URL ?? "").trim().length === 0;
 }
 
 async function waitForServerToStop(serverUrl: string): Promise<boolean> {
   const deadline = Date.now() + FOREIGN_RUNTIME_STOP_TIMEOUT_MS;
   while (Date.now() <= deadline) {
-    const probe = await probeRoomServer({
+    const probe = await probeLocalServer({
       serverUrl,
       timeoutMs: ATTACH_PROBE_TIMEOUT_MS,
     });
@@ -2782,7 +2878,7 @@ async function decideOnExistingServer(
 }
 
 async function initializeRuntime(args: InitializeRuntimeArgs): Promise<void> {
-  const existingProbe = await probeRoomServer({
+  const existingProbe = await probeLocalServer({
     serverUrl: args.serverUrl,
     timeoutMs: ATTACH_PROBE_TIMEOUT_MS,
   });
@@ -2810,7 +2906,7 @@ async function initializeRuntime(args: InitializeRuntimeArgs): Promise<void> {
     }
 
     setCurrentRuntime({
-      bbProcess: null,
+      roomProcess: null,
       ownership: "attached",
       serverUrl: existingProbe.serverUrl,
       userDataPath: null,
@@ -2834,6 +2930,13 @@ async function initializeRuntime(args: InitializeRuntimeArgs): Promise<void> {
       retryable: false,
       title: "Port conflict",
     });
+    return;
+  }
+
+  // The normal flow checks once more and shows Could not connect with Try again; a server picked meanwhile wins.
+  if (existingProbe.kind === "busy") {
+    await args.windowsReady;
+    await applyServerTarget();
     return;
   }
 
@@ -2870,6 +2973,11 @@ async function runDesktopApp(): Promise<void> {
     );
   }
   if (app.isPackaged) {
+    if (process.platform === "linux") {
+      dropStaleAppImageMountPaths(process.env);
+      // Runs before electron-updater's own install-on-quit handler, added once an update downloads.
+      app.once("quit", () => dropOwnAppImageMountPaths(process.env));
+    }
     applyPackagedDesktopRuntimeEnv({ env: process.env, homeDir: homedir() });
   }
   if (process.platform === "darwin") {
@@ -2939,7 +3047,7 @@ async function runDesktopApp(): Promise<void> {
       : null;
   const restartFailed =
     updateAttempt !== null &&
-    updateAttempt.from === getDesktopVersion(process.env.BB_DESKTOP_VERSION);
+    updateAttempt.from === getDesktopVersion(process.env.ROOM_DESKTOP_VERSION);
   // Squirrel.Mac cancels the install if this old version opens before it's done ("App Still Running"),
   // e.g. from the Dock right after Restart to update. Quit once and let it finish; the helper reopens whichever version is installed.
   if (
@@ -2978,6 +3086,17 @@ async function runDesktopApp(): Promise<void> {
     void desktopUpdateService?.checkAfterActive();
     void desktopAutoUpdateService?.checkAfterActive();
     refreshRemoteSystemConfig?.();
+    if (
+      openAtLoginState !== undefined &&
+      !updateNeedsMove &&
+      (process.platform === "darwin" || process.platform === "win32")
+    ) {
+      const current = app.getLoginItemSettings().openAtLogin;
+      if (current !== openAtLoginState) {
+        openAtLoginState = current;
+        sendDesktopInfoChanged();
+      }
+    }
   });
   app.on("browser-window-created", (_event, browserWindow) => {
     // Tests run on developers' Macs. Hide any window that shows anyway; preload-build.test.ts fails on this log line.
@@ -3077,7 +3196,7 @@ async function runDesktopApp(): Promise<void> {
   const serverUrl = resolveDesktopServerUrl({ env: process.env });
   builtinServerUrl = serverUrl;
   desktopBridgePath = bridgePath;
-  const desktopVersion = getDesktopVersion(process.env.BB_DESKTOP_VERSION);
+  const desktopVersion = getDesktopVersion(process.env.ROOM_DESKTOP_VERSION);
   const desktopPlatform = resolveRoomDesktopPlatform(process.platform);
   const desktopUpdateFeedUrl = resolveDesktopUpdateFeedUrl({
     env: process.env,
@@ -3089,7 +3208,7 @@ async function runDesktopApp(): Promise<void> {
     await clearRendererCacheOnVersionChange(userDataPath, desktopVersion);
   }
 
-  assertPathExists({ label: "bb-app bridge", path: bridgePath });
+  assertPathExists({ label: "room-runtime bridge", path: bridgePath });
   assertPathExists({
     label: "existing server dialog preload script",
     path: resolvedExistingServerDialogPreloadPath,
@@ -3133,6 +3252,8 @@ async function runDesktopApp(): Promise<void> {
       });
   }
 
+  await initOpenAtLogin(userDataPath, appImagePath);
+
   if (hideWindowsForTests) {
     app.dock?.hide();
   } else if (
@@ -3142,11 +3263,15 @@ async function runDesktopApp(): Promise<void> {
   ) {
     app.dock.setIcon(iconPath);
   }
-  await reapStaleOwnedRuntime({
+  const cleanup = await reapStaleOwnedRuntime({
     signal: "SIGTERM",
     timeoutMs: 5_000,
     userDataPath,
   });
+  // Kind and PID only: a process that reused the saved PID can have secrets in its command line.
+  desktopLogger.info(
+    `[desktop] Stale backend cleanup: ${"pid" in cleanup ? `${cleanup.kind} (pid ${cleanup.pid})` : cleanup.kind}`,
+  );
 
   serverTargetStore = createServerTargetStore({
     storagePath: join(userDataPath, SERVER_TARGET_FILE_NAME),
@@ -3277,7 +3402,7 @@ async function runDesktopApp(): Promise<void> {
         isPackaged: app.isPackaged,
       }),
     forceDevUpdateConfig:
-      !app.isPackaged && process.env.BB_DESKTOP_AUTO_UPDATE === "1",
+      !app.isPackaged && process.env.ROOM_DESKTOP_AUTO_UPDATE === "1",
     installNeedsPassword: updateNeedsPassword,
     logger: desktopLogger,
     platform: desktopPlatform,
@@ -3487,7 +3612,7 @@ async function runDesktopApp(): Promise<void> {
 
   startCrashReports(
     resolveDataDirFromEnv({ env: process.env, homeDir: homedir() }),
-    getDesktopVersion(process.env.BB_DESKTOP_VERSION),
+    getDesktopVersion(process.env.ROOM_DESKTOP_VERSION),
     () => quitting,
   );
   const browserWindowCreator: DesktopBrowserWindowCreator = {
@@ -3496,6 +3621,12 @@ async function runDesktopApp(): Promise<void> {
       // Install before the factory loads the first URL, so no window is ever unguarded.
       installAppWindowNavigationGuard(window.webContents);
       watchWindowCrashes(window);
+      reloadWhenRendererGone(window, {
+        // Windows shutdown and sign-out skip before-quit.
+        isQuitting: () => quitting || isSessionEnding(),
+        beforeReload: () =>
+          desktopBrowserViewManager?.prepareWindowReload(window),
+      });
       return window;
     },
   };

@@ -58,7 +58,7 @@ bb.providers.register({
   models: { fallback: [], scope: "workspace" },
   // Daemon env vars the bridge may read. Provider processes are spawned with
   // inherited BB_* variables stripped; exactly these are forwarded.
-  env: { passthrough: ["BB_ECHO_AGENT_EXECUTABLE"] },
+  env: { passthrough: ["ROOM_ECHO_AGENT_EXECUTABLE"] },
   // Called by the server on EVERY session and turn command. The returned
   // JSON reaches the bridge as `options.providerOptions`; core never reads
   // it. This is where the provider's own knobs travel — read them from the
@@ -97,7 +97,8 @@ import { definePluginApp } from "@get-bb/plugin-sdk/app";
 
 function EchoIcon({ className }: { className?: string }) {
   return (
-    <svg fill="currentColor" viewBox="0 0 24 24" className={className}>
+    // width/height are needed: without them Safari draws the icon 300px wide.
+    <svg fill="currentColor" viewBox="0 0 24 24" width="12" height="12" className={className}>
       <path d="…" />
     </svg>
   );
@@ -307,7 +308,7 @@ test parsing, request replies, semantic timeline output, and error cases.
 
 **Recorded replay.** The same kit ships the regression oracle the first-party
 bridges use. Record a real session: start the host daemon with
-`BB_PROVIDER_BRIDGE_RECORD_DIR=<dir>` in its environment, run a thread on
+`ROOM_PROVIDER_BRIDGE_RECORD_DIR=<dir>` in its environment, run a thread on
 your provider, and cloudroom writes `<dir>/<providerId>/<threadId>/<direction>.ndjson`
 (a bridge that spawns a CLI also calls `experimental_recordProviderChildIo`
 right after `spawn()`). Commit the lanes under your plugin, then replay them in

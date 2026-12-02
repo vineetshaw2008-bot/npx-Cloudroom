@@ -1,4 +1,12 @@
-import { useMemo, useRef, useState, type ReactNode } from "react";
+import {
+  useCallback,
+  useDeferredValue,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+} from "react";
 import { useSearchParams } from "react-router";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
 import {
@@ -7,13 +15,20 @@ import {
   ResourceListState,
   ResourceToolbar,
 } from "@cloudroom/shared-ui/resource-list";
+import {
+  ResourceInfiniteScrollSentinel,
+  useResourceInfiniteItems,
+} from "@cloudroom/shared-ui/resource-pagination";
+import { Icon } from "@cloudroom/shared-ui/icon";
 import { Switch } from "@cloudroom/shared-ui/switch";
-import { ToggleGroup, ToggleGroupItem } from "@cloudroom/shared-ui/toggle-group";
+import {
+  ToggleGroup,
+  ToggleGroupItem,
+} from "@cloudroom/shared-ui/toggle-group";
 import {
   PluginSafeModeBanner,
   PluginSafeModeButton,
 } from "@/components/plugin/management/PluginSafeMode";
-import { useDebouncedValue } from "@/hooks/useDebouncedValue";
 import { usePluginCatalogSearch } from "@/hooks/queries/plugin-catalog-queries";
 import {
   usePluginList,
@@ -27,50 +42,74 @@ import { usePluginEnabledToggle } from "./InstalledPluginsTab";
 import { PluginRowSignalView } from "./PluginRowSignal";
 import { UpdatePluginDialog } from "./UpdatePluginDialog";
 import {
-  catalogEntryKey,
   filterPluginRows,
   groupPluginRows,
+  isAlwaysEnabledRow,
   pluginListFilter,
   pluginListRows,
   pluginRowHasUpdate,
+  popularPluginRows,
+  slicePluginGroups,
   type PluginListFilter,
   type PluginListGroup,
   type PluginListRow,
 } from "./plugin-browse-discovery";
 import { pluginRowSignal } from "./plugin-status";
-import { CatalogEntryIconChip, PluginLogoChip } from "./plugin-ui";
+import {
+  CatalogEntryIconChip,
+  PluginLogoChip,
+  pluginInstallCountPresentation,
+} from "./plugin-ui";
 
 /** Plugins Cloudroom makes itself (docs/scopes/cloudroom-agent.md): its logo in color, and a "By Cloudroom" badge. */
 const BY_CLOUDROOM = new Set(["provider-cloudroom-agent"]);
+/** Our own plugins with a solid lime icon chip, like the agent's logo (Snippets: scissors, David 2026-11-26). */
+const LIME_CHIP = new Set(["snippets"]);
 import { PluginsFeatured } from "./PluginsFeatured";
+import { PluginIcon } from "@/components/plugin/PluginIcon";
 
-// As wide as the Skills page: the featured bento needs the room.
+// As wide as the Skills page: the Made by Cloudroom cards need the room.
 export const PLUGINS_LIST_BAND_CLASSES =
   "mx-auto w-full max-w-5xl px-4 md:px-5";
 export const PLUGINS_LIST_SCROLL_CONTENT_CLASS = "[&>div]:block!";
 
-type OpenPlugin = (pluginId: string, trigger: HTMLButtonElement) => void;
+/** Opens a plugin; the marketplace picks the listing when two marketplaces share an ID. */
+export type OpenPlugin = (
+  pluginId: string,
+  trigger: HTMLButtonElement,
+  marketplace?: string,
+  /** The list's search as typed, which may not be in the URL yet. */
+  query?: string,
+) => void;
 
 const EMPTY_MESSAGES: Record<PluginListFilter, string> = {
   all: "No plugins match this search.",
   installed: "No installed plugins match this search.",
   updates: "All plugins are up to date.",
+  cloudroom: "No Cloudroom plugins match this search.",
 };
 
 export function BrowsePluginsTab({
   actions,
-  selectedPluginId,
   onInstall,
   onOpenPlugin,
 }: {
   actions: ReactNode;
-  selectedPluginId: string | null;
   onInstall: (initial: AddPluginInitial) => void;
   onOpenPlugin: OpenPlugin;
 }) {
-  const [searchParams, setSearchParams] = useSearchParams();
-  const query = searchParams.get("query") ?? "";
+  const {
+    searchParams,
+    setParam,
+    inputQuery,
+    deferredQuery,
+    onQueryChange,
+    flushQuery,
+  } = usePluginSearchQuery();
   const filter = pluginListFilter(searchParams.get("view"));
+  const category = searchParams.get("category");
+  // The front page: our own plugins on top, then every plugin by popularity.
+  const front = filter === "all" && deferredQuery === "";
   const catalogQuery = usePluginCatalogSearch("", { enabled: true });
   const listQuery = usePluginList({ enabled: true });
   const rows = useMemo(
@@ -81,19 +120,32 @@ export function BrowsePluginsTab({
       ),
     [catalogQuery.data?.entries, listQuery.data?.plugins],
   );
-  const catalogMatches = useCatalogSearchMatches(query);
-  const updateCount = rows.filter(pluginRowHasUpdate).length;
+  const { browsableRows, alwaysEnabledRows } = useMemo(() => {
+    const browsable: PluginListRow[] = [];
+    const alwaysOn: PluginListRow[] = [];
+    for (const row of rows) {
+      if (isAlwaysEnabledRow(row)) alwaysOn.push(row);
+      else browsable.push(row);
+    }
+    alwaysOn.sort((left, right) => left.title.localeCompare(right.title));
+    return { browsableRows: browsable, alwaysEnabledRows: alwaysOn };
+  }, [rows]);
+  const updateCount = useMemo(
+    () => rows.filter(pluginRowHasUpdate).length,
+    [rows],
+  );
   const groups = useMemo(
     () =>
-      groupPluginRows(filterPluginRows(rows, filter, query, catalogMatches)),
-    [catalogMatches, filter, query, rows],
+      groupPluginRows(filterPluginRows(browsableRows, filter, deferredQuery)),
+    [browsableRows, deferredQuery, filter],
+  );
+  const builtInRows = useMemo(
+    () => filterPluginRows(alwaysEnabledRows, filter, deferredQuery),
+    [alwaysEnabledRows, deferredQuery, filter],
   );
 
-  const setParam = (key: string, value: string | null) => {
-    const next = new URLSearchParams(searchParams);
-    if (value === null || value === "") next.delete(key);
-    else next.set(key, value);
-    setSearchParams(next, { replace: true });
+  const handleOpenPlugin: OpenPlugin = (pluginId, trigger, marketplace) => {
+    onOpenPlugin(pluginId, trigger, marketplace, flushQuery());
   };
 
   let content: ReactNode;
@@ -107,17 +159,29 @@ export function BrowsePluginsTab({
         onRetry={() => void catalogQuery.refetch()}
       />
     );
-  } else if (groups.length === 0) {
+  } else if (groups.length === 0 && builtInRows.length === 0) {
     content = (
       <ResourceListState state="empty" message={EMPTY_MESSAGES[filter]} />
+    );
+  } else if (groups.length === 0) {
+    content = null;
+  } else if (front) {
+    content = (
+      <PopularPlugins
+        groups={groups}
+        category={category}
+        onCategoryChange={(next) => setParam("category", next)}
+        onInstall={onInstall}
+        onOpenPlugin={handleOpenPlugin}
+      />
     );
   } else {
     content = (
       <PluginRowGroups
         groups={groups}
-        selectedPluginId={selectedPluginId}
+        resetKey={`${filter}:${deferredQuery}`}
         onInstall={onInstall}
-        onOpenPlugin={onOpenPlugin}
+        onOpenPlugin={handleOpenPlugin}
       />
     );
   }
@@ -129,9 +193,10 @@ export function BrowsePluginsTab({
       bandClassName={PLUGINS_LIST_BAND_CLASSES}
       toolbar={
         <ResourceToolbar
-          searchValue={query}
+          searchValue={inputQuery}
           searchPlaceholder="Search plugins"
-          onSearchChange={(value) => setParam("query", value)}
+          onSearchChange={onQueryChange}
+          onSearchBlur={flushQuery}
           controls={
             <>
               <PluginFilterToggle
@@ -148,41 +213,151 @@ export function BrowsePluginsTab({
         />
       }
     >
-      <div className={cn("space-y-3 pb-8", PLUGINS_LIST_BAND_CLASSES)}>
+      <div
+        className={cn(
+          "pb-8",
+          front ? "space-y-6" : "space-y-3",
+          PLUGINS_LIST_BAND_CLASSES,
+        )}
+      >
         <PluginSafeModeBanner />
         {catalogQuery.isError && rows.length > 0 ? (
           <p className="px-3 text-xs text-warning-text" role="status">
             The plugin catalog is not available. Showing installed plugins.
           </p>
         ) : null}
-        {filter === "all" && query === "" ? (
+        {front ? (
           <PluginsFeatured
-            rows={rows}
-            groups={groups}
+            rows={browsableRows}
             onInstall={onInstall}
-            onOpenPlugin={onOpenPlugin}
+            onOpenPlugin={handleOpenPlugin}
+            onSeeAll={() => setParam("view", "cloudroom")}
           />
         ) : null}
+        {filter === "cloudroom" ? (
+          <div className="flex items-center justify-between px-1">
+            <h2 className="text-sm font-medium text-foreground">
+              Made by Cloudroom
+            </h2>
+            <button
+              type="button"
+              onClick={() => setParam("view", null)}
+              className="flex items-center gap-0.5 rounded-sm text-xs text-muted-foreground transition-colors hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+            >
+              <Icon name="ChevronLeft" className="size-3.5" aria-hidden />
+              All plugins
+            </button>
+          </div>
+        ) : null}
         {content}
+        {builtInRows.length > 0 ? (
+          <BuiltInPluginsSection
+            rows={builtInRows}
+            forceOpen={deferredQuery.trim() !== ""}
+            onInstall={onInstall}
+            onOpenPlugin={handleOpenPlugin}
+          />
+        ) : null}
       </div>
     </ResourceCollectionViewport>
   );
 }
 
-export function useCatalogSearchMatches(
-  query: string,
-): ReadonlySet<string> | null {
-  const debouncedQuery = useDebouncedValue(query.trim(), 300);
-  const searchQuery = usePluginCatalogSearch(debouncedQuery, {
-    enabled: debouncedQuery !== "",
-  });
-  return useMemo(
-    () =>
-      debouncedQuery === "" || searchQuery.data === undefined
-        ? null
-        : new Set(searchQuery.data.entries.map(catalogEntryKey)),
-    [debouncedQuery, searchQuery.data],
+const QUERY_URL_SYNC_DELAY_MS = 250;
+const PLUGIN_LIST_PAGE_SIZE = 40;
+
+/** Local input state + deferred filtering + debounced URL sync so typing never re-renders the whole router tree. */
+export function usePluginSearchQuery() {
+  const [searchParams, setSearchParams] = useSearchParams();
+  const urlQuery = searchParams.get("query") ?? "";
+  const [inputQuery, setInputQuery] = useState(urlQuery);
+  const deferredQuery = useDeferredValue(inputQuery);
+  const latestInputRef = useRef(inputQuery);
+  const syncedUrlQueryRef = useRef(urlQuery);
+  const syncTimerRef = useRef<number | null>(null);
+
+  // One URL write per change: react-router hands every setSearchParams call in
+  // the same render the same params, so a second write would drop the first.
+  const writeParams = useCallback(
+    (param?: { key: string; value: string | null }) => {
+      if (syncTimerRef.current !== null) {
+        window.clearTimeout(syncTimerRef.current);
+        syncTimerRef.current = null;
+      }
+      const value = latestInputRef.current;
+      if (param === undefined && value === syncedUrlQueryRef.current) return;
+      syncedUrlQueryRef.current = value;
+      setSearchParams(
+        (current) => {
+          const next = new URLSearchParams(current);
+          if (value === "") next.delete("query");
+          else next.set("query", value);
+          if (param !== undefined) {
+            if (param.value === null || param.value === "") {
+              next.delete(param.key);
+            } else next.set(param.key, param.value);
+          }
+          return next;
+        },
+        { replace: true },
+      );
+    },
+    [setSearchParams],
   );
+
+  useEffect(() => {
+    if (urlQuery === syncedUrlQueryRef.current) return;
+    syncedUrlQueryRef.current = urlQuery;
+    latestInputRef.current = urlQuery;
+    if (syncTimerRef.current !== null) {
+      window.clearTimeout(syncTimerRef.current);
+      syncTimerRef.current = null;
+    }
+    setInputQuery(urlQuery);
+  }, [urlQuery]);
+
+  useEffect(
+    () => () => {
+      if (syncTimerRef.current !== null) {
+        window.clearTimeout(syncTimerRef.current);
+      }
+    },
+    [],
+  );
+
+  const onQueryChange = useCallback(
+    (value: string) => {
+      latestInputRef.current = value;
+      setInputQuery(value);
+      if (syncTimerRef.current !== null) {
+        window.clearTimeout(syncTimerRef.current);
+      }
+      syncTimerRef.current = window.setTimeout(() => {
+        syncTimerRef.current = null;
+        writeParams();
+      }, QUERY_URL_SYNC_DELAY_MS);
+    },
+    [writeParams],
+  );
+
+  /** Writes the typed search to the URL now and returns it. */
+  const flushQuery = useCallback(() => {
+    writeParams();
+    return latestInputRef.current;
+  }, [writeParams]);
+  const setParam = useCallback(
+    (key: string, value: string | null) => writeParams({ key, value }),
+    [writeParams],
+  );
+
+  return {
+    searchParams,
+    setParam,
+    inputQuery,
+    deferredQuery,
+    onQueryChange,
+    flushQuery,
+  };
 }
 
 function PluginFilterToggle({
@@ -227,26 +402,32 @@ function PluginFilterToggle({
 
 export function PluginRowGroups({
   groups,
-  selectedPluginId,
+  resetKey = "",
   onInstall,
   onOpenPlugin,
 }: {
   groups: readonly PluginListGroup[];
-  selectedPluginId: string | null;
+  resetKey?: string;
   onInstall: (initial: AddPluginInitial) => void;
   onOpenPlugin: OpenPlugin;
 }) {
-  const [updateTargetId, setUpdateTargetId] = useState<string | null>(null);
-  const updateTarget =
-    updateTargetId === null
-      ? null
-      : (groups
-          .flatMap((group) => group.rows)
-          .find((row) => row.plugin?.id === updateTargetId)?.plugin ?? null);
+  const allRows = useMemo(
+    () => groups.flatMap((group) => group.rows),
+    [groups],
+  );
+  const visible = useResourceInfiniteItems(allRows, {
+    pageSize: PLUGIN_LIST_PAGE_SIZE,
+    resetKey,
+  });
+  const visibleGroups = useMemo(
+    () => slicePluginGroups(groups, visible.items.length),
+    [groups, visible.items.length],
+  );
+  const [setUpdateTargetId, updateDialog] = useUpdateDialog(allRows);
   return (
     <>
       <div className="space-y-5" data-testid="plugin-list">
-        {groups.map((group) => (
+        {visibleGroups.map((group) => (
           <section
             key={group.key}
             aria-label={group.label}
@@ -260,7 +441,6 @@ export function PluginRowGroups({
                 <PluginRow
                   key={row.key}
                   row={row}
-                  selected={row.pluginId === selectedPluginId}
                   onInstall={onInstall}
                   onOpenPlugin={onOpenPlugin}
                   onUpdate={setUpdateTargetId}
@@ -270,47 +450,181 @@ export function PluginRowGroups({
           </section>
         ))}
       </div>
-      {updateTarget !== null ? (
-        <UpdatePluginDialog
-          plugin={updateTarget}
-          open
-          onOpenChange={(open) => {
-            if (!open) setUpdateTargetId(null);
-          }}
-        />
-      ) : null}
+      <ResourceInfiniteScrollSentinel
+        hasMore={visible.hasMore}
+        onLoadMore={visible.loadMore}
+      />
+      {updateDialog}
     </>
+  );
+}
+
+/** The Update dialog of a list: call the setter with a plugin id, and render the node. */
+function useUpdateDialog(rows: readonly PluginListRow[]) {
+  const [targetId, setTargetId] = useState<string | null>(null);
+  const target =
+    targetId === null
+      ? null
+      : (rows.find((row) => row.plugin?.id === targetId)?.plugin ?? null);
+  const dialog =
+    target !== null ? (
+      <UpdatePluginDialog
+        plugin={target}
+        open
+        onOpenChange={(open) => {
+          if (!open) setTargetId(null);
+        }}
+      />
+    ) : null;
+  return [setTargetId, dialog] as const;
+}
+
+const CATEGORY_PILL_CLASSES =
+  "shrink-0 rounded-full border px-3 py-1 text-xs transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring";
+
+function CategoryPill({
+  label,
+  count,
+  selected,
+  onSelect,
+}: {
+  label: string;
+  count?: number;
+  selected: boolean;
+  onSelect: () => void;
+}) {
+  return (
+    <button
+      type="button"
+      aria-pressed={selected}
+      aria-label={
+        count === undefined
+          ? label
+          : `${label}, ${count} ${count === 1 ? "plugin" : "plugins"}`
+      }
+      onClick={onSelect}
+      className={cn(
+        CATEGORY_PILL_CLASSES,
+        selected
+          ? "border-transparent bg-state-active font-medium text-foreground"
+          : "border-border text-muted-foreground hover:text-foreground",
+      )}
+    >
+      {label}
+      {count === undefined ? null : (
+        <span className="ml-1 text-subtle-foreground">{count}</span>
+      )}
+    </button>
+  );
+}
+
+/** Every plugin, most installed first. A category pill narrows the list to that category. */
+function PopularPlugins({
+  groups,
+  category,
+  onCategoryChange,
+  onInstall,
+  onOpenPlugin,
+}: {
+  groups: readonly PluginListGroup[];
+  category: string | null;
+  onCategoryChange: (category: string | null) => void;
+  onInstall: (initial: AddPluginInitial) => void;
+  onOpenPlugin: OpenPlugin;
+}) {
+  const selectedGroup = groups.find((group) => group.key === category);
+  const rows = useMemo(
+    () =>
+      popularPluginRows(
+        selectedGroup?.rows ?? groups.flatMap((group) => group.rows),
+      ),
+    [groups, selectedGroup],
+  );
+  const visible = useResourceInfiniteItems(rows, {
+    pageSize: PLUGIN_LIST_PAGE_SIZE,
+    resetKey: category ?? "",
+  });
+  const [setUpdateTargetId, updateDialog] = useUpdateDialog(rows);
+  return (
+    <section aria-label="Most popular" className="@container">
+      <h2 className="px-1 pb-2 text-sm font-medium text-foreground">
+        Most popular
+      </h2>
+      <div className="relative pb-3">
+        <div
+          role="group"
+          aria-label="Plugin categories"
+          className="flex gap-1.5 overflow-x-auto pr-16 [scrollbar-width:none]"
+        >
+          <CategoryPill
+            label="All"
+            selected={selectedGroup === undefined}
+            onSelect={() => onCategoryChange(null)}
+          />
+          {groups.map((group) => (
+            <CategoryPill
+              key={group.key}
+              label={group.label}
+              count={group.rows.length}
+              selected={group === selectedGroup}
+              onSelect={() => onCategoryChange(group.key)}
+            />
+          ))}
+        </div>
+        <div className="pointer-events-none absolute inset-y-0 right-0 w-16 bg-gradient-to-l from-background to-transparent" />
+      </div>
+      <div
+        className="grid grid-cols-1 gap-x-4 gap-y-0.5 @3xl:grid-cols-2"
+        data-testid="plugin-list"
+      >
+        {visible.items.map((row, index) => (
+          <PluginRow
+            key={row.key}
+            row={row}
+            rank={index + 1}
+            onInstall={onInstall}
+            onOpenPlugin={onOpenPlugin}
+            onUpdate={setUpdateTargetId}
+          />
+        ))}
+      </div>
+      <ResourceInfiniteScrollSentinel
+        hasMore={visible.hasMore}
+        onLoadMore={visible.loadMore}
+      />
+      {updateDialog}
+    </section>
   );
 }
 
 function PluginRow({
   row,
-  selected,
+  rank,
   onInstall,
   onOpenPlugin,
   onUpdate,
 }: {
   row: PluginListRow;
-  selected: boolean;
+  /** Its place in the popularity list, which also shows the install count. */
+  rank?: number;
   onInstall: (initial: AddPluginInitial) => void;
   onOpenPlugin: OpenPlugin;
   onUpdate: (pluginId: string) => void;
 }) {
+  const installs =
+    rank === undefined
+      ? undefined
+      : pluginInstallCountPresentation(row.entry?.installs ?? null);
   const openButtonRef = useRef<HTMLButtonElement>(null);
   const open = () => {
     if (openButtonRef.current !== null) {
-      onOpenPlugin(row.pluginId, openButtonRef.current);
+      onOpenPlugin(row.pluginId, openButtonRef.current, row.entry?.marketplace);
     }
   };
   return (
     <div
       data-testid={`plugin-row-${row.pluginId}`}
-      data-selected={selected || undefined}
-      className={cn(
-        "group flex min-w-0 cursor-pointer items-center gap-3 rounded-lg px-3 py-2 transition-colors hover:bg-state-hover",
-        selected &&
-          "bg-state-active shadow-[inset_2px_0_0_var(--primary)] hover:bg-state-active",
-      )}
+      className="group flex min-w-0 cursor-pointer items-center gap-3 rounded-lg px-3 py-2 transition-colors hover:bg-state-hover"
       onClick={(event) => {
         if ((event.target as Element).closest("button, a, [data-row-action]")) {
           return;
@@ -318,13 +632,20 @@ function PluginRow({
         open();
       }}
     >
+      {rank === undefined ? null : (
+        <span
+          aria-hidden="true"
+          className="w-5 shrink-0 text-right text-xs tabular-nums text-subtle-foreground"
+        >
+          {rank}
+        </span>
+      )}
       <PluginRowIcon row={row} onStatusClick={open} />
       <div className="min-w-0 flex-1">
         <button
           ref={openButtonRef}
           type="button"
           aria-label={`Open ${row.title} details`}
-          aria-current={selected ? "true" : undefined}
           onClick={open}
           className="block max-w-full truncate rounded-sm text-left text-sm font-medium text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
         >
@@ -341,6 +662,15 @@ function PluginRow({
           </p>
         )}
       </div>
+      {installs === undefined ? null : (
+        <span
+          aria-label={installs.accessibleLabel}
+          className="flex shrink-0 items-center gap-1 text-xs tabular-nums text-subtle-foreground"
+        >
+          <Icon name="Download" className="size-3" aria-hidden />
+          {installs.display}
+        </span>
+      )}
       <div
         data-row-action
         className="flex shrink-0 cursor-default items-center gap-1.5"
@@ -382,6 +712,18 @@ function PluginRowIcon({
           aria-hidden="true"
           className="size-8 rounded-[22%] object-cover"
         />
+      ) : LIME_CHIP.has(row.pluginId) ? (
+        <span
+          aria-hidden="true"
+          className="grid size-8 place-items-center rounded-[22%] bg-primary text-primary-foreground"
+        >
+          <PluginIcon
+            pluginId={row.pluginId}
+            icon={row.plugin?.icon ?? null}
+            compactIconUrl={row.entry?.iconUrl ?? undefined}
+            className="size-4.5"
+          />
+        </span>
       ) : row.entry !== null ? (
         <CatalogEntryIconChip
           entry={row.entry}
@@ -409,6 +751,66 @@ function PluginRowIcon({
   );
 }
 
+/** Always-on built-in plugins: collapsed at the bottom with no toggles so users can inspect status without disabling them. */
+function BuiltInPluginsSection({
+  rows,
+  forceOpen,
+  onInstall,
+  onOpenPlugin,
+}: {
+  rows: readonly PluginListRow[];
+  forceOpen: boolean;
+  onInstall: (initial: AddPluginInitial) => void;
+  onOpenPlugin: OpenPlugin;
+}) {
+  const [expanded, setExpanded] = useState(false);
+  const open = forceOpen || expanded;
+  const [setUpdateTargetId, updateDialog] = useUpdateDialog(rows);
+  return (
+    <section
+      aria-label="Built into Cloudroom"
+      className="@container border-t border-border/60 pt-4"
+    >
+      <button
+        type="button"
+        aria-expanded={open}
+        onClick={() => setExpanded((current) => !current)}
+        className="flex w-full cursor-pointer items-center justify-between rounded-lg px-2 py-1.5 text-left text-xs text-muted-foreground transition-colors hover:bg-state-hover hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+      >
+        <span className="flex items-center gap-1.5 font-medium">
+          <Icon
+            name="ChevronRight"
+            className={cn("size-3.5 transition-transform", open && "rotate-90")}
+            aria-hidden
+          />
+          Built into Cloudroom
+          <span className="font-normal text-subtle-foreground">
+            {rows.length}
+          </span>
+        </span>
+        <span className="text-subtle-foreground">Always on</span>
+      </button>
+      {open ? (
+        <div
+          className="mt-2 grid grid-cols-1 gap-x-4 gap-y-0.5 @3xl:grid-cols-2"
+          data-testid="builtin-plugin-list"
+        >
+          {rows.map((row) => (
+            <PluginRow
+              key={row.key}
+              row={row}
+              onInstall={onInstall}
+              onOpenPlugin={onOpenPlugin}
+              onUpdate={setUpdateTargetId}
+            />
+          ))}
+        </div>
+      ) : null}
+      {updateDialog}
+    </section>
+  );
+}
+
 function InstalledPluginControls({
   plugin,
   title,
@@ -429,12 +831,16 @@ function InstalledPluginControls({
           onStatusClick={() => {}}
         />
       ) : null}
-      <Switch
-        checked={enabled}
-        disabled={toggle.isPending}
-        onCheckedChange={(next) => toggle.mutate(next)}
-        aria-label={`${enabled ? "Disable" : "Enable"} ${title}`}
-      />
+      {plugin.alwaysEnabled ? (
+        <span className="text-xs text-subtle-foreground">Built in</span>
+      ) : (
+        <Switch
+          checked={enabled}
+          disabled={toggle.isPending}
+          onCheckedChange={(next) => toggle.mutate(next)}
+          aria-label={`${enabled ? "Disable" : "Enable"} ${title}`}
+        />
+      )}
     </>
   );
 }

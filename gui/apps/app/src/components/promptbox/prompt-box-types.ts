@@ -13,14 +13,14 @@ import {
 } from "@cloudroom/domain";
 import type { IconName } from "@cloudroom/shared-ui/icon";
 import { appToast } from "@/components/ui/app-toast";
-import type { ComposerView } from "@get-bb/plugin-sdk";
+import type { ComposerView } from "@cloudroom/plugin-sdk";
 import type { ComponentType, ReactNode, Ref } from "react";
 import type { VoiceUnsupportedReason } from "@/hooks/voice-input-support";
 import type { ComposerTextEffectSource } from "@/lib/composer-text-effects";
 import type { ComposerEditorLayout } from "./ComposerEditorSlot";
 import type { PromptMentionLinkResolver } from "./editor/prompt-mention-link";
 import type { ExecutionControlsProps } from "./ExecutionControls";
-import type { LocationCommandSuggestion } from "./mentions/MentionMenu";
+import type { LocationCommandSuggestion } from "./mentions/typeahead-types";
 import type { PromptBoxAction } from "./PromptBoxActionsMenu";
 
 export type { PromptBoxAction };
@@ -57,19 +57,46 @@ export interface TypeaheadMentionConfig {
 
 export interface TypeaheadCommandConfig {
   trigger: PromptMentionCommandTrigger | null;
+  /** Optional unfiltered catalog for single-pass indexing; falls back to `suggestions`. */
+  catalog?: readonly ProviderCommandSuggestion[];
   suggestions: readonly ProviderCommandSuggestion[];
   isLoading: boolean;
   isError: boolean;
-  hasMore: boolean;
-  isLoadingMore: boolean;
-  loadMore: () => void;
   onQueryChange: (query: string | null) => void;
   onEditorFocus?: () => void;
 }
 
-export interface TypeaheadConfig {
+export interface ControlledTypeaheadConfig {
+  kind?: "controlled";
   mention: TypeaheadMentionConfig;
   command: TypeaheadCommandConfig;
+}
+
+/**
+ * Self-contained live typeahead descriptor. `ComposerTypeaheadIsland` owns the
+ * query state and data hooks, so typing `/` or `@` never re-renders the parent composer.
+ */
+export interface LiveTypeaheadConfig {
+  kind: "live";
+  projectId: string | undefined;
+  mentionsProjectId: string | undefined;
+  providerId: string | undefined;
+  commandScope: "new-thread" | "thread";
+  environmentId: string | null;
+  hostId?: string | null;
+  currentThreadId?: string;
+  threadStorageThreadId?: string;
+  skillsTrigger: PromptMentionCommandTrigger | null;
+  promptActions?: readonly PromptBoxAction[];
+  resolveLink?: PromptMentionLinkResolver;
+}
+
+export type TypeaheadConfig = ControlledTypeaheadConfig | LiveTypeaheadConfig;
+
+export function resolveTypeaheadMentionLink(
+  config: TypeaheadConfig,
+): PromptMentionLinkResolver | undefined {
+  return config.kind === "live" ? config.resolveLink : config.mention.resolveLink;
 }
 
 /** A command config for composers that have no `/` menu. */
@@ -78,9 +105,6 @@ export const INERT_TYPEAHEAD_COMMAND_CONFIG: TypeaheadCommandConfig = {
   suggestions: [],
   isLoading: false,
   isError: false,
-  hasMore: false,
-  isLoadingMore: false,
-  loadMore: () => {},
   onQueryChange: () => {},
 };
 
@@ -124,7 +148,8 @@ export interface PromptBoxHandle {
   focus: () => void;
   focusEnd: () => void;
   captureHeightForLayoutChange: () => void;
-  insertTextAtCursor: (text: string) => void;
+  /** `atEnd` moves the caret to the end first, so a selection is never replaced. */
+  insertTextAtCursor: (text: string, options?: { atEnd?: boolean }) => void;
   submit: () => void;
   getTextBeforeCursor: () => string | undefined;
   playVoiceCompletionTransition: () => Promise<void>;
@@ -145,6 +170,23 @@ export interface PromptModelShortcut {
   icon?: ComponentType<{ className?: string }>;
   onSelect: () => void | Promise<void>;
 }
+
+/** A "/" row Cloudroom answers itself (docs/scopes/skills.md, "Harness commands in the "/" menu"): it runs here and
+ *  sends nothing. `opens` opens one of the composer's own controls where it sits; `current` is that control's value. */
+export interface PromptAppCommand {
+  name: string;
+  description: string;
+  onSelect?: () => void;
+  /** Another name for a row above (`/status` for `/usage`): it shows only once typed. */
+  alias?: boolean;
+  /** A + menu action the row runs, like Loop: its pill replaces what was typed. */
+  action?: PromptBoxAction;
+  opens?: ComposerControl;
+  current?: string;
+}
+
+/** The composer's own pickers a "/" row can open. */
+export type ComposerControl = "model" | "effort" | "permissions";
 
 export interface PromptLocationCommand {
   name: LocationCommandSuggestion["name"];
@@ -180,6 +222,7 @@ export interface PromptBoxProps {
   fastMode?: PromptFastMode;
   modelShortcuts?: readonly PromptModelShortcut[];
   locationCommands?: readonly PromptLocationCommand[];
+  appCommands?: readonly PromptAppCommand[];
   mentionMenuPlacement: "top" | "bottom";
   attachments?: AttachmentsConfig;
   promptActions?: readonly PromptBoxAction[];
@@ -245,15 +288,21 @@ export function promptModelShortcuts(
       name,
       description: `Switch to ${known ?? `the newest ${name.charAt(0).toUpperCase()}${name.slice(1)}`} in ${harnessName}`,
       icon: harness?.icon,
-      onSelect: async () => {
-        const model = "models" in source ? known : newestModel(await source.loadModels(providerId), name);
-        // Rejecting drops a held Enter, so the prompt never goes to the old model.
-        if (!model) {
-          appToast.error(`${harnessName} lists no ${name} model.`);
-          throw new Error(`${harnessName} lists no ${name} model`);
-        }
-        await selectModel({ providerId, model });
-      },
+      onSelect:
+        "models" in source
+          ? () => {
+              // Existing threads already know the model and wait for the switch inside useSendThreadMessage.
+              void Promise.resolve(selectModel({ providerId, model: known! })).catch(() => {});
+            }
+          : async () => {
+              const model = newestModel(await source.loadModels(providerId), name);
+              // Rejecting drops a held Enter, so the prompt never goes to the old model.
+              if (!model) {
+                appToast.error(`${harnessName} lists no ${name} model.`);
+                throw new Error(`${harnessName} lists no ${name} model`);
+              }
+              await selectModel({ providerId, model });
+            },
     });
   }
   return shortcuts.length > 0 ? shortcuts : undefined;

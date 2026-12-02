@@ -23,6 +23,25 @@ import {
 
 const roots: string[] = [];
 
+const CLOUDROOM_ROUTING_ENV = new Set([
+  "ROOM_THREAD_ID",
+  "ROOM_PROJECT_ID",
+  "ROOM_SERVER_URL",
+  "ROOM_CLI",
+  "ROOM_CLI_CMD",
+  "ROOM_DATA_DIR",
+  "ROOM_HOST_DAEMON_PORT",
+  "CLOUDROOM_SERVER_URL",
+]);
+
+function shimEnv(overrides: NodeJS.ProcessEnv = {}): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {};
+  for (const [key, value] of Object.entries(process.env)) {
+    if (!CLOUDROOM_ROUTING_ENV.has(key)) env[key] = value;
+  }
+  return { ...env, ...overrides };
+}
+
 afterEach(() => {
   for (const root of roots.splice(0)) {
     rmSync(root, { recursive: true, force: true });
@@ -106,12 +125,11 @@ async function firstRun(delay: number) {
     output: join(root, "curl-output"),
     shim: join(bin ?? "", "browser-harness"),
     temp,
-    env: {
-      ...process.env,
+    env: shimEnv({
       CURL_OUTPUT: join(root, "curl-output"),
       PATH: `${fakeBin}:${process.env.PATH ?? ""}`,
       TMPDIR: temp,
-    },
+    }),
   };
 }
 
@@ -161,7 +179,7 @@ it.skipIf(!supported)(
   },
 );
 
-// #1335: a lease's ws:// endpoint in BU_CDP_URL made 0.1.13 poll /json/version for 30 s and fail.
+// #1335: a lease's ws:// endpoint in BU_CDP_URL made browser-harness poll /json/version for 30 s and fail.
 it.skipIf(!supported).each([
   ["ws://127.0.0.1:1/cdp/a", "", "ws://127.0.0.1:1/cdp/a|"],
   ["wss://host/x", "ws://explicit", "ws://explicit|"],
@@ -172,7 +190,7 @@ it.skipIf(!supported).each([
     const root = mkdtempSync(join(tmpdir(), "browser-harness-"));
     roots.push(root);
     const bin = await installBrowserHarnessShim(root);
-    const venv = join(root, "browser-harness", "0.1.13");
+    const venv = join(root, "browser-harness", "0.1.15");
     mkdirSync(join(venv, "bin"), { recursive: true });
     writeFileSync(join(venv, ".ready"), "");
     writeFileSync(
@@ -186,13 +204,12 @@ it.skipIf(!supported).each([
       ["--version"],
       {
         encoding: "utf8",
-        env: {
-          ...process.env,
+        env: shimEnv({
           BU_CDP_URL: url,
           BU_CDP_WS: ws,
           BU_NAME: "test",
           ROOM_THREAD_ID: "",
-        },
+        }),
       },
     );
 
@@ -201,29 +218,29 @@ it.skipIf(!supported).each([
 );
 
 it.skipIf(!supported)(
-  "gives each explicit CDP endpoint its own daemon name (#1275)",
+  "shares the local daemon via BH_OWNER and gives each explicit CDP endpoint its own daemon name (#1275)",
   async () => {
-    // A daemon is reused by name alone, so one thread's second endpoint got
-    // the first browser's daemon. A fake install prints the name it was given.
+    // Plain local threads share one daemon (one Chrome Allow prompt per browser run) with BH_OWNER per thread.
+    // An explicit CDP endpoint still gets its own daemon name, so one thread's second endpoint doesn't reuse the first.
     const root = mkdtempSync(join(tmpdir(), "browser-harness-"));
     roots.push(root);
     const bin = await installBrowserHarnessShim(join(root, "data"));
-    const venv = join(root, "data", "browser-harness", "0.1.13");
+    const venv = join(root, "data", "browser-harness", "0.1.15");
     mkdirSync(join(venv, "bin"), { recursive: true });
     writeFileSync(join(venv, ".ready"), "");
     writeFileSync(
       join(venv, "bin", "browser-harness"),
-      '#!/bin/sh\nprintf %s "$BU_NAME"\n',
+      '#!/bin/sh\nprintf %s "$BU_NAME|$BH_OWNER|$BH_TAB_MARKER|$BROWSER_USE_OFFLINE"\n',
     );
     chmodSync(join(venv, "bin", "browser-harness"), 0o755);
-    const name = (env: Record<string, string>) =>
+    const run = (env: Record<string, string | undefined>) =>
       spawnSync(join(bin ?? "", "browser-harness"), ["--version"], {
         encoding: "utf8",
         env: { PATH: process.env.PATH, ROOM_THREAD_ID: "thr_1", ...env },
-      }).stdout;
+      }).stdout.split("|");
     const a = { BU_CDP_URL: "http://127.0.0.1:9222" };
     const b = { BU_CDP_URL: "http://127.0.0.1:9232" };
-    const [plain, a1, a2, b1, ws, own, long] = [
+    const [plain, a1, a2, b1, ws, own, long, markerOn] = [
       {},
       a,
       a,
@@ -231,24 +248,28 @@ it.skipIf(!supported)(
       { ...a, BU_CDP_WS: "ws://127.0.0.1:9232/devtools/browser/x" },
       { ...b, BU_NAME: "mine" },
       { ...b, ROOM_THREAD_ID: "t".repeat(80) },
-    ].map(name);
+      { BH_TAB_MARKER: "1" },
+    ].map(run);
 
-    expect(plain).toBe("thr_1");
-    expect(a1).toMatch(/^thr_1-\d+$/);
-    expect(a2).toBe(a1);
-    expect(new Set([a1, b1, ws]).size).toBe(3);
-    expect(own).toBe("mine");
-    expect(long).toMatch(/^t{53}-\d{1,10}$/);
+    expect(plain).toEqual(["", "thr_1", "0", "1"]);
+    expect(markerOn).toEqual(["", "thr_1", "1", "1"]);
+    expect(a1?.[0]).toMatch(/^thr_1-\d+$/);
+    expect(a2?.[0]).toBe(a1?.[0]);
+    expect(new Set([a1?.[0], b1?.[0], ws?.[0]]).size).toBe(3);
+    expect(own?.[0]).toBe("mine");
+    expect(long?.[0]).toMatch(/^t{53}-\d{1,10}$/);
   },
 );
 
-it.skipIf(!supported)(
-  "switch_tab keeps the daemon's live session on the same tab (#1215)",
+// #3130: on Linux the harness attached to an open Brave while the setup card named the default Snap Chromium,
+// whose folder it never scanned. It now prefers the card's browser: the xdg default, else the first one installed.
+it.skipIf(!supported || process.platform !== "linux")(
+  "prefers the browser the Linux setup card names, Snap Chromium included (#3130)",
   async () => {
     const root = mkdtempSync(join(tmpdir(), "browser-harness-"));
     roots.push(root);
-    const bin = await installBrowserHarnessShim(root);
-    const venv = join(root, "browser-harness", "0.1.13");
+    const bin = await installBrowserHarnessShim(join(root, "data"));
+    const venv = join(root, "data", "browser-harness", "0.1.15");
     const pkg = join(
       venv,
       "lib",
@@ -260,69 +281,51 @@ it.skipIf(!supported)(
     mkdirSync(pkg, { recursive: true });
     writeFileSync(join(venv, ".ready"), "");
     writeFileSync(
-      join(venv, "bin", "python"),
-      '#!/bin/sh\nexec python3 "$@"\n',
+      join(venv, "bin", "browser-harness"),
+      '#!/bin/sh\nprintf %s "$BH_CLOUDROOM_PREFER_PROFILE"\n',
     );
-    writeFileSync(join(venv, "bin", "browser-harness"), "#!/bin/sh\n");
-    chmodSync(join(venv, "bin", "python"), 0o755);
     chmodSync(join(venv, "bin", "browser-harness"), 0o755);
-    // 0.1.13's switch_tab attach lines, verbatim.
+    // The last folder in 0.1.15's _LINUX_PROFILES, verbatim.
     writeFileSync(
-      join(pkg, "helpers.py"),
-      "def switch_tab(target_id):\n" +
-        '    sid = cdp("Target.attachToTarget", targetId=target_id, flatten=True)["sessionId"]\n' +
-        '    _send({"meta": "set_session", "session_id": sid, "target_id": target_id})\n' +
-        "    return sid\n",
+      join(pkg, "daemon.py"),
+      '    ".var/app/com.microsoft.Edge/config/microsoft-edge",\n',
     );
-    for (const _ of [1, 2]) {
-      const run = spawnSync(join(bin ?? "", "browser-harness"), [], {
-        env: { ...process.env, BU_NAME: "test" },
-      });
-      expect(run.status).toBe(0);
-    }
+    const home = join(root, "home");
+    mkdirSync(join(home, ".config", "BraveSoftware", "Brave-Browser"), {
+      recursive: true,
+    });
+    mkdirSync(join(home, "snap", "chromium", "common", "chromium"), {
+      recursive: true,
+    });
+    const fakeBin = join(root, "fake-bin");
+    mkdirSync(fakeBin);
+    const prefer = (desktop: string) => {
+      writeFileSync(
+        join(fakeBin, "xdg-settings"),
+        `#!/bin/sh\necho ${desktop}\n`,
+      );
+      chmodSync(join(fakeBin, "xdg-settings"), 0o755);
+      return spawnSync(join(bin ?? "", "browser-harness"), [], {
+        encoding: "utf8",
+        env: { HOME: home, PATH: `${fakeBin}:${process.env.PATH ?? ""}` },
+      }).stdout;
+    };
 
-    // Each row: the daemon's status, whether its session answers, the tab
-    // requested, and the session switch_tab returns ("new" means it attached).
-    const rows = [
-      ['{"target_id": "T1", "session_id": "S1"}', true, "T1", "S1"],
-      ['{"target_id": "T1", "session_id": "S1"}', true, "T2", "new"],
-      ['{"target_id": "T1", "session_id": "S1"}', false, "T1", "new"],
-      ['{"error": "not_attached"}', true, "T1", "new"],
-    ] as const;
-    const driver = [
-      "import importlib.util, json, sys",
-      'spec = importlib.util.spec_from_file_location("h", sys.argv[1])',
-      "m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)",
-      "for status, live, target in json.loads(sys.argv[2]):",
-      "    def send(req, status=status):",
-      '        if req["meta"] == "connection_status":',
-      "            r = json.loads(status)",
-      '            if "error" in r: raise RuntimeError(r["error"])',
-      "            return r",
-      "    def cdp(method, live=live, **params):",
-      '        if method == "Target.attachToTarget": return {"sessionId": "new"}',
-      '        if not live: raise RuntimeError("Session with given id not found")',
-      "    m._send, m.cdp, m._mark_tab = send, cdp, lambda: None",
-      "    print(m.switch_tab(target))",
-    ];
-    const result = spawnSync(
-      "python3",
-      [
-        "-c",
-        driver.join("\n"),
-        join(pkg, "helpers.py"),
-        JSON.stringify(rows.map((row) => row.slice(0, 3))),
-      ],
-      { encoding: "utf8" },
+    expect(prefer("chromium_chromium.desktop")).toBe("chromium");
+    expect(prefer("com.brave.Browser.desktop")).toBe("Brave-Browser");
+    // No Chromium default: the card's order, Chromium before Brave.
+    expect(prefer("firefox_firefox.desktop")).toBe("chromium");
+    expect(readFileSync(join(pkg, "daemon.py"), "utf8")).toContain(
+      '"snap/chromium/common/chromium", ".config/google-chrome-unstable",',
     );
-    expect(result.stdout.trim().split("\n")).toEqual(rows.map((row) => row[3]));
   },
 );
 
-// 0.1.13 messages that sent agents the wrong way: mac-approve sees only English Google Chrome sheets on the
+// 0.1.15 messages that sent agents the wrong way: mac-approve sees only English Google Chrome sheets on the
 // current Space, yet said to run it again (#1295); Chrome rejects at once while it has no window, yet the
-// message named no fix, so every retry failed the same way (#1702); the Allow popup wait had no limit (#2521).
-// Each source is 0.1.13's, verbatim.
+// message named no fix, so every retry failed the same way (#1702); the Allow popup wait had no limit (#2521); a busy
+// built-in browser lease looked like a network fault (#1830).
+// Each source is 0.1.15's, verbatim.
 it.skipIf(!supported).each([
   [
     "mac-approve not-found asks the user to click Allow instead of retrying (#1295)",
@@ -355,11 +358,20 @@ it.skipIf(!supported).each([
       "    , approval_wait)\n",
     "permission-blocked: Chrome's Allow popup is still open and the pending daemon was left running. Approve that exact popup; browser-harness did not retry or create another connection. In an unattended run, stop and tell the user to click Allow in Chrome.|90.0",
   ],
+  [
+    "a refused lease endpoint names a busy or ended lease (#1830)",
+    "daemon.py",
+    "def f():\n" +
+      "                return (\n" +
+      '                    "This can happen when network policy blocks the connection, the WS URL is wrong or expired, or the remote endpoint is down. "\n' +
+      "                ,)\n",
+    "On a Cloudroom browser lease (ws://127.0.0.1:PORT/cdp/...), HTTP 409 means another client, such as a browser-harness daemon with another BU_NAME, holds it: keep using that client (in a Cloudroom agent shell leave BU_NAME unset) or stop it, then retry. A refused connection there (Connect call failed) means the browser endpoint is unreachable: the lease may have ended (then acquire a new lease and connection), or the browser host is not reachable from here (check that host, and that loopback is not sent through a proxy). Otherwise this can happen when network policy blocks the connection, the WS URL is wrong or expired, or the remote endpoint is down. ",
+  ],
 ])("%s", async (_name, file, source, expected) => {
   const root = mkdtempSync(join(tmpdir(), "browser-harness-"));
   roots.push(root);
   const bin = await installBrowserHarnessShim(root);
-  const venv = join(root, "browser-harness", "0.1.13");
+  const venv = join(root, "browser-harness", "0.1.15");
   const pkg = join(venv, "lib", "python3.12", "site-packages");
   mkdirSync(join(venv, "bin"), { recursive: true });
   mkdirSync(join(pkg, "browser_harness"), { recursive: true });
@@ -369,7 +381,7 @@ it.skipIf(!supported).each([
   writeFileSync(join(pkg, "browser_harness", file), source);
   for (const _ of [1, 2]) {
     const run = spawnSync(join(bin ?? "", "browser-harness"), [], {
-      env: { ...process.env, BU_NAME: "test" },
+      env: shimEnv({ BU_NAME: "test" }),
     });
     expect(run.status).toBe(0);
   }
@@ -391,7 +403,7 @@ it.skipIf(!supported)(
     const root = mkdtempSync(join(tmpdir(), "browser-harness-"));
     roots.push(root);
     const bin = await installBrowserHarnessShim(root);
-    const venv = join(root, "browser-harness", "0.1.13");
+    const venv = join(root, "browser-harness", "0.1.15");
     const pkg = join(
       venv,
       "lib",
@@ -409,18 +421,18 @@ it.skipIf(!supported)(
     writeFileSync(join(venv, "bin", "browser-harness"), "#!/bin/sh\n");
     chmodSync(join(venv, "bin", "python"), 0o755);
     chmodSync(join(venv, "bin", "browser-harness"), 0o755);
-    // 0.1.13's _send() and cdp() with its constants inlined; ipc and NAME stand in for its imports.
+    // 0.1.15's _send() and cdp() with its constants inlined; ipc, NAME and OWNER stand in for its imports.
     writeFileSync(
       join(pkg, "helpers.py"),
       [
-        "ipc = NAME = None",
+        'ipc = NAME = None; OWNER = "thr_1"',
         "class _IPCResponseTimeout(TimeoutError): pass",
         "def _send(req, response_timeout=5.0):",
         "    c, token = ipc.connect(NAME, timeout=5.0)",
         "    try:",
         "        c.settimeout(response_timeout)",
         "        try:",
-        "            r = ipc.request(c, token, req)",
+        '            r = ipc.request(c, token, {**req, "owner": OWNER})',
         "        except TimeoutError as e:",
         '            label = req.get("method") or req.get("meta") or "request"',
         "            raise _IPCResponseTimeout(",
@@ -440,7 +452,7 @@ it.skipIf(!supported)(
     );
     for (const _ of [1, 2]) {
       const run = spawnSync(join(bin ?? "", "browser-harness"), [], {
-        env: { ...process.env, BU_NAME: "test" },
+        env: shimEnv({ BU_NAME: "test" }),
       });
       expect(run.status).toBe(0);
     }
@@ -471,6 +483,7 @@ it.skipIf(!supported)(
       '        if pending == "saturated" and len(calls) > 1: raise TimeoutError()',
       "        return types.SimpleNamespace(settimeout=lambda t: None, close=lambda: None), None",
       "    def request(c, token, req, pending=pending, reply=reply):",
+      '        assert req.get("owner") == "thr_1"',
       '        if "method" in req or pending == "slow": raise TimeoutError()',
       '        return reply if req["meta"] == "current_tab" else {"dialog": pending}',
       "    m.ipc = types.SimpleNamespace(connect=connect, request=request)",
@@ -488,5 +501,350 @@ it.skipIf(!supported)(
       { encoding: "utf8" },
     );
     expect(result.stdout.trim().split("\n")).toEqual(rows.map((row) => row[3]));
+  },
+);
+
+it.skipIf(!supported)(
+  "Local daemon omits Runtime.enable and toggles focus emulation on active and previous sessions",
+  async () => {
+    const root = mkdtempSync(join(tmpdir(), "browser-harness-"));
+    roots.push(root);
+    const bin = await installBrowserHarnessShim(root);
+    const venv = join(root, "browser-harness", "0.1.15");
+    const pkg = join(
+      venv,
+      "lib",
+      "python3.12",
+      "site-packages",
+      "browser_harness",
+    );
+    mkdirSync(join(venv, "bin"), { recursive: true });
+    mkdirSync(pkg, { recursive: true });
+    writeFileSync(join(venv, ".ready"), "");
+    writeFileSync(
+      join(venv, "bin", "python"),
+      '#!/bin/sh\nexec python3 "$@"\n',
+    );
+    writeFileSync(join(venv, "bin", "browser-harness"), "#!/bin/sh\n");
+    chmodSync(join(venv, "bin", "python"), 0o755);
+    chmodSync(join(venv, "bin", "browser-harness"), 0o755);
+    // 0.1.15's _enable_default_domains() and _switch(), verbatim.
+    writeFileSync(
+      join(pkg, "daemon.py"),
+      [
+        "import asyncio, types",
+        "def log(_msg): pass",
+        "async def _silent(coro):",
+        "    try: await coro",
+        "    except Exception: pass",
+        "class Daemon:",
+        "    def __init__(self, cdp):",
+        "        self.cdp = cdp",
+        '        self.o = types.SimpleNamespace(tabs={"T1": "S1", "T2": None}, current="T1")',
+        "    def _save(self): pass",
+        "    async def _session(self, key, o, tid):",
+        "        if o.tabs[tid] is None:",
+        '            o.tabs[tid] = "S2"',
+        '            await self._enable_default_domains("S2")',
+        "        return o.tabs[tid]",
+        "    async def _enable_default_domains(self, session_id):",
+        "        async def send(method, params=None):",
+        "            try:",
+        "                await asyncio.wait_for(self.cdp.send_raw(method, params, session_id=session_id), timeout=4)",
+        "            except Exception as e:",
+        '                log(f"{method} on {session_id}: {e}")',
+        "        await asyncio.gather(",
+        '            *(send(f"{d}.enable") for d in ("Page", "DOM", "Runtime", "Network")),',
+        '            send("Target.setAutoAttach", {"autoAttach": True, "waitForDebuggerOnStart": False, "flatten": True}),',
+        "        )",
+        "    async def _switch(self, key, o, tid):",
+        "        old = o.tabs.get(o.current) if o.current != tid else None",
+        "        async def network(verb, sid):",
+        "            if sid:",
+        '                await _silent(asyncio.wait_for(self.cdp.send_raw(f"Network.{verb}", session_id=sid), timeout=2))',
+        '        sid, *_ = await asyncio.gather(self._session(key, o, tid), network("disable", old),',
+        '                                       network("enable", old and o.tabs.get(tid)), return_exceptions=True)',
+        "        if isinstance(sid, BaseException):",
+        '            await network("enable", old)',
+        "            raise sid",
+        "        o.current = tid",
+        "        self._save()",
+        "        return sid",
+        "",
+      ].join("\n"),
+    );
+    for (const _ of [1, 2]) {
+      const run = spawnSync(join(bin ?? "", "browser-harness"), [], {
+        env: shimEnv({ BU_NAME: "test" }),
+      });
+      expect(run.status).toBe(0);
+    }
+
+    const driver = [
+      "import asyncio, importlib.util, json, sys",
+      'spec = importlib.util.spec_from_file_location("d", sys.argv[1])',
+      "m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)",
+      "focus, enabled = [], []",
+      "class FakeCDP:",
+      "    async def send_raw(self, method, params=None, session_id=None):",
+      '        if method == "Emulation.setFocusEmulationEnabled":',
+      "            focus.append((session_id, params))",
+      '        elif method.endswith(".enable"):',
+      "            enabled.append((session_id, method))",
+      "async def run():",
+      "    d = m.Daemon(FakeCDP())",
+      '    await d._switch("k", d.o, "T2")',
+      '    await d._switch("k", d.o, "T1")',
+      "asyncio.run(run())",
+      "print(json.dumps({'focus': focus, 'enabled': enabled}))",
+    ];
+    const result = spawnSync(
+      "python3",
+      ["-c", driver.join("\n"), join(pkg, "daemon.py")],
+      { encoding: "utf8" },
+    );
+    expect(result.status).toBe(0);
+    const parsed = JSON.parse(result.stdout) as {
+      focus: [string, { enabled: boolean }][];
+      enabled: [string, string][];
+    };
+    expect(parsed.enabled.map(([, method]) => method)).not.toContain(
+      "Runtime.enable",
+    );
+    expect(parsed.focus).toEqual([
+      ["S2", { enabled: true }],
+      ["S1", { enabled: false }],
+      ["S2", { enabled: false }],
+      ["S1", { enabled: true }],
+    ]);
+  },
+);
+
+it.skipIf(!supported)(
+  "Local daemon skips TCC-locked folders and preserves the Full Disk Access hint",
+  async () => {
+    const root = mkdtempSync(join(tmpdir(), "browser-harness-"));
+    roots.push(root);
+    const bin = await installBrowserHarnessShim(root);
+    const venv = join(root, "browser-harness", "0.1.15");
+    const pkg = join(
+      venv,
+      "lib",
+      "python3.12",
+      "site-packages",
+      "browser_harness",
+    );
+    mkdirSync(join(venv, "bin"), { recursive: true });
+    mkdirSync(pkg, { recursive: true });
+    writeFileSync(join(venv, ".ready"), "");
+    writeFileSync(
+      join(venv, "bin", "python"),
+      '#!/bin/sh\nexec python3 "$@"\n',
+    );
+    writeFileSync(join(venv, "bin", "browser-harness"), "#!/bin/sh\n");
+    chmodSync(join(venv, "bin", "python"), 0o755);
+    chmodSync(join(venv, "bin", "browser-harness"), 0o755);
+    // 0.1.15's _ws_from_devtools_active_port() and get_ws_url() profile scan, verbatim.
+    writeFileSync(
+      join(pkg, "daemon.py"),
+      [
+        "import json, os, time, urllib.error, urllib.request",
+        "from urllib.parse import urlparse",
+        "PROFILES = []",
+        "NO_TOGGLE_GRACE = 0",
+        "TOGGLE_BOOT_GRACE = 0",
+        "def supported_browser_running(): return False",
+        "def remote_debugging_toggle_profiles(): return []",
+        "def remote_debugging_user_enabled(): return None",
+        "def _ws_from_devtools_active_port(http_url: str) -> str | None:",
+        "    p = urlparse(http_url)",
+        '    want_port = str(p.port) if p.port else ""',
+        "    if not want_port:",
+        "        return None",
+        '    host = p.hostname or "127.0.0.1"',
+        '    if ":" in host:',
+        '        host = f"[{host}]"',
+        "    for base in PROFILES:",
+        "        try:",
+        '            active = (base / "DevToolsActivePort").read_text(encoding="utf-8", errors="replace").splitlines()',
+        "        except (FileNotFoundError, NotADirectoryError):",
+        "            continue",
+        '        port = active[0].strip() if active else ""',
+        '        ws_path = active[1].strip() if len(active) > 1 else ""',
+        "        if port == want_port and ws_path:",
+        '            return f"ws://{host}:{port}{ws_path}"',
+        "    return None",
+        "def get_ws_url():",
+        "    deadline = time.time() + 30",
+        "    next_liveness_check = 0.0",
+        "    while time.time() < deadline:",
+        "        for base in PROFILES:",
+        "            try:",
+        '                active = (base / "DevToolsActivePort").read_text(encoding="utf-8", errors="replace").splitlines()',
+        "            except (FileNotFoundError, NotADirectoryError):",
+        "                continue",
+        '            port = active[0].strip() if active else ""',
+        '            ws_path = active[1].strip() if len(active) > 1 else ""',
+        "            if not port:",
+        "                continue",
+        "            try:",
+        '                return json.loads(urllib.request.urlopen(f"http://127.0.0.1:{port}/json/version", timeout=1).read())["webSocketDebuggerUrl"]',
+        "            except urllib.error.HTTPError as e:",
+        "                if e.code == 403:",
+        '                    raise RuntimeError("permission-blocked")',
+        "                if e.code == 404 and ws_path:",
+        '                    return f"ws://127.0.0.1:{port}{ws_path}"',
+        "            except (OSError, KeyError, ValueError):",
+        "                pass",
+        "        now = time.time()",
+        "        if now >= next_liveness_check:",
+        "            if not supported_browser_running():",
+        "                raise RuntimeError(",
+        '                    "chrome-not-running: no supported Chromium-family browser is running -- start Chrome, then retry"',
+        "                )",
+        "            next_liveness_check = now + 2",
+        "        grace = TOGGLE_BOOT_GRACE if remote_debugging_toggle_profiles() else NO_TOGGLE_GRACE",
+        "        if now > deadline - 30 + grace:",
+        "            break",
+        "        time.sleep(0.2)",
+        "    for probe_port in (9222, 9223):",
+        "        try:",
+        '            with urllib.request.urlopen(f"http://127.0.0.1:{probe_port}/json/version", timeout=1) as r:',
+        '                return json.loads(r.read())["webSocketDebuggerUrl"]',
+        "        except urllib.error.HTTPError as e:",
+        "            if e.code == 403:",
+        '                raise RuntimeError("permission-blocked")',
+        "        except (OSError, KeyError, ValueError):",
+        "            continue",
+        "    if remote_debugging_user_enabled() is False:",
+        '        raise RuntimeError("remote debugging is turned off")',
+        '    raise RuntimeError("DevToolsActivePort not found")',
+        "",
+      ].join("\n"),
+    );
+    for (const _ of [1, 2]) {
+      const run = spawnSync(join(bin ?? "", "browser-harness"), [], {
+        env: shimEnv({ BU_NAME: "test" }),
+      });
+      expect(run.status).toBe(0);
+    }
+
+    const driver = [
+      "import importlib.util, io, json, os, sys",
+      'spec = importlib.util.spec_from_file_location("d", sys.argv[1])',
+      "m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)",
+      "class FakeFile:",
+      "    def __init__(self, path, mode): self.path, self.mode = path, mode",
+      "    def read_text(self, **_kw):",
+      '        if self.mode == "perm": raise PermissionError(1, "Operation not permitted", self.path)',
+      '        if self.mode == "missing": raise FileNotFoundError(self.path)',
+      "        return self.mode",
+      "class FakeProfile:",
+      "    def __init__(self, path, mode): self.path, self.mode = path, mode",
+      "    def as_posix(self): return self.path",
+      '    def __truediv__(self, name): return FakeFile(f"{self.path}/{name}", self.mode)',
+      "def fake_open(ports):",
+      "    def _open(url, timeout=1):",
+      "        for port, ws in ports.items():",
+      '            if f":{port}/" in url:',
+      '                return io.BytesIO(json.dumps({"webSocketDebuggerUrl": ws}).encode())',
+      '        raise OSError("refused")',
+      "    return _open",
+      "out = []",
+      "def case(profiles, ports, running, pref=''):",
+      "    os.environ['BH_CLOUDROOM_PREFER_PROFILE'] = pref",
+      "    m.PROFILES = [FakeProfile(p, mode) for p, mode in profiles]",
+      "    m.urllib.request.urlopen = fake_open(ports)",
+      "    m.supported_browser_running = lambda: running",
+      "    try: out.append(m.get_ws_url())",
+      "    except Exception as e: out.append(f'{type(e).__name__}:{e}')",
+      'chrome = "/Users/u/Library/Application Support/Google/Chrome"',
+      'brave = "/Users/u/Library/Application Support/BraveSoftware/Brave-Browser"',
+      // 1. Chrome locked, Brave unlocked -> connects to Brave
+      'case([(chrome, "perm"), (brave, "9333\\n/ws/b")], {9333: "ws://brave"}, True, "BraveSoftware/Brave-Browser")',
+      // 2. All locked, fallback port 9222 live -> connects to 9222
+      'case([(brave, "perm"), (chrome, "perm")], {9222: "ws://9222"}, False, "BraveSoftware/Brave-Browser")',
+      // 3. All locked, nothing on 9222/9223 -> preserves PermissionError (FDA hint)
+      'case([(brave, "perm"), (chrome, "perm")], {}, False, "BraveSoftware/Brave-Browser")',
+      // 4. Preferred Brave readable & running (no port), Chrome locked -> remote debugging error, not Chrome FDA
+      'case([(brave, "missing"), (chrome, "perm")], {}, True, "BraveSoftware/Brave-Browser")',
+      // 5. Preferred Brave locked, Chrome readable & running (no port) -> Brave PermissionError (FDA hint)
+      'case([(brave, "perm"), (chrome, "missing")], {}, True, "BraveSoftware/Brave-Browser")',
+      // 6. _ws_from_devtools_active_port skips locked Chrome and matches Brave
+      'm.PROFILES = [FakeProfile(chrome, "perm"), FakeProfile(brave, "9444\\n/devtools/browser/ok")]',
+      'out.append(m._ws_from_devtools_active_port("http://127.0.0.1:9444"))',
+      "print(json.dumps(out))",
+    ];
+    const result = spawnSync(
+      "python3",
+      ["-c", driver.join("\n"), join(pkg, "daemon.py")],
+      { encoding: "utf8" },
+    );
+    expect(result.status).toBe(0);
+    const out = JSON.parse(result.stdout) as string[];
+    expect(out[0]).toBe("ws://brave");
+    expect(out[1]).toBe("ws://9222");
+    expect(out[2]).toContain("PermissionError");
+    expect(out[2]).toContain("Operation not permitted");
+    expect(out[2]).toContain("DevToolsActivePort");
+    expect(out[3]).toBe("RuntimeError:DevToolsActivePort not found");
+    expect(out[4]).toContain("PermissionError");
+    expect(out[4]).toContain("Brave-Browser/DevToolsActivePort");
+    expect(out[5]).toBe("ws://127.0.0.1:9444/devtools/browser/ok");
+  },
+);
+
+it.skipIf(!supported)(
+  "patches admin.py to attach Cloudroom setup --browser hints on startup failure (#1115)",
+  async () => {
+    const root = mkdtempSync(join(tmpdir(), "browser-harness-"));
+    roots.push(root);
+    const bin = await installBrowserHarnessShim(root);
+    const venv = join(root, "browser-harness", "0.1.15");
+    const pkg = join(
+      venv,
+      "lib",
+      "python3.12",
+      "site-packages",
+      "browser_harness",
+    );
+    mkdirSync(join(venv, "bin"), { recursive: true });
+    mkdirSync(pkg, { recursive: true });
+    writeFileSync(join(venv, ".ready"), "");
+    writeFileSync(
+      join(venv, "bin", "python"),
+      '#!/bin/sh\nexec python3 "$@"\n',
+    );
+    writeFileSync(join(venv, "bin", "browser-harness"), "#!/bin/sh\n");
+    chmodSync(join(venv, "bin", "python"), 0o755);
+    chmodSync(join(venv, "bin", "browser-harness"), 0o755);
+    writeFileSync(
+      join(pkg, "admin.py"),
+      [
+        "def ensure_daemon(wait=None, name=None, env=None):",
+        "    for _ in range(1):",
+        "        if True:",
+        "            if True:",
+        "                p = subprocess.Popen(",
+        "                    [],",
+        "                )",
+        '        raise RuntimeError(msg or f"daemon {name or NAME} didn\'t come up -- check {ipc.log_path(name or NAME)}")',
+        '    raise RuntimeError(f"daemon {name or NAME} didn\'t come up -- check {ipc.log_path(name or NAME)}")',
+        "",
+      ].join("\n"),
+    );
+    for (const _ of [1, 2]) {
+      const run = spawnSync(join(bin ?? "", "browser-harness"), [], {
+        env: shimEnv({ BU_NAME: "test" }),
+      });
+      expect(run.status).toBe(0);
+    }
+    const patched = readFileSync(join(pkg, "admin.py"), "utf8");
+    expect(patched).toContain("_CLOUDROOM_HINTS");
+    expect(patched).toContain("room-cli computer-use setup --browser");
+    expect(patched).toContain("cloudroom_log = _cloudroom_log_state(name)");
+    expect(patched).toContain(
+      'raise RuntimeError((msg or f"daemon {name or NAME} didn\'t come up -- check {ipc.log_path(name or NAME)}") + _cloudroom_hint(name, locals().get("cloudroom_log")))',
+    );
   },
 );

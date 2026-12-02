@@ -1,17 +1,21 @@
 import { randomUUID } from "node:crypto";
 import { mkdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
+import { hostname } from "node:os";
 import { join } from "node:path";
 import { z } from "zod";
+import { getHost } from "@cloudroom/db";
 import { PERSONAL_PROJECT_ID, type ThreadEventType } from "@cloudroom/domain";
 import { ApiError } from "../../errors.js";
+import { readPrimaryHostIdFromDataDir } from "../hosts/primary-host.js";
 import { macClaudeSignedIn } from "./claude-token.js";
 import { CloudroomClient, CloudroomConnectionError, CloudroomError, UPLOAD_PART, type VmRun, type VmRunResult } from "./client.js";
 import { CloudSync, type SyncHost } from "./cloud-sync.js";
 import { appRequestId, CloudThreadStates, installTag, tagOf, type CloudThreadState } from "./cloud-threads.js";
 import { CodexAccounts } from "./codex-accounts.js";
 import { uploadInParts } from "./fork.js";
-import { CloudGitError, savedWorkspacePath } from "./git.js";
+import { CloudGitError, CloudThreadUnstarted, savedWorkspacePath } from "./git.js";
 import { GpuApprovals } from "./gpu.js";
+import { ComputerPicks } from "./computer-picks.js";
 import { CloudHostBridge, createKeyedLock } from "./host-bridge.js";
 import { noteWake } from "./previews.js";
 import { cloudRepository, workspaceName, type ProjectCopyJob } from "./project-copy.js";
@@ -23,14 +27,17 @@ import {
   connectionSchema,
   HOSTED_WEBSITE,
   keySourceOf,
+  neverReached,
   publicError,
   retiredVmMessage,
   sandboxAccountOf,
   sandboxTransition,
   savedConnectionSchema,
+  staleOrSilent,
   staleSandboxAddress,
   storageMessage,
   storageSchema,
+  unreachableSandbox,
   WEBSITE_CHILD,
   connectionFailure,
   type Capabilities,
@@ -64,6 +71,8 @@ export interface ThreadState {
   streamError?: string;
   connectionIssues?: Partial<Record<ConnectionPhase, ConnectionIssue>>;
   sleptAtCheck?: number;
+  /** True when local status was forced `idle` (via asleep/readHistory) past records, so next connect syncs Core's state. */
+  needsStatusSync?: boolean;
   /** Threads whose running turn this app saw cut off when their sandbox stopped, with the lookups made since. */
   cutOffTries?: number;
   delivery?: Promise<void>;
@@ -78,6 +87,12 @@ export interface ThreadState {
   prepTries: number;
   /** When Core began refusing a thread's start with a retryable 409, until another outcome (#865). */
   refusedSince?: number;
+  /** Why a new thread's start last couldn't reach Core, kept on its start step until it starts or fails for good (#865). */
+  startIssue?: string;
+  /** Its first failed start attempt, and whether its parent on this computer heard it hasn't started after 10 minutes
+   *  (ADR 20261128-121637). */
+  unstartedSince?: number;
+  slowStartTold?: boolean;
   catchUpTries: number;
   /** How often each thread's sandbox address answered as stale (404 or 410) and was woken again since its last
    *  delivery went through (feedback #596, #1076). */
@@ -138,6 +153,7 @@ export class CloudRuntime implements SyncHost {
 
   readonly secrets: CloudSecrets;
   readonly gpuApprovals: GpuApprovals;
+  readonly computerPicks: ComputerPicks;
   readonly sandboxes: SandboxDirectory;
   readonly codexAccounts: CodexAccounts;
   readonly threadStates: CloudThreadStates;
@@ -159,10 +175,20 @@ export class CloudRuntime implements SyncHost {
     this.secrets = new CloudSecrets(host.deps, (threadId) => this.ownsTurn(threadId, binding(host.db, threadId)?.turnId ?? ""));
     this.threadStates = new CloudThreadStates(join(host.config.dataDir, "cloudroom-thread-state.json"));
     this.sync = new CloudSync(host.deps, this);
-    this.sandboxes = new SandboxDirectory(async () => sandboxAccountOf(await this.savedConnection()), (thread) => {
-      void noteWake(host.deps, thread).catch(() => {});
-      this.hooks.onWakeNoted?.();
-    });
+    this.sandboxes = new SandboxDirectory(
+      async () => sandboxAccountOf(await this.savedConnection()),
+      (thread) => {
+        void noteWake(host.deps, thread).catch(() => {});
+        this.hooks.onWakeNoted?.();
+      },
+      join(host.config.dataDir, "cloudroom-skills-copied.json"),
+      async () => {
+        const id = await this.me();
+        const hostId = readPrimaryHostIdFromDataDir({ dataDir: host.config.dataDir });
+        const raw = (hostId && getHost(host.db, hostId)?.name) || hostname().replace(/\.local$/i, "") || "This computer";
+        return { id, name: raw.trim().slice(0, 120) || "This computer" };
+      },
+    );
     // A website that lists threads brings runs through the one adoption path (cloud-sync.ts); an older one, as before.
     // The minute's awake answer repeats the last week's runs, so only a run new here, once per app run, asks for a list.
     this.sandboxes.onRuns = (runs) => void this.sandboxes.followsThreads().catch(() => null).then((follows) => {
@@ -192,6 +218,7 @@ export class CloudRuntime implements SyncHost {
       return skip;
     };
     this.gpuApprovals = new GpuApprovals(host.deps, (body) => this.sandboxes.gpu(body));
+    this.computerPicks = new ComputerPicks(host.deps, (threadId) => host.getThread(threadId)?.providerId);
     this.codexAccounts = new CodexAccounts(
       (body, account) => this.sandboxes.codexAccounts(body, account),
       () => this.sandboxes.account(),
@@ -204,6 +231,7 @@ export class CloudRuntime implements SyncHost {
       if (changes.includes("title-changed")) setImmediate(() => { this.hooks.syncLabel?.(threadId, "title"); void this.hooks.renameShared?.(threadId); });
       if (changes.includes("execution-options-changed")) setImmediate(() => this.hooks.syncLabel?.(threadId, "model"));
       if (changes.includes("parent-changed")) setImmediate(() => this.hooks.syncLabel?.(threadId, "parent"));
+      if (changes.includes("pin-state-changed")) setImmediate(() => this.hooks.syncLabel?.(threadId, "pin"));
     });
   }
 
@@ -216,6 +244,13 @@ export class CloudRuntime implements SyncHost {
   }
 
   peek(threadId: string): ThreadState | undefined { return this.threads.get(threadId); }
+
+  /** A start that went through, a retry, an archive or a removal starts the "not started" clocks over (#865, ADR
+   *  20261128-121637). */
+  resetStartClocks(threadId: string): void {
+    const entry = this.peek(threadId);
+    if (entry) Object.assign(entry, { refusedSince: undefined, unstartedSince: undefined, slowStartTold: false });
+  }
 
   detach(threadId: string): void {
     const s = this.threads.get(threadId);
@@ -402,6 +437,15 @@ export class CloudRuntime implements SyncHost {
     return Boolean(saved.accountId) && saved.accountId !== (await this.savedConnection())?.account?.id;
   }
 
+  /** The only API keys the sandbox a thread runs in gets (ADR 0342): null for every key and for threads without a
+   *  sandbox, like a VM's, and undefined when the website has no row for it or doesn't confirm one. `saved`: its
+   *  binding, if this app's copy is gone. A sandbox with a list gets nothing from this Mac at its agent's request, and
+   *  reaches no thread outside its tree (ADR 0286). */
+  async keyList(threadId: string, saved?: Binding): Promise<string[] | null | undefined> {
+    const sandbox = sandboxThread((binding(this.host.db, threadId) ?? saved)?.coreUrl ?? "");
+    return sandbox ? this.sandboxes.loopSecrets(sandbox, true) : null;
+  }
+
   /** Capture the signed-in account once; check the entire family before changing any thread. */
   async threadOwnerCheck() {
     const accountId = (await this.savedConnection())?.account?.id;
@@ -481,10 +525,10 @@ export class CloudRuntime implements SyncHost {
     return storage;
   }
 
-  async capabilities(client: CloudroomClient, storage?: Storage | null): Promise<Capabilities> {
+  async capabilities(client: CloudroomClient, storage?: Storage | null, options?: { models?: boolean }): Promise<Capabilities> {
     const message = storageMessage(storage === undefined ? await this.storage(client) : storage);
     if (message) throw new ApiError(503, "storage_blocked", message, { retryable: true });
-    return capabilitiesSchema.parse(await client.capabilities());
+    return capabilitiesSchema.parse(await client.capabilities(undefined, options));
   }
 
   async liveCapabilities(saved: Binding): Promise<Capabilities> {
@@ -520,17 +564,27 @@ export class CloudRuntime implements SyncHost {
   async runOnVm(input: VmRun, threadId?: string, signal?: AbortSignal): Promise<VmRunResult> {
     const saved = threadId ? binding(this.host.db, threadId) ?? undefined : undefined;
     if (threadId && !saved) throw new ApiError(404, "cloudroom_vm_run", "This is not a Cloud thread. Pass the ID of a Cloud thread.");
-    try {
-      const client = await this.client(saved);
+    const sandbox = saved ? sandboxThread(saved.coreUrl) : null, file = `.cache/cloudroom/stdin-${randomUUID()}`;
+    const send = async (client: CloudroomClient): Promise<VmRunResult> => {
       if (!input.stdin || input.stdin.length <= UPLOAD_PART * 2) return await client.runOnVm(input, signal);
       // Bigger input goes ahead in pieces, then becomes the command's stdin (feedback #442).
-      const file = `.cache/cloudroom/stdin-${randomUUID()}`;
       try {
         await uploadInParts(client, file, Buffer.from(input.stdin, "hex"), signal);
         return await client.runOnVm({ command: `exec < ~/${file} && rm -f ~/${file}\n${input.command}`, cwd: input.cwd }, signal);
       } finally {
         await client.runOnVm({ command: `rm -f ~/${file}` }).catch(() => {});
       }
+    };
+    // A sandbox that slept can keep its old address here (#2958). It is forgotten, as delivery does, so the next client
+    // wakes it through the website. Only a command that never reached Core goes again, once: any other may have run.
+    const attempt = async (again: boolean): Promise<VmRunResult> => send(await this.client(saved)).catch((error: unknown) => {
+      if (!sandbox || signal?.aborted || !staleOrSilent(error)) throw error;
+      this.sandboxes.forget(sandbox);
+      if (again && neverReached(error)) return attempt(false);
+      throw new ApiError(503, "cloudroom_vm_run", neverReached(error) ? `${unreachableSandbox} The command did not run.` : `${publicError(error).replace(/\.?$/, ".")} The command may have run, so it was not sent again. The next command wakes the sandbox if it sleeps.`);
+    });
+    try {
+      return await attempt(true);
     } catch (error) {
       if (error instanceof ApiError && error.body.code === "cloudroom_sandbox_only") {
         throw new ApiError(409, "cloudroom_vm_run", "Pass --thread <id> to pick which Cloud thread's sandbox runs this.");
@@ -556,14 +610,26 @@ export class CloudRuntime implements SyncHost {
 
   /** Runs a read-only Git script in a cloud thread's checkout. Never wakes the sandbox: a sleeping one throws SandboxAsleep. */
   async runInCheckout(threadId: string, script: string, stdin?: Buffer, signal?: AbortSignal): Promise<Buffer> {
+    return this.runReadOnly(threadId, script, true, stdin, signal);
+  }
+
+  /** Like runInCheckout, but it needs no workspace storage: it runs in the checkout when its path is already known, else
+   *  in the home folder, so a harness's MCP status still answers while the checkout is unavailable. */
+  async runInSandbox(threadId: string, script: string, signal?: AbortSignal): Promise<Buffer> {
+    return this.runReadOnly(threadId, script, false, undefined, signal);
+  }
+
+  private async runReadOnly(threadId: string, script: string, inCheckout: boolean, stdin?: Buffer, signal?: AbortSignal): Promise<Buffer> {
     const saved = binding(this.host.db, threadId);
-    if (!saved?.sessionId) throw new CloudGitError("The cloud thread has not started yet.", null);
+    if (!saved?.sessionId) throw new CloudThreadUnstarted();
     const client = await this.client(saved, false);
-    const path = savedWorkspacePath(saved.lastWorkspace) ?? (await client.sessionWorkspace(saved.sessionId, signal)).path;
+    const known = savedWorkspacePath(saved.lastWorkspace);
+    const path = inCheckout ? known ?? (await client.sessionWorkspace(saved.sessionId, signal)).path : null;
+    const cd = !inCheckout && known ? `cd '${known.replaceAll("'", "'\\''")}' 2>/dev/null || cd ~\n` : "";
     // A start mark skips anything the login shell prints before the script runs.
     const limit = AbortSignal.timeout(CHECKOUT_READ_TIMEOUT_MS);
     const result = await client.runOnVm(
-      { command: `printf '\\035'\n${script}`, cwd: path, stdin: stdin?.toString("hex") ?? "" },
+      { command: `printf '\\035'\n${cd}${script}`, ...(path ? { cwd: path } : {}), stdin: stdin?.toString("hex") ?? "" },
       signal ? AbortSignal.any([signal, limit]) : limit,
     );
     if (result.code !== 0 || result.truncated) {

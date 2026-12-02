@@ -172,12 +172,17 @@ export function getLastThreadOutput(
   turnId?: string,
   includeEmpty = false,
 ): string | null {
-  const row = getLatestThreadOutputEventRow(db, {
-    threadId,
-    includeEmpty,
-    ...(turnId === undefined ? {} : { turnId }),
-  });
+  return threadOutputText(
+    getLatestThreadOutputEventRow(db, {
+      threadId,
+      includeEmpty,
+      ...(turnId === undefined ? {} : { turnId }),
+    }),
+  );
+}
 
+/** The text of a row `getLatestThreadOutputEventRow` returned. */
+export function threadOutputText(row: StoredEventRow | null): string | null {
   if (!row) return null;
 
   const eventRow = parseStoredEventRow(row);
@@ -217,7 +222,7 @@ export function getTurnErrorText(
     .join(": ");
 }
 
-/** An open turn's silence warning (#977) or provider retry (#1853), while nothing has followed it. */
+/** A turn's start (#3202) or silence (#977) warning, or a provider retry (#1853), while nothing has followed it. */
 export function getOpenTurnWarning(
   db: DbConnection,
   threadId: string,
@@ -238,8 +243,12 @@ export function getOpenTurnWarning(
     );
     return `The provider is retrying: ${retry}`;
   }
+  // A Cloud thread keeps Codex's retries as Reconnecting rows (#2676).
+  if (event.type === "system/error" && event.data.code === "provider_reconnect")
+    return `The provider is retrying: ${[event.data.message, event.data.detail].filter(Boolean).join(": ")}`;
   return event.type === "system/error" &&
-    event.data.code === "provider_turn_silent"
+    (event.data.code === "provider_turn_silent" ||
+      event.data.code === "provider_turn_start_timeout")
     ? event.data.message
     : null;
 }

@@ -26,9 +26,9 @@ import {
   withoutBridgeRuntimeEnv,
   type BridgeToolCallRequest,
   experimental_defineProviderBridge,
-} from "@get-bb/plugin-sdk/provider-bridge";
+} from "@cloudroom/plugin-sdk/provider-bridge";
 import { randomUUID } from "node:crypto";
-import { checkCommand } from "@get-bb/plugin-sdk/internal/command-guard";
+import { checkCommand } from "@cloudroom/plugin-sdk/internal/command-guard";
 import { join as joinPath } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import {
@@ -88,6 +88,7 @@ import {
   buildMutableFlagSettings,
   buildPermissionSessionOptions,
   claudeSettingsAllowTrustd,
+  claudeTempDir,
   buildSessionOptions,
   buildWorkspaceWriteDenialMessage,
   toSdkEffort,
@@ -378,8 +379,6 @@ const TURN_INTERRUPT_TIMEOUT_MS = 2_000;
 /** Same text as `UNDELIVERED_MESSAGE_WARNING` in @cloudroom/domain (the bridge test checks). */
 const UNDELIVERED_MESSAGE_WARNING =
   "May not have been delivered: the agent stopped before reading it";
-/** How long a new turn waits on its MCP check before Claude gets the prompt. */
-const MCP_CHECK_WAIT_MS = 10_000;
 const THREAD_STOPPED_MESSAGE =
   "Thread stopped while awaiting permission approval";
 const CLAUDE_CHROME_SETTING_RESTART_REASON = "Claude in Chrome setting changed";
@@ -618,8 +617,17 @@ function sendEndedTasks(threadId: string, threadSession: ThreadSession): void {
   );
 }
 
-/** Stops this thread's earlier Claudes again until each stop is confirmed. */
-async function retryUnconfirmedSessionStops(threadId: string): Promise<void> {
+/**
+ * Stops this thread's earlier Claudes again until each stop is confirmed.
+ * Before a turn, tools an earlier Claude left behind (a dev server) don't
+ * block it once that Claude is seen to have exited: they can run for hours,
+ * and a restart would forget them anyway. They stay held, so later stops still
+ * retry, but the new Claude can't see their tasks, so those end now (#3108).
+ */
+async function retryUnconfirmedSessionStops(
+  threadId: string,
+  beforeTurn = false,
+): Promise<void> {
   const sessions = unconfirmedSessionStops.get(threadId);
   if (!sessions) return;
   const results = await Promise.allSettled(
@@ -638,6 +646,11 @@ async function retryUnconfirmedSessionStops(threadId: string): Promise<void> {
     throw new Error(
       "An earlier Claude process for this thread is still running, and Cloudroom is stopping it. Try again in a moment.",
     );
+  }
+  if (beforeTurn && [...sessions].every((held) => held.session.claudeExited())) {
+    // Before the next Claude's reset, so each task closes its own item.
+    for (const held of sessions) sendEndedTasks(threadId, held);
+    return;
   }
   const message =
     failure.reason instanceof Error
@@ -1516,7 +1529,7 @@ async function resumeMissingResidentSession(
 ): Promise<ThreadSession | undefined> {
   const providerThreadId = attachment.providerThreadId;
   if (!providerThreadId) return undefined;
-  await retryUnconfirmedSessionStops(threadId);
+  await retryUnconfirmedSessionStops(threadId, true);
   if (threadAttachments.get(threadId) !== attachment || attachment.closing) {
     return undefined;
   }
@@ -1666,6 +1679,16 @@ function createOnSdkMessage(
             ]),
         });
       }
+      if (message.type === "result" && !threadSession.closing) {
+        // Retry failed/needs-auth MCP servers while Claude is idle between turns,
+        // never on the critical path of turn/start.
+        void threadSession.session.reconnectMcpServers().catch((error) => {
+          if (threadSession.closing || threadSession.streamEnded) return;
+          logBridgeError(
+            `Failed to check MCP servers: ${error instanceof Error ? error.message : String(error)}`,
+          );
+        });
+      }
     }
     const recoveryKind = getAssistantMessageRecoveryKind(message);
     if (recoveryKind !== null) {
@@ -1783,6 +1806,8 @@ function buildSessionEnv(
   // Claude can swap WebFetch for a `web-fetch` subagent, which the disabled-
   // subagents hook denies; keep the direct WebFetch tool instead (#1489).
   if (!providerSubagentsEnabled) sessionEnv.CLAUDE_CODE_WEB_FETCH_AGENT ??= "0";
+  const tempDir = claudeTempDir(sessionEnv);
+  if (tempDir) sessionEnv.CLAUDE_CODE_TMPDIR = tempDir;
   delete sessionEnv.CLAUDE_AGENT_SDK_CLIENT_APP;
   return withoutBlankAccountEnv(sessionEnv);
 }
@@ -2154,6 +2179,8 @@ function restoreApprovedPlanPermissionMode(threadSession: ThreadSession): void {
   void threadSession.session
     .setPermissionMode(threadSession.attachment.approvedPlanPermissionMode)
     .catch((error: unknown) => {
+      // Claude stayed out of bypass: stop waiving its removal checks.
+      threadSession.bypassDisabledByClaude = true;
       logBridgeError(
         `Failed to leave Plan mode: ${error instanceof Error ? error.message : String(error)}`,
       );
@@ -2173,21 +2200,30 @@ function describeUnsandboxedAsk(reason: string | undefined): string {
 // bash/zsh parser false positives like `declare -A`). Intentionally excludes
 // "A permission rule denies a command in this shell -c script" and non-removal
 // policy locks such as disableBypassPermissionsMode or outsideReadsBlocked.
-const CLAUDE_BYPASS_WAIVABLE_REMOVAL_CHECK_PATTERNS = [
+// claude-live.test.ts runs the latest real Claude nightly to catch rewording.
+export const CLAUDE_BYPASS_WAIVABLE_REMOVAL_CHECK_PATTERNS = [
   /^Claude Code can't be sure it read this command the way the shell will, so it can't rule out a dangerous removal\b/i,
   /^Dangerous rm(?:dir)? operation\b/i,
   /^This shell -c script runs rm and could not be checked\b/i,
 ];
 
-function isClaudeBypassWaivableRemovalCheck(args: {
+export function isClaudeBypassWaivableRemovalCheck(args: {
   toolName: string;
   decisionReason: string | undefined;
   matchedAskRule: unknown;
+  blockedPath: string | undefined;
 }): boolean {
   if (args.toolName !== "Bash" && args.toolName !== "PowerShell") {
     return false;
   }
-  if (args.matchedAskRule !== undefined || args.decisionReason === undefined) {
+  // A blocked path, or Claude's read-block note appended to the reason, means
+  // a second, non-removal lock rides on this ask.
+  if (
+    args.matchedAskRule !== undefined ||
+    args.blockedPath !== undefined ||
+    args.decisionReason === undefined ||
+    args.decisionReason.includes("blockReadsOutsideWorkingDirectories")
+  ) {
     return false;
   }
   const reason = args.decisionReason.trim();
@@ -2333,6 +2369,7 @@ function createCanUseTool(threadIdRef: ThreadIdRef): CanUseTool {
         toolName,
         decisionReason: options.decisionReason,
         matchedAskRule: options.matchedAskRule,
+        blockedPath: options.blockedPath,
       })
     ) {
       return {
@@ -2523,12 +2560,15 @@ function attachThreadSession(
   sessionOptions.canUseTool = createCanUseTool(threadIdRef);
   sessionOptions.onElicitation = createOnElicitation(threadIdRef);
   if (params.dynamicTools && params.dynamicTools.length > 0) {
-    const mcpServer = buildBridgeMcpServer(
-      params.dynamicTools,
-      createForwardToolCall(() => threadIdRef.current),
-    );
-    sessionOptions.mcpServers = { [ROOM_BRIDGE_MCP_SERVER_NAME]: mcpServer };
-    sessionOptions.allowedTools = getAllowedToolNames(params.dynamicTools);
+    const dynamicTools = params.dynamicTools;
+    const forwardToolCall = createForwardToolCall(() => threadIdRef.current);
+    sessionOptions.mcpServers = () => ({
+      [ROOM_BRIDGE_MCP_SERVER_NAME]: buildBridgeMcpServer(
+        dynamicTools,
+        forwardToolCall,
+      ),
+    });
+    sessionOptions.allowedTools = getAllowedToolNames(dynamicTools);
   }
 
   const attachment = createThreadAttachment({
@@ -2620,7 +2660,7 @@ async function handleThreadResume(
   }
 
   if (unconfirmedSessionStops.has(threadId)) {
-    await retryUnconfirmedSessionStops(threadId);
+    await retryUnconfirmedSessionStops(threadId, true);
     // Another request may have attached this thread while this one waited.
     if (threadAttachments.has(threadId)) return handleThreadResume(id, params);
   }
@@ -2749,21 +2789,6 @@ async function runTurnInput(
     );
     if (stopped) return text;
     await enterPlanModeIfRequested(threadSession, params);
-    if (intent === "new-turn") {
-      // Best effort. Claude still starting, or stuck, must not hold the turn
-      // past the host's wait for turn/start (#1574).
-      let timer: ReturnType<typeof setTimeout> | undefined;
-      await Promise.race([
-        threadSession.session.reconnectMcpServers().catch((error) => {
-          logBridgeError(
-            `Failed to check MCP servers: ${error instanceof Error ? error.message : String(error)}`,
-          );
-        }),
-        new Promise((resolve) => {
-          timer = setTimeout(resolve, MCP_CHECK_WAIT_MS);
-        }),
-      ]).finally(() => clearTimeout(timer));
-    }
     return text;
   });
   threadSession.turnSetup = setup.then(

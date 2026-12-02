@@ -1,7 +1,7 @@
 import { ProviderIcon } from "@/components/plugin/ProviderIcon";
 import { Icon } from "@cloudroom/shared-ui/icon";
 import { useCallback, useMemo } from "react";
-import type { MarkdownProps, PluginSdkApp } from "@get-bb/plugin-sdk";
+import type { MarkdownProps, PluginSdkApp } from "@cloudroom/plugin-sdk";
 import { PluginDiff } from "@/components/plugin/PluginDiff";
 import { PluginBranchPicker } from "@/components/plugin/PluginBranchPicker";
 import {
@@ -39,6 +39,7 @@ import {
 } from "./plugin-sdk-hooks";
 import {
   useSidebarThreadActions,
+  useSidebarThreadIds,
   useSidebarThreadPullRequest,
   useSidebarThreads,
 } from "./plugin-sidebar-hooks";
@@ -52,7 +53,9 @@ export const pluginSdkAppImplementation = installDeprecatedAliases(
     definePluginApp,
     experimental_Icon: Icon,
     experimental_ProviderIcon: ProviderIcon,
+    useRoomContext,
     useBbContext: useRoomContext,
+    useRoomNavigate,
     useBbNavigate: useRoomNavigate,
     experimental_useAppPanel,
     experimental_useFixedTabTarget,
@@ -75,6 +78,7 @@ export const pluginSdkAppImplementation = installDeprecatedAliases(
     experimental_SourceCode: PluginSourceCode,
     experimental_Diff: PluginDiff,
     experimental_useSidebarThreads: useSidebarThreads,
+    experimental_useSidebarThreadIds: useSidebarThreadIds,
     experimental_useSidebarThreadActions: useSidebarThreadActions,
     experimental_useSidebarThreadPullRequest: useSidebarThreadPullRequest,
     experimental_useSidebarThreadSplit: useSidebarThreadSplit,

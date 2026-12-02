@@ -8,6 +8,7 @@ export interface BundledPluginDefinition {
   autoInstall: boolean;
   defaultEnabled: boolean;
   alwaysEnabled?: boolean;
+  official?: boolean;
   refuseMachineCli?: boolean;
   refuseMachineCliSubcommands?: readonly string[];
   relayRefusedRpcs?: Readonly<Record<string, "machine" | "all">>;
@@ -25,6 +26,8 @@ interface ResolveBuiltinPluginRootPathArgs {
 
 export const BUILTIN_PLUGINS_DIRECTORY_NAME = "builtin-plugins";
 
+export const ALWAYS_ENABLED_PLUGIN_ERROR = "This built-in plugin is always on.";
+
 const REPO_PLUGINS_DIRECTORY_NAME = "plugins";
 
 /**
@@ -33,24 +36,34 @@ const REPO_PLUGINS_DIRECTORY_NAME = "plugins";
  */
 export const RENAMED_BUILTIN_PLUGINS = [
   // No BB naming in the app (ADR 20261111-160828).
-  { from: "bb-guide", to: "cloudroom-guide", settingKeys: { bbCli: "roomCli" } },
+  {
+    from: "bb-guide",
+    to: "cloudroom-guide",
+    settingKeys: { bbCli: "roomCli" },
+  },
 ];
 
-// Computer use has no Windows driver, so Windows hides it (docs/scopes/windows.md).
-export const WINDOWS_HIDDEN_PLUGIN_NAMES: readonly string[] =
-  process.platform === "win32" ? ["computer-use"] : [];
+// Windows now ships computer-use for background browser control (desktop Cua stays off on win32).
+export const WINDOWS_HIDDEN_PLUGIN_NAMES: readonly string[] = [];
 
 const builtinDefinitions: Omit<BundledPluginDefinition, "autoInstall">[] = [
   {
     name: "cloudroom-guide",
     pluginId: "cloudroom-guide",
     defaultEnabled: true,
+    alwaysEnabled: true,
   },
   {
     name: "accounts",
     pluginId: "accounts",
     defaultEnabled: true,
     alwaysEnabled: true,
+  },
+  {
+    name: "backup-login",
+    pluginId: "backup-login",
+    defaultEnabled: false,
+    official: false,
   },
   {
     name: "ask-user-question",
@@ -61,11 +74,13 @@ const builtinDefinitions: Omit<BundledPluginDefinition, "autoInstall">[] = [
     name: "automations",
     pluginId: "automations",
     defaultEnabled: true,
+    alwaysEnabled: true,
   },
   {
     name: "connect",
     pluginId: "connect",
     defaultEnabled: true,
+    alwaysEnabled: true,
     refuseMachineCliSubcommands: ["sign-out-phones"],
     relayRefusedRpcs: {
       relayCredential: "all",
@@ -86,26 +101,25 @@ const builtinDefinitions: Omit<BundledPluginDefinition, "autoInstall">[] = [
     name: "environment-project-checkout",
     pluginId: "environment-project-checkout",
     defaultEnabled: true,
+    alwaysEnabled: true,
   },
   {
     name: "environment-git-worktree",
     pluginId: "environment-git-worktree",
     defaultEnabled: true,
+    alwaysEnabled: true,
   },
   {
     name: "environment-personal-workspace",
     pluginId: "environment-personal-workspace",
     defaultEnabled: true,
+    alwaysEnabled: true,
   },
   {
     name: "custom-instructions",
     pluginId: "custom-instructions",
     defaultEnabled: true,
-  },
-  {
-    name: "plugin-api-tester",
-    pluginId: "plugin-api-tester",
-    defaultEnabled: false,
+    alwaysEnabled: true,
   },
   // RepoSync (docs/scopes/repo-sync.md): off until the user turns it on.
   {
@@ -117,26 +131,31 @@ const builtinDefinitions: Omit<BundledPluginDefinition, "autoInstall">[] = [
     name: "inline-vis",
     pluginId: "inline-vis",
     defaultEnabled: true,
+    alwaysEnabled: true,
   },
   {
     name: "monaco-editor",
     pluginId: "monaco-editor",
     defaultEnabled: true,
+    alwaysEnabled: true,
   },
   {
     name: "pdf-preview",
     pluginId: "pdf-preview",
     defaultEnabled: true,
+    alwaysEnabled: true,
   },
   {
     name: "provider-codex",
     pluginId: "provider-codex",
     defaultEnabled: true,
+    alwaysEnabled: true,
   },
   {
     name: "provider-claude-code",
     pluginId: "provider-claude-code",
     defaultEnabled: true,
+    alwaysEnabled: true,
   },
   {
     name: "provider-pi",
@@ -153,6 +172,7 @@ const builtinDefinitions: Omit<BundledPluginDefinition, "autoInstall">[] = [
     name: "provider-usage",
     pluginId: "provider-usage",
     defaultEnabled: true,
+    alwaysEnabled: true,
   },
   {
     name: "organization",
@@ -179,21 +199,26 @@ const builtinDefinitions: Omit<BundledPluginDefinition, "autoInstall">[] = [
     name: "provider-acp",
     pluginId: "provider-acp",
     defaultEnabled: true,
+    alwaysEnabled: true,
   },
   {
     name: "computer-use",
     pluginId: "computer-use",
     defaultEnabled: true,
+    alwaysEnabled: true,
   },
   {
     name: "gpu",
     pluginId: "gpu",
     defaultEnabled: true,
+    alwaysEnabled: true,
+    refuseMachineCliSubcommands: ["push", "pull"],
   },
   {
     name: "keep-awake",
     pluginId: "keep-awake",
     defaultEnabled: true,
+    alwaysEnabled: true,
   },
   {
     name: "machine-ssh",
@@ -201,34 +226,40 @@ const builtinDefinitions: Omit<BundledPluginDefinition, "autoInstall">[] = [
     defaultEnabled: true,
   },
   {
-    name: "plugin-api-docs",
-    pluginId: "plugin-api-docs",
-    defaultEnabled: false,
-  },
-  {
     name: "provider-retry",
     pluginId: "provider-retry",
     defaultEnabled: true,
+    alwaysEnabled: true,
+  },
+  {
+    name: "auto-compact",
+    pluginId: "auto-compact",
+    defaultEnabled: true,
+    alwaysEnabled: true,
   },
   {
     name: "internet-watch",
     pluginId: "internet-watch",
     defaultEnabled: true,
+    alwaysEnabled: true,
   },
   {
     name: "push-notifications",
     pluginId: "push-notifications",
     defaultEnabled: true,
+    alwaysEnabled: true,
   },
   {
     name: "secrets",
     pluginId: "secrets",
     defaultEnabled: true,
+    alwaysEnabled: true,
   },
   {
     name: "drafts",
     pluginId: "drafts",
     defaultEnabled: true,
+    alwaysEnabled: true,
   },
   {
     name: "snippets",
@@ -241,11 +272,13 @@ const builtinDefinitions: Omit<BundledPluginDefinition, "autoInstall">[] = [
     name: "scheduled-send",
     pluginId: "scheduled-send",
     defaultEnabled: true,
+    alwaysEnabled: true,
   },
   {
     name: "side-chat",
     pluginId: "side-chat",
     defaultEnabled: true,
+    alwaysEnabled: true,
   },
   {
     name: "workflows",
@@ -257,6 +290,16 @@ const builtinDefinitions: Omit<BundledPluginDefinition, "autoInstall">[] = [
     name: "director",
     pluginId: "director",
     defaultEnabled: false,
+    // Another computer can't steer this one's Director; the phone can (a session, not a machine).
+    relayRefusedRpcs: {
+      save: "machine",
+      open: "machine",
+      pingNow: "machine",
+      fresh: "machine",
+      forget: "machine",
+      skip: "machine",
+    },
+    refuseMachineCli: true,
   },
 ];
 
@@ -293,6 +336,12 @@ export const BUNDLED_PLUGINS: readonly BundledPluginDefinition[] = [
   ...OFFICIAL_PLUGINS,
 ];
 
+export const OFFICIAL_BUILTIN_PLUGINS: readonly BundledPluginDefinition[] =
+  BUILTIN_PLUGINS.filter((plugin) => plugin.official !== false);
+
+export const OFFICIAL_BUNDLED_PLUGINS: readonly BundledPluginDefinition[] =
+  BUNDLED_PLUGINS.filter((plugin) => plugin.official !== false);
+
 /**
  * Bundled plugins the app used to ship. On start, an installed copy is marked
  * removed, so nothing loads or lists it. Its settings and data stay on disk.
@@ -307,6 +356,8 @@ export const RETIRED_BUNDLED_PLUGIN_NAMES: ReadonlySet<string> = new Set([
   "docs",
   "environment-modal-sandbox",
   "memory",
+  "plugin-api-docs",
+  "plugin-api-tester",
 ]);
 
 const builtinPluginsModuleDir = path.dirname(fileURLToPath(import.meta.url));

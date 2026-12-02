@@ -5,7 +5,7 @@ import {
   cloudFilesExist,
 } from "../../services/cloudroom/teleport-local.js";
 import { extractThreadContextWindowUsage } from "@cloudroom/thread-view";
-import mimeTypes from "mime-types";
+import { lookupMimeType } from "@cloudroom/config/mime-types";
 import { clearTimelineOrderingContextCache } from "../../services/threads/timeline-context-order.js";
 import path from "node:path";
 import {
@@ -99,7 +99,10 @@ import {
   getTurnErrorText,
   listThreadEventRows,
 } from "../../services/threads/thread-data.js";
-import { listThreadPromptHistory } from "../../services/prompt-history.js";
+import {
+  listCloudThreadPromptHistory,
+  listThreadPromptHistory,
+} from "../../services/prompt-history.js";
 import { tryResolveExistingThreadExecutionPlan } from "../../services/threads/thread-execution-plan.js";
 import {
   parseBoundedPositiveOptionalInteger,
@@ -610,8 +613,11 @@ export function registerThreadDataRoutes(app: Hono, deps: AppDeps): void {
       thread.status === "active"
         ? getUnfinishedAgentMessageText(deps.db, thread.id)
         : null;
+    // A busy thread's newest message may be progress, not a final answer (#3025).
+    const outputInProgress = thread.status !== "idle" && thread.status !== "error";
     return context.json({
       output: getLastThreadOutput(deps.db, thread.id),
+      ...(outputInProgress ? { outputInProgress } : {}),
       ...(partialOutput === null ? {} : { partialOutput }),
       // `thread show` reports why a thread failed (feedback #571, #390), or
       // that an active one may be stalled (#977) or is retrying (#1853).
@@ -640,13 +646,23 @@ export function registerThreadDataRoutes(app: Hono, deps: AppDeps): void {
 
   get(routes.promptHistory, (context, query) => {
     const threadId = context.req.param("id");
-    requirePublicThread(deps.db, threadId);
+    const thread = requirePublicThread(deps.db, threadId);
     const limit = parseBoundedPositiveOptionalInteger({
       defaultValue: PROMPT_HISTORY_ENTRY_LIMIT,
       max: PROMPT_HISTORY_ENTRY_LIMIT,
       name: "limit",
       value: query.limit,
     });
+
+    if (isCloudThread(thread)) {
+      return context.json(
+        listCloudThreadPromptHistory(deps, {
+          threadId,
+          limit,
+          queuedMessages: cloudroom(deps).queue(threadId),
+        }),
+      );
+    }
 
     return context.json(
       listThreadPromptHistory(deps, {
@@ -914,7 +930,7 @@ export function registerThreadDataRoutes(app: Hono, deps: AppDeps): void {
           headers: setUntrustedFileHeaders(
             new Headers({
               "content-type":
-                mimeTypes.lookup(query.path) || "application/octet-stream",
+                lookupMimeType(query.path) || "application/octet-stream",
             }),
           ),
         },

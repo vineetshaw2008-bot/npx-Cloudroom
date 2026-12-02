@@ -21,7 +21,7 @@ import {
   type ProviderRawEvent,
   experimental_COMPACTION_PRESENTATION as COMPACTION_PRESENTATION,
   experimental_planStepsPresentation as planStepsPresentation,
-} from "@get-bb/plugin-sdk/provider-bridge";
+} from "@cloudroom/plugin-sdk/provider-bridge";
 import {
   claudeApiRetryMessageSchema,
   claudeAssistantMessageSchema,
@@ -69,10 +69,12 @@ import {
   extractClaudeResultTokenUsage,
   extractStreamTextDelta,
   extractStreamThinkingDelta,
+  extractStreamThinkingStart,
   extractThinkingBlocks,
   extractToolResults,
   extractToolUses,
   getNestedParentToolUseId,
+  inferClaudeContextWindowFromUsage,
   resolveClaudeModelContextWindowHint,
 } from "./sdk-extraction.js";
 import { claudeCodeVisibilityMetadata } from "./visibility.js";
@@ -388,11 +390,13 @@ interface ClaudeThreadDialectState {
     | undefined;
   armedHardRateLimitRejection: { detail: string; segment: number } | undefined;
   assistantError: ClaudeAssistantMessageError | undefined;
+  selectedModel: string | null;
   selectedModelContextWindow: number | null;
   suppressUnacceptedTurnStart: boolean;
   /** This turn showed reply text, so a hook stop after it is not a silent turn (#1036). */
   turnReplied: boolean;
   openCompaction: { segment: number } | undefined;
+  openThinkingChannels: Set<string>;
   startedTools: Map<string, ClaudeClassifiedTool>;
   tasksById: ClaudeTaskMap;
   taskPlan: ClaudeTaskPlanState;
@@ -407,10 +411,12 @@ function createThreadState(): ClaudeThreadDialectState {
     lastModelFallback: undefined,
     armedHardRateLimitRejection: undefined,
     assistantError: undefined,
+    selectedModel: null,
     selectedModelContextWindow: null,
     suppressUnacceptedTurnStart: false,
     turnReplied: false,
     openCompaction: undefined,
+    openThinkingChannels: new Set(),
     startedTools: new Map(),
     tasksById: new Map(),
     taskPlan: new Map(),
@@ -457,6 +463,7 @@ export function createClaudeDeltaTranslator(
     state.latestRequestContextTokens = undefined;
     state.latestProviderCheckpointId = undefined;
     state.armedHardRateLimitRejection = undefined;
+    state.openThinkingChannels.clear();
     state.startedTools.clear();
   }
 
@@ -464,6 +471,7 @@ export function createClaudeDeltaTranslator(
     state.mirror.turnOpen = false;
     state.armedHardRateLimitRejection = undefined;
     state.assistantError = undefined;
+    state.openThinkingChannels.clear();
     state.startedTools.clear();
   }
 
@@ -844,25 +852,58 @@ export function createClaudeDeltaTranslator(
       const requestContextTokens = extractClaudeRequestContextTokens(message);
       if (requestContextTokens !== null) {
         state.latestRequestContextTokens = requestContextTokens;
+        const modelContextWindow = inferClaudeContextWindowFromUsage(
+          state.selectedModelContextWindow,
+          requestContextTokens,
+        );
+        if (modelContextWindow !== null) {
+          state.selectedModelContextWindow = modelContextWindow;
+        }
         deltas.push({
           kind: "contextWindow",
           used: requestContextTokens,
-          size: state.selectedModelContextWindow,
+          size: modelContextWindow,
           estimated: true,
           attach: "open",
         });
       }
     }
 
+    const scopePrefix = `${parentToolCallId ?? ""}\0`;
+    const closedThinkingChannels = new Set<string>();
     for (const thinkingBlock of extractThinkingBlocks(message)) {
+      const channel = thinkingStreamChannel(thinkingBlock.contentIndex);
+      const key = `${scopePrefix}${channel}`;
+      closedThinkingChannels.add(key);
+      state.openThinkingChannels.delete(key);
       deltas.push({
         kind: "item.textClose",
         key: {
-          channel: thinkingStreamChannel(thinkingBlock.contentIndex),
+          channel,
           ...parentRefField,
         },
         channel: "reasoningText",
         text: thinkingBlock.text,
+      });
+    }
+    // Close any thinking block opened on content_block_start whose summary stayed empty/redacted.
+    for (const openKey of [...state.openThinkingChannels]) {
+      if (
+        !openKey.startsWith(scopePrefix) ||
+        closedThinkingChannels.has(openKey)
+      ) {
+        continue;
+      }
+      state.openThinkingChannels.delete(openKey);
+      const channel = openKey.slice(scopePrefix.length);
+      deltas.push({
+        kind: "item.close",
+        key: {
+          channel,
+          ...parentRefField,
+        },
+        status: "completed",
+        item: { type: "reasoning", summary: [], content: [] },
       });
     }
 
@@ -926,9 +967,30 @@ export function createClaudeDeltaTranslator(
       : {};
     const deltas: ThreadDelta[] = [];
 
+    const reasoningStart = extractStreamThinkingStart(message);
+    let openedThinkingKey: string | undefined;
+    if (reasoningStart) {
+      const channel = thinkingStreamChannel(reasoningStart.contentIndex);
+      const key = `${parentToolCallId ?? ""}\0${channel}`;
+      if (!state.openThinkingChannels.has(key)) {
+        openedThinkingKey = key;
+        deltas.push({ kind: "turn.open" });
+        deltas.push({
+          kind: "item.open",
+          key: {
+            channel,
+            ...parentRefField,
+          },
+          item: { type: "reasoning", summary: [], content: [] },
+        });
+      }
+    }
+
     const reasoningDelta = extractStreamThinkingDelta(message);
     if (reasoningDelta) {
-      deltas.push({ kind: "turn.open" });
+      if (!openedThinkingKey) {
+        deltas.push({ kind: "turn.open" });
+      }
       deltas.push({
         kind: "item.textDelta",
         key: {
@@ -951,7 +1013,12 @@ export function createClaudeDeltaTranslator(
       });
     }
 
-    return withMirror(state, deltas);
+    const translated = withMirror(state, deltas);
+    // Record after withMirror: mirrorOpenTurn clears openThinkingChannels on turn.open.
+    if (openedThinkingKey !== undefined) {
+      state.openThinkingChannels.add(openedThinkingKey);
+    }
+    return translated;
   }
 
   function translateUserMessage(
@@ -1045,6 +1112,7 @@ export function createClaudeDeltaTranslator(
       fallbackModelContextWindow: state.selectedModelContextWindow,
       latestRequestContextTokens: state.latestRequestContextTokens,
       message,
+      selectedModel: state.selectedModel,
     });
     if (
       contextWindowUsage !== undefined &&
@@ -1071,7 +1139,9 @@ export function createClaudeDeltaTranslator(
         kind: "usage",
         total: state.cumulativeTokens,
         last: tokenUsage.last,
-        modelContextWindow: tokenUsage.modelContextWindow,
+        modelContextWindow:
+          contextWindowUsage?.modelContextWindow ??
+          tokenUsage.modelContextWindow,
       });
     }
 
@@ -1366,7 +1436,9 @@ export function createClaudeDeltaTranslator(
     threadId: string,
     model: string,
   ): void {
-    stateFor({ threadId }).selectedModelContextWindow =
+    const state = stateFor({ threadId });
+    state.selectedModel = model;
+    state.selectedModelContextWindow =
       resolveClaudeModelContextWindowHint(model);
   }
 

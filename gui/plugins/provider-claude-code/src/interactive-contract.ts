@@ -4,7 +4,7 @@ import {
   type PendingInteractionGrantedPermissionProfile,
   type PendingInteractionGrantablePermissionProfile,
   type RuntimePermissionPolicy,
-} from "@get-bb/plugin-sdk/provider-bridge";
+} from "@cloudroom/plugin-sdk/provider-bridge";
 import { z } from "zod";
 
 export const CLAUDE_USER_QUESTION_TOOL_NAME = "AskUserQuestion";
@@ -140,8 +140,15 @@ function getSuggestedDirectories(
 export function toPendingInteractionPermissionProfile(
   args: ClaudePermissionRequestProfileArgs,
 ): PendingInteractionGrantablePermissionProfile {
+  // Allow for session sends back a tool-wide rule, so only a suggestion that is
+  // already tool-wide qualifies; a scoped one (Bash "ls:*") gets Allow once (#3014).
   const hasRuleSuggestion = (args.suggestions ?? []).some(
-    (suggestion) => suggestion.type === "addRules",
+    (suggestion) =>
+      suggestion.type === "addRules" &&
+      suggestion.rules.every(
+        (rule) =>
+          rule.toolName === args.toolName && rule.ruleContent === undefined,
+      ),
   );
   const directories = [
     ...getSuggestedDirectories(args.suggestions),
@@ -198,7 +205,8 @@ export interface ClaudePermissionRequestApprovalParams {
 
 const claudeUserQuestionOptionSchema = z.object({
   label: z.string().min(1),
-  description: z.string().min(1),
+  // A Claude Code mod's $.ui.ask sends every option with an empty description (#2687).
+  description: z.string(),
   preview: z.string().optional(),
 });
 

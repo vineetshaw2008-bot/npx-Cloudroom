@@ -4,11 +4,13 @@ the sidebar shows them as one progress grid under the lead,
 and each spawn and wait saves progress for the scan's progress card (room-cli loop scan-progress).
 
   readers.py spawn DIR PROVIDER MODEL  -> starts a reader per DIR/slices/slice-NN.txt, saving DIR/readers.json after each;
-                                          run it again after a failure to start only the missing readers
+                                          run it again after a failure to start only the missing readers. When Cloud
+                                          threads land on the user's own VPS, it starts only the first WAVE: wait starts
+                                          the rest
   readers.py wait DIR [--max 540]      -> blocks until every reader is done or --max seconds pass; restarts a failed,
                                           archived or never-started (pending 5 minutes) reader once; prints "done" (and
                                           writes DIR/lines.txt, without chat IDs that are not in a reader's slice) or
-                                          "running N/M"; a failed room-cli read is retried until --max, then it exits with the error
+                                          "running: N/M read, F failed, P not started yet"; a failed room-cli read is retried until --max, then it exits with the error
   readers.py archive DIR               -> archives every reader thread
 
 Other scans reuse it (the Cyber scan): SCAN_READER_PROMPT, SCAN_TITLE and SCAN_READER_REASONING, set on spawn, replace
@@ -19,10 +21,14 @@ import collections, glob, hashlib, json, os, re, shutil, subprocess, sys, time
 HERE = os.path.dirname(os.path.abspath(__file__))
 PROJECT = os.environ.get("ROOM_PROJECT_ID") or "proj_personal"
 WIN = sys.platform == "win32"
-CLI = (shutil.which("room-cli") if WIN else None) or "room-cli"
+CMD = os.environ.get("ROOM_CLI_CMD") or ""  # the app's own room-cli.cmd: it starts even when room-cli is not on PATH (#2810)
+CLI = ((CMD if os.path.isfile(CMD) else shutil.which("room-cli")) if WIN else None) or "room-cli"
 ID = re.compile(r"(?<![A-Za-z0-9-])([a-z]-[0-9a-f]{8})(?![A-Za-z0-9])(?:, *| +)?")  # a chat ID as extract.py writes it, plus the separator after it
 LEAD = re.compile(r"[\s#|*_`>\[(\d.)+-]*")  # markup before a chat line's own ID: headings, tables, lists, bold, code
+NOT_READ = re.compile(r"^[\s`*>-]*(error \| .*?)[\s`*]*$", re.I | re.M)  # the Cyber reader's clone-error row, on any line, fenced or not (#2710)
+CYBER_ROW = re.compile(r"^[\s`*>-]*(critical|high|medium|none) \| ", re.I | re.M)  # a Cyber reader's report row (cyber-scan/reader.md)
 PENDING = 300  # seconds a reader may wait to start; past it, it is restarted once, then failed (#2515)
+WAVE = 3  # readers started at once on the user's own VPS: 31 at once took one offline before its busy check saw them
 
 
 def cli(*args, check=False, timeout=None):
@@ -57,6 +63,41 @@ def save(d, state):
     os.replace(path + ".tmp", path)
 
 
+def on_vps():
+    """Whether new Cloud threads land on the user's own VPS (ADR 0319). Unknown counts as no, as before waves."""
+    try:
+        vps = room("cloud", "status").get("vps") or {}
+    except (subprocess.CalledProcessError, ValueError, AttributeError):
+        return False
+    return bool(vps.get("connected") and vps.get("useForCloud"))
+
+
+def missing(d, state):
+    """Slices with no reader yet: on a VPS, the ones wait has not started yet."""
+    names = [os.path.basename(p)[6:-4] for p in sorted(glob.glob(os.path.join(d, "slices", "slice-*.txt")))]
+    return [n for n in names if n not in state["readers"]]
+
+
+def starting(state, status):
+    """Whether a reader of the last wave is still starting. Once none is, the VPS's busy check sees their load, and it
+    sends the next wave to Cloud when the VPS is full. A reader stuck past PENDING never holds the rest back."""
+    return any(status.get(r["id"]) in ("pending", "starting") and time.time() - r.get("at", 0) < PENDING
+               for r in state["readers"].values() if "output" not in r)
+
+
+def start_all(d, state, names, status=None):
+    for n in names:
+        try:
+            got = start(d, state, n)
+        except subprocess.CalledProcessError as e:  # never print e: it holds the spawn command and its chat-containing prompt (#2376)
+            why = ((e.stderr or "").strip().splitlines() or [f"room-cli exited with status {e.returncode}"])[-1]
+            fix = "Cloud readers need Cloudroom sign-in: ask the user to sign in, then run" if "sign in" in why.lower() and "cloudroom" in why.lower() else "Run"
+            sys.exit(f"Reader {n} could not start: {why}\n{len(state['readers'])} reader threads created. {fix} the same command again: it starts only the missing readers.")
+        if status is not None:
+            status[state["readers"][n]["id"]] = got or "pending"
+        save(d, state)
+
+
 def report(d, state, stage):
     if not os.environ.get("ROOM_THREAD_ID"):
         return
@@ -70,7 +111,7 @@ def report(d, state, stage):
         for day, count in progress["slices"].get(n, {}).items():
             read[int(day)] += count
     data = {"stage": stage, "chats": progress["chats"], "days": progress["days"], "read": read,
-            "readers": len(state["readers"]), "readersDone": len(finished), "secrets": progress["secrets"]}
+            "readers": len(state["readers"]) + len(missing(d, state)), "readersDone": len(finished), "secrets": progress["secrets"]}
     cli("loop", "scan-progress", "--data=" + json.dumps(data))
 
 
@@ -89,25 +130,35 @@ def start(d, state, n):
                   "--model", state["model"], "--reasoning-level", state.get("reasoning") or "low", "--title", f"{state.get('title') or 'Workflow scan'} · reader {n}", *prompt_args)
     state["readers"][n] = {"id": thread["id"], "tries": tries, "at": time.time()}
     state["all"].append(thread["id"])
+    return thread.get("status")
+
+
+def max_readers():
+    """The scan's reader cap that the app saved on its thread (Free plans, #2645); None when uncapped or unknown."""
+    if not os.environ.get("ROOM_THREAD_ID"):
+        return None
+    try:
+        return json.loads(cli("loop", "scan-progress", "--data={}", "--json", check=True, timeout=60).stdout).get("maxReaders")
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired, ValueError, AttributeError):
+        return None
 
 
 def spawn(d, provider, model):
     started = os.path.exists(os.path.join(d, "readers.json"))
     state = load(d) if started else {"provider": provider, "model": model, "readers": {}, "all": [],
                                      "prompt": os.environ.get("SCAN_READER_PROMPT"), "title": os.environ.get("SCAN_TITLE"),
-                                     "reasoning": os.environ.get("SCAN_READER_REASONING")}
-    for path in sorted(glob.glob(os.path.join(d, "slices", "slice-*.txt"))):
-        n = os.path.basename(path)[6:-4]
-        if n not in state["readers"]:
-            try:
-                start(d, state, n)
-            except subprocess.CalledProcessError as e:  # never print e: it holds the spawn command and its chat-containing prompt (#2376)
-                why = ((e.stderr or "").strip().splitlines() or [f"room-cli exited with status {e.returncode}"])[-1]
-                fix = "Cloud readers need Cloudroom sign-in: ask the user to sign in, then run" if "sign in" in why.lower() and "cloudroom" in why.lower() else "Run"
-                sys.exit(f"Reader {n} could not start: {why}\n{len(state['readers'])} readers started. {fix} the same command again: it starts only the missing readers.")
-            save(d, state)
+                                     "reasoning": os.environ.get("SCAN_READER_REASONING"), "wave": on_vps()}
+    paths = sorted(glob.glob(os.path.join(d, "slices", "slice-*.txt")))
+    cap = max_readers()
+    if cap is not None and len(paths) > cap:  # the lead skipped --max-readers: start none rather than spend Free's threads
+        sys.exit(f"The Free plan allows {cap} readers here, not {len(paths)}. Run step 1 again with --max-readers {cap}, then spawn again.")
+    todo = missing(d, state)
+    start_all(d, state, todo[:WAVE] if state.get("wave") else todo)
     report(d, state, "reading")
-    print(f"{len(state['readers'])} readers started")
+    queued = len(missing(d, state))
+    # a created thread can still be pending, or fail before it runs: wait says which ones ran (#2675)
+    print(f"{len(state['readers'])} reader threads created" + (f"; wait starts the other {queued}, {WAVE} at a time, so the user's VPS keeps up" if queued else "")
+          + "; wait shows how many read, failed or have not started yet")
 
 
 def slice_ids(d, n):
@@ -157,34 +208,41 @@ def wait(d, limit=540):
         errors = []
         threads = read(errors, "thread", "list", "--project", PROJECT, "--include-hidden")
         status = {t["id"]: t["status"] for t in threads or []}
+        if threads is not None and time.time() < end and not starting(state, status):
+            start_all(d, state, missing(d, state)[:WAVE], status)  # the next wave on a VPS; nothing is missing on Cloud
         for n, r in list(state["readers"].items()):
-            if errors or time.time() > end:  # a stalled app makes every read wait out its 45 s timeout: end the pass
+            if errors:  # a stalled app makes every read wait out its 45 s timeout: end the pass
                 break
             now = status.get(r["id"], "error")
             stuck = now == "pending" and time.time() - r.setdefault("at", time.time()) > PENDING  # never started
             if "output" in r or now not in ("idle", "error") and not stuck:
                 continue
+            if time.time() > end and (now == "idle" or r["tries"] < 2):  # past --max: skip reads and restarts, still record a failed last try (#2675)
+                continue
             got = read(errors, "thread", "output", r["id"]) if now == "idle" else {}
             if got is None:
                 continue
             output = (got.get("output") or "").strip()
-            if " | " in output:
+            error = NOT_READ.search(output)
+            if " | " in output and not error:  # a clone error is a failed reader, never a read (#2710)
                 r["output"], r["invented"] = drop_invented(output, slice_ids(d, n))
+                r["ok"] = now == "idle" and bool(CYBER_ROW.search(output))  # it finished and reported its repo; never a clone error (#3144)
                 continue
             if r["tries"] < 2:
                 cli("thread", "archive", r["id"])
                 try:
-                    start(d, state, n)
+                    status[state["readers"][n]["id"]] = start(d, state, n) or "pending"  # the replacement counts as not started (#2675)
                     continue
                 except (subprocess.CalledProcessError, ValueError):  # Cloud unreachable; never print e: it holds the prompt (#2376)
                     stuck = True
             # the last try: an answer with no line (a usage limit message) is a failed reader (#2515)
-            r["output"], r["stuck"], r["last"] = "", stuck, output.splitlines()[-1] if output else ""
+            r["output"], r["stuck"], r["last"] = "", stuck, error[1] if error else output.splitlines()[-1] if output else ""
         save(d, state)
-        done = sum("output" in r for r in state["readers"].values())
+        done, queued = sum("output" in r for r in state["readers"].values()), len(missing(d, state))
+        finished = done == len(state["readers"]) and not queued
         if not errors:  # its own retries would add ~50 s to a stalled pass
-            report(d, state, "patterns" if done == len(state["readers"]) else "reading")
-        if done == len(state["readers"]):
+            report(d, state, "patterns" if finished else "reading")
+        if finished:
             with open(os.path.join(d, "lines.txt"), "w", encoding="utf-8") as f:  # other scans list a failed reader's repo, never as clean
                 f.write("\n\n".join(heading(d, state, n) + (r["output"] or "not checked: " + (r.get("last") or ("never started" if r.get("stuck") else "no output")))
                                     for n, r in state["readers"].items() if r["output"] or state.get("title")))
@@ -199,7 +257,10 @@ def wait(d, limit=540):
                 print(f"{last[0][1]} of {len(state['readers'])} readers answered only: {last[0][0]}")
             return
         if time.time() + 20 > end:  # the next pass would start past --max
-            running = f"running {done}/{len(state['readers'])}"
+            readers = state["readers"].values()  # a reader that failed before starting counts as failed, never as read (#2675)
+            ok, pending = sum(bool(r.get("output")) for r in readers), sum("output" not in r and status.get(r["id"]) == "pending" for r in readers)
+            running = (f"running: {ok}/{len(readers) + queued} read, {done - ok} failed" + (f", {pending} not started yet" if threads is not None else "")
+                       + (f", {queued} waiting for the VPS" if queued else ""))
             if errors:
                 sys.exit(f"{running}. room-cli could not read the readers ({errors[-1]}). They keep working: run wait again.")
             return print(running)

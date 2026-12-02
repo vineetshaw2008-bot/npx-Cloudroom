@@ -98,7 +98,7 @@ npm config set allow-scripts=better-sqlite3,node-pty,@parcel/watcher --location=
 
 ## Documentation
 
-- [Package README](gui/packages/bb-app/npx/README.md) — package details, CLI options, and troubleshooting.
+- [Package README](gui/packages/room-runtime/npx/README.md) — package details, CLI options, and troubleshooting.
 - [Release channels guide](docs/03-release-channels.md) — channel definitions, dist-tags, and publish workflows.
 - [0.1.0 Release notes](docs/releases/0.1.0.md) — release summary, verification, and artifact hashes.
 - [Upstream Cloudroom repository](https://github.com/davidondrej/cloudroom) — upstream source code and documentation.

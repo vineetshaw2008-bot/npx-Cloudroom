@@ -16,13 +16,13 @@ import {
   type PendingInteraction,
   type ThreadListEntry,
 } from "@cloudroom/domain";
-import type { PluginComposerThreadRowStatus } from "@get-bb/plugin-sdk";
+import type { PluginComposerThreadRowStatus } from "@cloudroom/plugin-sdk";
 import { getThreadConversationCollapsedAtom } from "@/components/right-panel/store/panel-prefs";
 import { Icon, type IconName } from "@cloudroom/shared-ui/icon";
 import { Tooltip, TooltipContent, TooltipTrigger } from "@cloudroom/shared-ui/tooltip";
 import { HoverCardTrigger } from "@cloudroom/shared-ui/hover-card";
 import { SidebarStickyTier } from "@/components/ui/sidebar.js";
-import { NavLink } from "react-router";
+import { Link } from "react-router";
 import {
   ThreadActionsContextMenu,
   ThreadActionsMenu,
@@ -39,7 +39,7 @@ import { useInlineThreadTitle } from "@/components/thread/InlineThreadTitle";
 import {
   preventPurposeOpenOnFocus,
   SidebarThreadPurposeHoverCard,
-  threadPurposeShowInSidebarAtom,
+  useSidebarPurposeCard,
 } from "@/components/thread/ThreadPurposeHoverCard";
 import {
   COARSE_POINTER_COMPACT_ROW_HEIGHT_CLASS,
@@ -117,6 +117,37 @@ import { useSystemProviders } from "@/hooks/queries/system-queries";
 import { getProviderIconInfo } from "@/lib/provider-icon";
 
 const SIDEBAR_TITLE_DOUBLE_CLICK_MS = 400;
+
+/** A small glyph after the title (other project); a click opens the row, hovering names it. */
+function ThreadTitleMark({
+  icon,
+  label,
+  onClick,
+}: {
+  icon: IconName;
+  label: string;
+  onClick: () => void;
+}) {
+  return (
+    <Tooltip>
+      <TooltipTrigger asChild>
+        <span
+          role="img"
+          aria-label={label}
+          className="relative top-px z-10 flex shrink-0 items-center text-muted-foreground"
+          onClick={(event) => {
+            event.preventDefault();
+            event.stopPropagation();
+            onClick();
+          }}
+        >
+          <Icon name={icon} className="size-3.5" aria-hidden />
+        </span>
+      </TooltipTrigger>
+      <TooltipContent side="top">{label}</TooltipContent>
+    </Tooltip>
+  );
+}
 
 let lastSidebarTitleClick: { at: number; threadId: string } | null = null;
 
@@ -603,9 +634,7 @@ function ThreadRowComponent({
   const prefetchOnHover = usePrefetchThreadOnHover(thread.id);
   const pluginThreadRowStatus = usePluginThreadRowStatus(thread.id);
   const harnessIconMode = useAtomValue(harnessIconModeAtom);
-  const sidebarPurpose = useAtomValue(threadPurposeShowInSidebarAtom)
-    ? (thread.purpose ?? null)
-    : null;
+  const sidebarCard = useSidebarPurposeCard(thread.id, thread.purpose ?? null);
   const showActive = isActive;
   const hasPendingInteraction = thread.hasPendingInteraction;
   const threadRuntimeBusy = isRuntimeBusyThread(thread);
@@ -813,7 +842,7 @@ function ThreadRowComponent({
         aria-hidden
         className={cn(
           "size-3.5 text-primary [&_path]:stroke-[1.9]",
-          teleportDirection === "cloud" ? "bb-teleport-up" : "bb-teleport-down",
+          teleportDirection === "cloud" ? "room-teleport-up" : "room-teleport-down",
         )}
       />
     </span>
@@ -875,9 +904,10 @@ function ThreadRowComponent({
     );
   const rowContent = (
     <>
-      <NavLink
+      <Link
         ref={rowLinkRef}
         to={getThreadRoutePath({ projectId, threadId: thread.id })}
+        aria-current={isActive ? "page" : undefined}
         data-sidebar-thread-shortcut-target=""
         data-sidebar-thread-id={thread.id}
         data-sidebar-project-id={projectId}
@@ -936,10 +966,10 @@ function ThreadRowComponent({
         ) : (
           <span
             className={cn(
-              "bb-thread-title",
+              "room-thread-title",
               waiting && "flex-col font-semibold text-foreground",
             )}
-            title={sidebarPurpose ? undefined : labelTitle}
+            title={sidebarCard ? undefined : labelTitle}
             onDoubleClick={startTitleEditing}
           >
             {waiting ? (
@@ -957,24 +987,11 @@ function ThreadRowComponent({
           </span>
         )}
         {crossProjectLabel !== null ? (
-          <Tooltip>
-            <TooltipTrigger asChild>
-              <span
-                data-sidebar-thread-cross-project=""
-                role="img"
-                aria-label={crossProjectLabel}
-                className="relative top-px z-10 flex shrink-0 items-center text-muted-foreground"
-                onClick={(event) => {
-                  event.preventDefault();
-                  event.stopPropagation();
-                  rowLinkRef.current?.click();
-                }}
-              >
-                <Icon name="FolderExport" className="size-3.5" aria-hidden />
-              </span>
-            </TooltipTrigger>
-            <TooltipContent side="top">{crossProjectLabel}</TooltipContent>
-          </Tooltip>
+          <ThreadTitleMark
+            icon="FolderExport"
+            label={crossProjectLabel}
+            onClick={() => rowLinkRef.current?.click()}
+          />
         ) : null}
         {parentOptions && hasChildren ? (
           <SidebarChildToggleChevron
@@ -1116,7 +1133,7 @@ function ThreadRowComponent({
 
   return (
     <SidebarThreadPurposeHoverCard
-      purpose={isEditing ? null : sidebarPurpose}
+      card={isEditing ? null : sidebarCard}
       threadId={thread.id}
     >
       <ThreadActionsContextMenu

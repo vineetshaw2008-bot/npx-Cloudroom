@@ -311,7 +311,7 @@ const TOAST_EXAMPLES: readonly ToastExample[] = [
       tone: "message",
       title: "Opening in editor",
       description:
-        "apps/app/src/components/settings/UpdatesSettingsSection.tsx",
+        "apps/app/src/components/settings/AboutSettingsSection.tsx",
     },
   },
   {
@@ -388,7 +388,7 @@ function showToastExample(example: ToastExample): void {
       />
     ),
     {
-      className: "bb-app-toast",
+      className: "room-app-toast",
       dismissible: current.dismissible ?? true,
       duration: LIVE_TOAST_DURATION,
       id,

@@ -38,7 +38,9 @@ use tokio::{
 };
 use tokio_stream::wrappers::ReceiverStream;
 
+mod pick;
 mod transfer;
+pub(crate) use pick::Stream as PickStream;
 
 pub(crate) const SOCKET: &str = "/run/cloudroom/mac.sock";
 /// Raw bytes per stdin, stdout, or stderr. Hex doubles this on the wire.
@@ -64,6 +66,8 @@ const STALE: &str = "Mac not responding: the paired Mac is connected but didn't 
 const LOST: &str = "The Mac app restarted while this command was running, so its output is lost. It may have finished: check its effects before running it again.";
 /// Core keeps jobs in memory, so a Core restart (update, crash, sandbox wake) forgets them (#1952).
 const RESTARTED: &str = "Cloudroom restarted in this sandbox after this command started, so its result is lost. It may have run, fully or in part: check its effects before running it again.";
+/// Windows hides the app's computer use (docs/scopes/windows.md), so its `room-cli` only says "unknown command" (#2783).
+const NO_WINDOWS_COMPUTER_USE: &str = "Computer use unavailable: the user's computer runs Windows, where Cloudroom has no desktop control. room-cli mac run, pull, and push still work there. Continue without it; tell the user only if the task needs their own apps.";
 /// The helper connection changed while this command waited for it to confirm the command.
 const RECONNECTED: &str = "Mac unavailable: the connection to the Mac restarted while this command was starting. Run it again.";
 /// How long room-cli waits for a read Core answers from what it knows (`status`): under Codex's 10 s command
@@ -91,6 +95,12 @@ pub struct Run {
     /// A `push`: the helper builds its own unpack from this and ignores `command` (#222).
     #[serde(default)]
     copy: Option<Copy>,
+    /// A `mac computer-use` call, refused at once when the paired computer runs Windows (#2783)
+    /// unless `browser_setup` is set (`status` or `setup --browser`, which work on Windows).
+    #[serde(default)]
+    computer_use: bool,
+    #[serde(default)]
+    browser_setup: bool,
 }
 /// What a `push` copies, for the Mac helper's own unpack: the item's `name`, its place as typed (`to`), and the Mac
 /// temp folder holding a copy over 16 MiB (`staged`). The helper places only that item, so a sandbox's archive can't
@@ -200,6 +210,8 @@ pub struct Mac {
     waiting: AtomicUsize,
     /// When the last one ended: a big copy's next piece, or a retry, starts a moment later (`GRACE`).
     ended: Mutex<Option<Instant>>,
+    /// The user's computers that could run commands here, and their pick in the chat (#232).
+    pub(crate) pick: pick::Picks,
 }
 impl Default for Mac {
     fn default() -> Self {
@@ -222,6 +234,7 @@ impl Default for Mac {
             last_ran: Mutex::default(),
             waiting: AtomicUsize::default(),
             ended: Mutex::default(),
+            pick: pick::Picks::default(),
         }
     }
 }
@@ -388,12 +401,23 @@ impl Mac {
         let reported = self.report.lock().unwrap();
         match reported.as_ref().filter(|(_, at)| at.elapsed() < REPORTED) {
             Some((AppReport { unsupported: true, .. }, _)) => ("unsupported", "Mac unavailable: the user's Cloudroom app on Windows is too old to let cloud agents use their computer. If you need it, ask them to update Cloudroom, then pick Computer access in its sidebar; otherwise continue cloud work.".into()),
-            Some((report, _)) if report.access == "off" => ("access_off", "Mac unavailable: the user turned Mac access off. If you need their Mac, ask them to turn it on in Cloudroom; otherwise continue cloud work.".into()),
+            Some((report, _)) if report.access == "off" => ("access_off", "Mac unavailable: the user turned Mac access off. If you need their Mac, ask them to turn it on in Cloudroom on that computer: Settings → Machines → its row → Mac access (Computer access on Linux and Windows), or the Off chip at the bottom of the sidebar; otherwise continue cloud work.".into()),
             Some((AppReport { problem: Some(problem), .. }, at)) if after(at) => ("mac_problem", format!("Mac unavailable: the user's Mac is online, but Mac access can't connect to Cloudroom{since}. Cloudroom shows them why in Settings → Machines, with a Check now link: {problem} Continue cloud work; mention it only if you need their Mac.")),
             Some((_, at)) if after(at) && kept_out => ("paired_away", format!("Mac unavailable: this sandbox is paired with another of the user's Macs, which is away (asleep or offline){since}. It moves to the Mac the user is on once they send this thread a message from Cloudroom there. Continue cloud work meanwhile.")),
             Some((_, at)) if after(at) => ("not_connected", format!("Mac unavailable: the user's Mac is online with Mac access on, but it isn't connected to this sandbox{since}. Cloudroom asked the Mac to reconnect; try again in a minute or two. If it still doesn't connect within a few minutes, the user can restart Cloudroom on their Mac. Continue cloud work meanwhile.")),
             _ => left.map_or(("never_connected", UNAVAILABLE.into()), |at| ("disconnected", format!("Mac unavailable: the paired Mac disconnected {} ago. It may be asleep, offline, or have Mac access turned off. Continue cloud work and try again later.", ago(at)))),
         }
+    }
+}
+
+impl Mac {
+    /// Whether the Mac whose app last sent a prompt holds the pairing (`holder_seen`) and last checked in over 90 s ago,
+    /// so `may_move` keeps it there (#2641). No check-in since Core started (a restored pairing) is unknown: no label.
+    fn kept_by_prompting_mac(&self, holder_seen: Option<(String, Option<Instant>)>) -> bool {
+        holder_seen.is_some_and(|(holder, at)| {
+            self.using.lock().unwrap().as_deref() == Some(holder.as_str())
+                && at.is_some_and(|at| at.elapsed() >= CHECK_IN)
+        })
     }
 }
 
@@ -496,6 +520,7 @@ pub fn routes() -> Router<Arc<Manager>> {
             post(report).layer(DefaultBodyLimit::max(BODY)),
         )
         .route("/v1/mac/jobs/{id}/stdin", get(job_stdin))
+        .merge(pick::routes())
         .route(
             "/v1/vm/run",
             post(vm_run).layer(DefaultBodyLimit::max(BODY)),
@@ -536,6 +561,8 @@ async fn stream(
         !name.is_empty() && name.chars().count() <= 64 && !name.chars().any(char::is_control)
     });
     let device = input.device;
+    // Only helpers with Mac access on ask for jobs, so this computer could run this sandbox's commands (#232).
+    m.mac.pick.seen(&device, name, input.os.as_deref());
     // Attached with the registry locked, so `release_for` sees this stream or the stream sees the release (#608).
     let attached = m.previews.while_paired(&device, || {
         *m.mac.kept_out.lock().unwrap() = None;
@@ -700,7 +727,10 @@ fn record_refusal(m: &Manager, reason: &'static str, started: Instant) {
 }
 fn refused(m: &Manager, started: Instant) -> Failure {
     let (reason, message) = m.mac.why_unavailable();
-    record_refusal(m, reason, started);
+    // For analysis only, never shown: a heuristic that can also fire during a slow reconnect or a single Mac's stalled
+    // helper (#2641). Not `paired_away`, which means another Mac was turned away.
+    let kept = reason == "not_connected" && m.mac.kept_by_prompting_mac(m.previews.holder_seen());
+    record_refusal(m, if kept { "holder_silent" } else { reason }, started);
     Failure(StatusCode::CONFLICT, naming(m, message))
 }
 /// The computer name of the Mac this sandbox is paired with, if its helper sent one.
@@ -719,11 +749,14 @@ fn naming(m: &Manager, message: String) -> String {
 }
 type Events = mpsc::Sender<std::result::Result<Event, Infallible>>;
 /// The connected helper: generation, device, boot, fetch, and its job stream. A new thread or a dropped helper gets
-/// up to 30 s for it to connect; otherwise None at once.
-async fn attach(mac: &Mac) -> Option<(u64, String, Option<String>, bool, Events)> {
+/// up to 30 s for it to connect, a computer the user just picked `at_least` that; otherwise None at once.
+async fn attach(
+    mac: &Mac,
+    at_least: Duration,
+) -> Option<(u64, String, Option<String>, bool, Events)> {
     let mut changed = mac.changed.subscribe();
     let fresh = mac.since.lock().unwrap().elapsed() < FRESH;
-    let wait = Instant::now() + if fresh { ATTACH } else { Duration::ZERO };
+    let wait = Instant::now() + at_least.max(if fresh { ATTACH } else { Duration::ZERO });
     loop {
         if let Some(h) = mac.helper.lock().unwrap().as_ref() {
             return Some((
@@ -759,10 +792,20 @@ async fn local_run(
             "This sandbox is going to sleep, so the command did not run. Try again.",
         ));
     };
+    // Two or more computers could run it: the user picks one in the chat (#232).
+    let picked = pick::choose(&m, peer, &run).await?.unwrap_or_default();
     let mut changed = mac.changed.subscribe();
-    let Some((generation, device, boot, fetch, events)) = attach(mac).await else {
+    let Some((generation, device, boot, fetch, events)) = attach(mac, picked).await else {
         return Err(refused(&m, started));
     };
+    // After attach, so a Windows helper still connecting is caught and an offline one gets the usual refusal (#2783).
+    let os = mac.os.lock().unwrap().clone();
+    if run.computer_use
+        && !run.browser_setup
+        && os.is_some_and(|(d, os)| d == device && os == "windows")
+    {
+        return Err(conflict(NO_WINDOWS_COMPUTER_USE));
+    }
     let id = mac.job_id();
     {
         let mut jobs = mac.jobs.lock().unwrap();
@@ -908,7 +951,7 @@ async fn local_status(
     local_auth(&m, peer)?;
     let mac = &m.mac;
     let mut changed = mac.changed.subscribe();
-    let connected = match attach(mac).await {
+    let connected = match attach(mac, Duration::ZERO).await {
         Some((generation, _, _, true, events)) => {
             let asked = Instant::now();
             let id = mac.job_id();
@@ -954,13 +997,18 @@ async fn local_status(
     } else {
         json!({"connected":false,"reason":naming(&m, mac.unavailable()),"mac":name})
     };
-    // Which system the paired computer's helper said it runs: Windows runs commands in Git Bash, with only Off and
-    // Full access (#958). Omitted while unknown, or for a computer that is no longer paired.
-    let os = mac.os.lock().unwrap().clone();
-    if let Some((_, os)) = os.filter(|(device, _)| m.previews.paired(device)) {
+    // Windows runs commands in Git Bash, with only Off and Full access (#958).
+    if let Some(os) = paired_os(&m) {
         status["os"] = json!(os);
     }
     Ok(Json(status))
+}
+
+/// Which system the paired computer's helper said it runs. None while unknown, or for a computer no longer paired.
+fn paired_os(m: &Manager) -> Option<String> {
+    let os = m.mac.os.lock().unwrap().clone();
+    os.filter(|(device, _)| m.previews.paired(device))
+        .map(|(_, os)| os)
 }
 
 /// Every route on the agent socket. Two modules using the same method and path panic here, which a test catches.
@@ -974,6 +1022,7 @@ fn agent_router() -> Router<Arc<Manager>> {
         .merge(crate::session::report::agent_routes())
         .merge(crate::session::snippets::agent_routes())
         .merge(crate::session::team::agent_routes())
+        .merge(crate::session::director::agent_routes())
         .merge(crate::session::automation::agent_routes())
         .merge(crate::computer_use::agent_routes())
         .merge(crate::gpu::agent_routes())
@@ -1229,6 +1278,8 @@ room-cli mac pull MAC_PATH [VM_PATH]
 room-cli mac push VM_PATH [MAC_PATH]
 room-cli mac result JOB
 room-cli mac status
+room-cli mac computer-use status | setup --browser | tools [TOOL] | call TOOL ['JSON'] [--purpose WHY]
+(desktop control: macOS and Linux only; status and setup --browser also work on Windows.)
 Runs on the user's paired Mac as the user, in their home folder by default.
 Flags go before COMMAND: room-cli mac run --cwd DIR 'COMMAND'. Later words,
 flags included, go to COMMAND. DIR is relative to their home folder, or absolute.
@@ -1266,6 +1317,8 @@ else under that new name, which must not exist yet.";
             let value = request(&socket, "POST", "/jobs", Some(body)).await?;
             print_result(value).await
         }
+        // Before `--help`, which goes to the Mac's own `computer-use`.
+        ("computer-use", rest) => computer_use(&socket, rest).await,
         (_, rest) if rest.iter().any(|w| matches!(w.as_str(), "--help" | "-h")) => {
             println!("{usage}");
             Ok(0)
@@ -1300,6 +1353,128 @@ else under that new name, which must not exist yet.";
                 2
             })
         }
+    }
+}
+
+/// The Cloudroom app's CLI on the user's computer: its `~/.local/bin` link, else the macOS app's copy, else PATH's.
+const APP_CLI: &str = "c=\"$HOME/.local/bin/room-cli\"; [ -x \"$c\" ] || \
+     c=/Applications/Cloudroom.app/Contents/Resources/app.asar.unpacked/node_modules/room-runtime/host-daemon/dist/room-cli; \
+     [ -x \"$c\" ] || \
+     c=/Applications/Cloudroom.app/Contents/Resources/app.asar.unpacked/node_modules/bb-app/host-daemon/dist/room-cli; \
+     [ -x \"$c\" ] || c=room-cli;";
+/// Where `mac computer-use` saves the screenshots its replies carry.
+const SHOTS: &str = "/tmp/cloudroom-mac-computer-use";
+
+/// `room-cli mac computer-use ARGS`: the app's Computer Use on the user's computer, as this thread, so its sidebar row
+/// shows it and the user approves computer use once per thread (docs/scopes/computer-use.md). This sandbox's own screen
+/// stays `room-cli computer-use`. Every call counts as a change: Read-only refuses it, Ask first asks.
+async fn computer_use(socket: &str, args: &[String]) -> io::Result<i32> {
+    // A shared child has no app thread, so only its browser setup card goes without one: the helper's exported, verified
+    // owning thread names it (#3183). Every other call needs its own thread, so a child never uses its parent's approval.
+    let thread = match std::env::var("ROOM_THREAD_ID") {
+        Err(std::env::VarError::NotPresent) if args == ["setup", "--browser"] => String::new(),
+        Ok(thread)
+            if !thread.is_empty()
+                && thread
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-') =>
+        {
+            format!("ROOM_THREAD_ID={thread} ")
+        }
+        _ => {
+            return Err(io::Error::other(
+                "Run this from a Cloudroom thread (ROOM_THREAD_ID is not set).",
+            ));
+        }
+    };
+    let mut random = [0; 8];
+    io::Read::read_exact(&mut fs::File::open("/dev/urandom")?, &mut random)?;
+    let id = hex(&random);
+    // The reply follows its own line: a login shell's startup text can come first (#1012).
+    let mark = format!("cloudroom-computer-use-{id}");
+    let words: Vec<String> = args.iter().map(|word| literal(word)).collect();
+    let command = format!(
+        "{APP_CLI} echo {mark}; {thread}\"$c\" computer-use {}",
+        words.join(" ")
+    );
+    let browser_setup = matches!(args.first().map(String::as_str), Some("status"))
+        || (matches!(args.first().map(String::as_str), Some("setup"))
+            && args.iter().any(|word| word == "--browser"));
+    let body = json!({
+        "command": command,
+        "stdin": "",
+        "cwd": null,
+        "write": true,
+        "computer_use": true,
+        "browser_setup": browser_setup
+    });
+    let mut value = request(socket, "POST", "/jobs", Some(body)).await?;
+    if value["state"] == "done"
+        && let Some(stdout) = value["stdout"].as_str().and_then(unhex)
+    {
+        let mut stdout = save_shots(&stdout, &mark, &id)?;
+        // An app older than the helper's owning-thread export can't name a shared child's thread (#3183).
+        if thread.is_empty()
+            && serde_json::from_slice::<Value>(&stdout).is_ok_and(|v| v["error"] == "no_thread")
+        {
+            stdout =
+                format!("{}\n", json!({"error": "no_thread", "message": NO_OWNER})).into_bytes();
+        }
+        value["stdout"] = hex(&stdout).into();
+    }
+    print_result(value).await
+}
+
+const NO_OWNER: &str = "This shared child has no thread of its own, and the Cloudroom app on the user's computer is too old to use its parent's. Ask the user to update Cloudroom on that computer, or to finish browser setup there in Settings > Plugins > Computer Use (Browser control), then retry.";
+
+/// Drops what came before `mark`, and saves the screenshots the app sends Cloud threads inline (`NAME_png_b64`) here,
+/// as `NAME_file` paths like a Local thread gets: the agent can't read the user's computer's files.
+fn save_shots(stdout: &[u8], mark: &str, id: &str) -> io::Result<Vec<u8>> {
+    let text = String::from_utf8_lossy(stdout);
+    let reply = text
+        .split_once(&format!("{mark}\n"))
+        .map_or(&*text, |(_, reply)| reply);
+    let Ok(mut value) = serde_json::from_str::<Value>(reply) else {
+        return Ok(reply.as_bytes().to_vec());
+    };
+    let mut count = 0;
+    shots_to_files(&mut value, id, &mut count)?;
+    if count == 0 {
+        return Ok(reply.as_bytes().to_vec());
+    }
+    Ok(format!("{}\n", serde_json::to_string_pretty(&value)?).into_bytes())
+}
+
+fn shots_to_files(value: &mut Value, id: &str, count: &mut usize) -> io::Result<()> {
+    match value {
+        Value::Array(items) => items
+            .iter_mut()
+            .try_for_each(|item| shots_to_files(item, id, count)),
+        Value::Object(map) => {
+            for key in map.keys().cloned().collect::<Vec<_>>() {
+                let image = key
+                    .strip_suffix("_b64")
+                    .and_then(|key| key.rsplit_once('_'))
+                    .filter(|(_, kind)| matches!(*kind, "png" | "jpeg" | "jpg"));
+                if let Some((name, kind)) = image
+                    && let Some(data) = map.get(&key).and_then(Value::as_str)
+                {
+                    *count += 1;
+                    let file = format!(
+                        "{SHOTS}/{name}-{id}-{count}.{}",
+                        if kind == "png" { "png" } else { "jpg" }
+                    );
+                    fs::create_dir_all(SHOTS)?;
+                    fs::write(&file, crate::fs::unbase64(data))?;
+                    map.remove(&key);
+                    map.insert(format!("{name}_file"), file.into());
+                } else if let Some(entry) = map.get_mut(&key) {
+                    shots_to_files(entry, id, count)?;
+                }
+            }
+            Ok(())
+        }
+        _ => Ok(()),
     }
 }
 
@@ -1386,6 +1561,132 @@ mod tests {
             mac.report.lock().unwrap().as_mut().unwrap().1 = old;
             assert!(!mac.unsupported(), "{report}");
         }
+        // #2641: diagnostics record `holder_silent` only for the prompting Mac holding the pairing with an old check-in.
+        let (mac, b) = (super::Mac::default(), "b".repeat(32));
+        let now = Some(std::time::Instant::now());
+        let old = std::time::Instant::now().checked_sub(super::CHECK_IN);
+        assert!(!mac.kept_by_prompting_mac(Some((b.clone(), old))));
+        *mac.using.lock().unwrap() = Some(b.clone());
+        assert!(mac.kept_by_prompting_mac(Some((b.clone(), old))));
+        assert!(!mac.kept_by_prompting_mac(Some((b.clone(), now))));
+        // A pairing restored after a restart has no check-in yet: unknown, so `not_connected` as before.
+        assert!(!mac.kept_by_prompting_mac(Some((b.clone(), None))));
+        assert!(
+            !mac.kept_by_prompting_mac(Some(("a".repeat(32), old)))
+                && !mac.kept_by_prompting_mac(None)
+        );
+    }
+
+    #[tokio::test]
+    async fn a_remembered_pick_survives_a_restart_and_waits_for_its_computer() {
+        // #3007: a sandbox's sleep restarts Core, which forgot Remember and asked again with two computers online.
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap();
+        let dir = std::env::temp_dir().join(format!("cloudroom-pick-{}", nanos.as_nanos()));
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::create_dir(dir.join("previews")).unwrap();
+        let setup = serde_json::json!({"socket":dir.join("p.sock"),"agent_uid":0,"tunnel":true});
+        std::fs::write(dir.join("previews/setup.json"), setup.to_string()).unwrap();
+        let config = crate::config::Config {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            token: String::new(),
+            state_dir: dir.clone(),
+            repository: dir.clone(),
+            api_url: None,
+            store: "test".into(),
+            instance: None,
+            account_home: dir.clone(),
+            default_harness: crate::runtime::Kind::Codex,
+            harnesses: Default::default(),
+            storage: None,
+            rpc_timeout: std::time::Duration::from_secs(30),
+            diagnostic_upload: std::time::Duration::from_secs(1),
+            previous_exit_wait: std::time::Duration::ZERO,
+        };
+        let m = super::Manager::open(config.clone()).unwrap();
+        let (a, b) = ("a".repeat(32), "b".repeat(32));
+        let key = format!("ssh-ed25519 {}", "A".repeat(68));
+        let device =
+            |d: &str| serde_json::from_value(serde_json::json!({"device":d,"public_key":key}));
+        let pair = |d: &str| m.previews.pair(device(d).unwrap());
+        let restart = || crate::preview::Previews::open(&config).unwrap();
+        let run: super::Run =
+            serde_json::from_value(serde_json::json!({"command":"true"})).unwrap();
+        let choose = || super::pick::choose(&m, super::Peer(None, None), &run);
+        let (picked, remembered) = (Some(super::pick::PICKED), Some(a.clone()));
+        pair(&a).unwrap();
+        // A plain pick is never saved, and ends when its computer is gone with at most one other online, as before.
+        m.previews.pin(&a, false);
+        assert!(restart().pinned().is_none() && restart().remembered().is_none());
+        assert!(choose().await.unwrap().is_none() && m.previews.pinned().is_none());
+        m.previews.pin(&a, true);
+        // A restart keeps it but pins nothing, so other computers pair and preview as usual until a command needs it.
+        let after = restart();
+        assert!(after.pinned().is_none() && after.remembered() == remembered);
+        // Another computer asking for jobs or to pair, even with Mac access off, never ends it.
+        let asks = serde_json::from_value(serde_json::json!({"device":b})).unwrap();
+        let stream = super::stream(axum::extract::State(m.clone()), axum::extract::Query(asks));
+        assert!(stream.await.is_err());
+        assert!(pair(&b).is_err() && m.previews.pinned() == remembered);
+        // Still away after the wait, with no card to ask: the usual refusal, never a run on the other computer.
+        let refused = choose().await.unwrap_err().1;
+        assert!(refused.starts_with("Mac unavailable") && m.previews.remembered() == remembered);
+        // One whose stream is open but went quiet still gets the command, as any paired computer's does.
+        let (events, _jobs) = tokio::sync::mpsc::channel(1);
+        let quiet = super::Helper {
+            generation: 0,
+            device: a.clone(),
+            boot: None,
+            fetch: false,
+            events,
+            stale: true,
+        };
+        *m.mac.helper.lock().unwrap() = Some(quiet);
+        assert!(choose().await.unwrap().is_none());
+        *m.mac.helper.lock().unwrap() = None;
+        // A newer pick with Remember, from another command's card, ends a command's wait for the old one at once.
+        let newer = async {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            m.previews.pin(&b, true);
+        };
+        let started = std::time::Instant::now();
+        assert!(tokio::join!(choose(), newer).0.unwrap().is_none());
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+        assert!(
+            m.previews.pinned() == Some(b.clone()) && m.previews.remembered() == Some(b.clone())
+        );
+        m.previews.pin(&a, true);
+        // A command while only that one is online waits for the remembered one to come back and runs there, unasked.
+        let back = async {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            m.mac.pick.seen(&a, None, None);
+            m.mac.touch();
+        };
+        assert_eq!(tokio::join!(choose(), back).0.unwrap(), picked);
+        assert_eq!(m.previews.pinned(), remembered);
+        // A plain pick of the other one while it was away keeps it remembered, also after a restart; once it is back,
+        // the next task's command moves the pairing back to it.
+        m.previews.pin(&b, false);
+        pair(&b).unwrap();
+        let after = restart();
+        assert!(after.pinned().is_none() && after.remembered() == remembered);
+        // That pick covers only its own task's next step, such as a big copy's next piece.
+        *m.mac.ended.lock().unwrap() = Some(std::time::Instant::now());
+        assert!(choose().await.unwrap().is_none() && m.previews.pinned() == Some(b.clone()));
+        let over = std::time::Instant::now().checked_sub(super::GRACE);
+        *m.mac.ended.lock().unwrap() = over;
+        // The pairing never moves back on its own from the Mac the user prompts from, or one with a preview open.
+        *m.mac.using.lock().unwrap() = Some(b.clone());
+        assert!(choose().await.is_err() && m.previews.paired(&b));
+        *m.mac.using.lock().unwrap() = None;
+        assert!(choose().await.unwrap() == picked && m.previews.pinned() == remembered);
+        assert!(!m.previews.paired(&b) && m.previews.remembered() == remembered);
+        // A computer that signed out no longer holds the pick.
+        m.previews.revoke(&a).unwrap();
+        assert!(m.previews.pinned().is_none() && m.previews.remembered().is_none());
+        assert!(restart().remembered().is_none());
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[tokio::test]

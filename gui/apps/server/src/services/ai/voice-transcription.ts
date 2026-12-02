@@ -1,5 +1,6 @@
 import { Buffer } from "node:buffer";
 import { jsonValueSchema, type JsonObject, type JsonValue } from "@cloudroom/domain";
+import type { SystemVoiceTranscriptionResponse } from "@cloudroom/server-contract";
 import {
   parseProviderModelConfig,
   type ProviderModelInfo,
@@ -7,9 +8,13 @@ import {
 import type { LoggedWorkSessionDeps } from "../../types.js";
 import { ApiError } from "../../errors.js";
 import { requireConnectedPrimaryHostId } from "../hosts/primary-host.js";
+import { CloudroomError } from "../cloudroom/client.js";
 import { cloudroom } from "../cloudroom/commands.js";
 import { runtimeErrorLogFields } from "../lib/error-log-fields.js";
-import { AiServiceCallError } from "./ai-service-call.js";
+import {
+  AI_SERVICE_ERROR_CODES,
+  AiServiceCallError,
+} from "./ai-service-call.js";
 import type { AiServiceRegistration } from "./ai-service-registry.js";
 import { issueVoiceAudioToken } from "./voice-audio-store.js";
 import {
@@ -47,7 +52,7 @@ function voiceTimeoutMs(args: TranscribeVoiceInputArgs): number {
 
 function parseTranscriptionModel(model: string): ProviderModelInfo {
   return parseProviderModelConfig({
-    name: "BB_TRANSCRIPTION",
+    name: "ROOM_TRANSCRIPTION",
     value: model,
   });
 }
@@ -280,7 +285,14 @@ async function transcribeWithOpenAi(
 
   const payload = await readJsonValue(response);
   if (!response.ok) {
-    throw new ApiError(502, "provider_rpc_error", openAiErrorMessage(payload));
+    // A bad key is "not set up", the same as a Codex 401 (#2896).
+    throw new ApiError(
+      502,
+      response.status === 401
+        ? AI_SERVICE_ERROR_CODES.auth_required
+        : "provider_rpc_error",
+      openAiErrorMessage(payload),
+    );
   }
 
   const text = jsonStringProperty(payload, "text");
@@ -300,39 +312,79 @@ export function assertValidVoiceAudioFile(file: File): void {
   }
 }
 
+function isPrimaryUnconfigured(error: unknown): boolean {
+  return (
+    error instanceof ApiError &&
+    (error.body.code === "not_configured" ||
+      error.body.code === AI_SERVICE_ERROR_CODES.auth_required)
+  );
+}
+
+/** Surface weekly-cap and plan errors from the website instead of hiding them behind a Codex login error (ADR 20261201-000830). */
+function userFacingBackupError(error: unknown): ApiError | null {
+  if (
+    error instanceof CloudroomError &&
+    (error.status === 403 || error.status === 429) &&
+    error.code !== "r2_upload_failed" &&
+    error.message.trim().length > 0
+  ) {
+    return new ApiError(
+      error.status,
+      error.code ?? (error.status === 429 ? "rate_limited" : "forbidden"),
+      error.message,
+      false,
+    );
+  }
+  return null;
+}
+
 export async function transcribeVoiceInput(
   deps: LoggedWorkSessionDeps,
   args: TranscribeVoiceInputArgs,
-): Promise<string> {
+): Promise<SystemVoiceTranscriptionResponse> {
   assertValidVoiceAudioFile(args.file);
 
   try {
     const text = await transcribeWithConfiguredModel(deps, args);
-    if (text.trim()) return text;
+    if (text.trim()) return { text, source: "primary" };
     throw new ApiError(
       422,
       "empty_transcript",
       "Voice transcription returned an empty result.",
     );
   } catch (error) {
+    let backupError: unknown = null;
     const backup =
       args.file.size <= BACKUP_VOICE_MAX_BYTES
         ? await cloudroom(deps)
             .sandboxes.transcribe(args.file)
-            .catch((backupError: unknown) => {
+            .catch((err: unknown) => {
+              backupError = err;
               deps.logger.warn(
-                runtimeErrorLogFields(deps.config, backupError),
+                runtimeErrorLogFields(deps.config, err),
                 "Backup voice transcription failed",
               );
               return null;
             })
         : null;
-    if (backup === null) throw error;
+    if (backup === null) {
+      if (isPrimaryUnconfigured(error)) {
+        const surfaced = userFacingBackupError(backupError);
+        if (surfaced) throw surfaced;
+      }
+      throw error;
+    }
     deps.logger.info(
       runtimeErrorLogFields(deps.config, error),
       "Voice transcription used the Cloudroom backup",
     );
-    return backup;
+    // Warn only when the main service is set up and failed: signed out or off, the backup is the normal route.
+    const mainSetUp = !isPrimaryUnconfigured(error);
+    return {
+      text: backup,
+      source: "backup",
+      ...(mainSetUp ? { warn: true as const } : {}),
+    };
   }
 }
 
@@ -349,9 +401,12 @@ async function transcribeWithConfiguredModel(
     return transcribeWithAiService(deps, service, modelInfo, args);
   }
 
+  // Off, uninstalled, or failed to load: a retry alone can't fix it, so say where to look (#2665).
+  const plugin =
+    modelInfo.provider.charAt(0).toUpperCase() + modelInfo.provider.slice(1);
   throw new ApiError(
     501,
     "not_configured",
-    `No loaded plugin registers AI service "${modelInfo.provider}" for voice transcription`,
+    `Voice input uses the ${plugin} plugin, which isn't loaded. Turn it on in Settings → Plugins, then press Retry.`,
   );
 }

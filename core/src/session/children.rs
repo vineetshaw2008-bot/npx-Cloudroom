@@ -161,6 +161,67 @@ pub(super) const FINISHED: [&str; 5] = [
 ];
 /// How long a child stays quiet before its parent hears of the turns it began itself (#217).
 pub(super) const QUIET_MS: u64 = 2 * 60 * 1000;
+/// How long a child's turn may go with its agent sending nothing before its parent hears (ADR 20261128-121637).
+const SILENT_MS: u64 = 10 * 60 * 1000;
+
+/// Children whose turn began 10 minutes ago with nothing from their agent since, once per turn: each one's session,
+/// the key its message to its parent goes with, and the message. Nothing is stopped: a slow agent may still answer
+/// (ADR 20261128-121637).
+pub(super) fn silent_children(local: &mut Local, now: u64) -> Vec<(String, String, String)> {
+    let mut silent = Vec::new();
+    for s in local.sessions.values_mut() {
+        let (Some(request), Some(since)) = (s.current_request.clone(), s.starting_since) else {
+            continue;
+        };
+        let child = s.parent_session.is_some() || s.parent_thread().is_some();
+        if !child
+            || s.archived
+            || now.saturating_sub(since) < SILENT_MS
+            || s.silent_told.as_ref() == Some(&request)
+        {
+            continue;
+        }
+        let me = s.thread_id().unwrap_or(&s.session_id).to_owned();
+        // A tell key: letters, digits and hyphens, 40 at most. A request ID's end is its unique part.
+        let id: String = request
+            .chars()
+            .filter(char::is_ascii_alphanumeric)
+            .collect();
+        let key = format!("silent-{}", &id[id.len().saturating_sub(33)..]);
+        silent.push((s.session_id.clone(), key, format!(
+            "[Cloudroom] Child thread {me} has sent nothing for 10 minutes since its turn began. Its agent may be stuck. Cloudroom has not stopped it, so it may still finish. Check it with `room-cli thread show {me}`. If it is stuck, stop it with `room-cli thread stop {me}` and retry with another agent."
+        )));
+        s.silent_told = Some(request);
+    }
+    silent
+}
+
+/// Sends a silent child's message to its parent. A website or network error tries again with the same key, so the
+/// parent gets it once; a refusal (say, an archived parent) ends it (ADR 20261128-121637).
+pub(super) async fn tell_silent(m: Arc<Manager>, child: String, key: String, text: String) {
+    for wait in [30, 60, 120, 300, 0] {
+        let sent = super::thread::send_tell(
+            &m,
+            child.clone(),
+            "parent".into(),
+            text.clone(),
+            key.clone(),
+            false,
+        );
+        match sent.await {
+            Err((status, _))
+                if wait > 0
+                    && !m.is_stopping()
+                    && (status.is_server_error()
+                        || status == axum::http::StatusCode::TOO_MANY_REQUESTS) =>
+            {
+                tokio::time::sleep(Duration::from_secs(wait)).await;
+            }
+            _ => return,
+        }
+    }
+}
+
 /// Self-started turns that ended before this (ms) report at once: the sandbox was about to sleep (`flush_held`).
 static FLUSH_BEFORE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -175,10 +236,23 @@ fn replied(r: &Receipt) -> Option<u64> {
 /// once, and so does one the harness began itself (#217) that failed. One that replied waits until the child has been
 /// quiet for `QUIET_MS` (no turn running, none it began itself ending), so a child polling a job doesn't wake its
 /// parent on every check; then only the newest reports, and older ones count as told with it. An empty one never
-/// reports (F#427), nor one from an older Core, which lacks `report`: an update never sends them.
+/// reports (F#427), nor one from an older Core, which lacks `report`: an update never sends them. Nor does a failure
+/// that a later turn's completion settled: the parent hears that one instead (F#6649).
 pub(super) fn untold(s: &Session, told: impl Fn(&Receipt) -> bool) -> Vec<(&Receipt, u64)> {
+    let ended_at = |r: &Receipt| r.input["ended"].as_u64();
+    // Only a completion its parent hears of settles a failure: not an empty or unreported self-started turn.
+    let reports = |r: &&Receipt| {
+        r.state == "completed"
+            && r.error.is_none()
+            && (r.command == "prompt" || (r.input["report"] == true && replied(r).is_some()))
+    };
+    let completed = (s.receipts.values().filter(reports))
+        .filter_map(ended_at)
+        .max();
+    let settled =
+        |r: &Receipt| failure(r) && ended_at(r).is_some_and(|at| completed.is_some_and(|c| c > at));
     let (told, owed): (Vec<_>, Vec<_>) = (s.receipts.values())
-        .filter(|r| FINISHED.contains(&r.state.as_str()))
+        .filter(|r| FINISHED.contains(&r.state.as_str()) && !settled(r))
         .filter(|r| {
             r.command == "prompt"
                 || (r.command == "auto"
@@ -211,20 +285,32 @@ pub(super) fn untold(s: &Session, told: impl Fn(&Receipt) -> bool) -> Vec<(&Rece
         .collect();
     // Oldest first, as the turns ended, not by request ID (`auto_` sorts first): after a retry too, the parent's last
     // word is the newest. Ones from an older Core, without `ended`, go first.
-    owed.sort_by_key(|(r, _)| r.input["ended"].as_u64().unwrap_or(0));
+    owed.sort_by_key(|(r, _)| ended_at(r).unwrap_or(0));
     owed
 }
 
+/// A turn that failed or whose outcome is uncertain.
+fn failure(r: &Receipt) -> bool {
+    !matches!(r.state.as_str(), "completed" | "interrupted")
+}
+
 /// How a due turn reaches its parent (#1395): `None` when its reply only repeats the one the parent last got, so it is
-/// marked reported, unsent; else the key to remember once it is sent (null for a failure, interruption or empty reply).
-/// A turn a message from its parent started or steered, and an archived or closing child's, always reports.
+/// marked reported, unsent; else the key to remember once it is sent (null for an interruption or empty reply).
+/// A turn a message from its parent started or steered, and an archived or closing child's, always reports, except a
+/// failure like the last one its parent got that ended with another within a second: one crash ends every queued prompt
+/// alike (#700). Otherwise a failure repeats only one with the same cause, never one without a cause.
 pub(super) fn report_key(s: &Session, r: &Receipt) -> Option<Value> {
-    let reply = (s.replies.iter())
-        .find(|(id, _)| *id == r.request_id)
-        .map(|(_, text)| text.split_whitespace().collect::<Vec<_>>().join(" "));
-    let key = reply
-        .filter(|text| r.state == "completed" && r.error.is_none() && !text.is_empty())
-        .map(|text| format!("{:016x}", fnv(&text)));
+    let words = |text: &str| text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let cause = |x: &Receipt| (x.error.as_deref().map(words)).filter(|e| !e.is_empty());
+    let key = if failure(r) {
+        Some(format!("failed\n{}", cause(r).unwrap_or_default()))
+    } else {
+        (s.replies.iter())
+            .find(|(id, _)| *id == r.request_id && r.state == "completed" && r.error.is_none())
+            .map(|(_, text)| words(text))
+            .filter(|text| !text.is_empty())
+    }
+    .map(|text| format!("{:016x}", fnv(&text)));
     let from_parent = |input: &Value| {
         input["from_parent"] == true
             || (input["sender_thread_id"].as_str()).is_some_and(|t| Some(t) == s.parent_thread())
@@ -234,11 +320,26 @@ pub(super) fn report_key(s: &Session, r: &Receipt) -> Option<Value> {
             && x.input["target_request_id"] == r.request_id.as_str()
             && from_parent(&x.input)
     };
+    let ended_at = |x: &Receipt| x.input["ended"].as_u64();
+    let same_crash = || {
+        ended_at(r).is_some_and(|at| {
+            (s.receipts.values()).any(|x| {
+                x.request_id != r.request_id
+                    && failure(x)
+                    && cause(x) == cause(r)
+                    && ended_at(x).is_some_and(|t| t <= at && at - t <= 1000)
+            })
+        })
+    };
+    let asked = from_parent(&r.input) || s.receipts.values().any(steered);
     let repeat = key.is_some()
         && key == s.told_reply
         && !(s.archived || s.close_request.is_some() || s.state == SessionState::Closed)
-        && !from_parent(&r.input)
-        && !s.receipts.values().any(steered);
+        && if failure(r) {
+            same_crash() || (!asked && cause(r).is_some())
+        } else {
+            !asked
+        };
     (!repeat).then(|| json!(key))
 }
 
@@ -324,28 +425,33 @@ fn notifies(c: &Session) -> bool {
     (c.receipts.values()).any(|r| r.command == "start" && r.input["notify"] == true)
 }
 
+/// Whether a notice steered into `p`'s turn (steer receipt `s`) reached its agent or still may. A steer settles before
+/// any queued copy (#1579): the agent may still get it after its turn ended, or in a turn whose prompt Core marked
+/// unknown but that runs. One that didn't complete, or whose agent is gone, falls back to the queue; an agent's exit
+/// or a Core restart settles a pending one as `unknown_after_restart` (`unknown` if its own call fails first).
+pub(super) fn steered(p: &Session, s: &Receipt) -> bool {
+    s.state == "completed" || (s.state == "accepted" && p.handle.is_some())
+}
+
 /// Whether the parent has the notice for child `c`'s turn: delivered, or still being steered into the turn it targets,
 /// or none is owed since a newer turn's report covers it (`supersede`).
 fn notified(p: &Session, c: &Session, r: &Receipt) -> bool {
     let (steer, queued) = notice_ids(&c.session_id, &r.request_id);
     let legacy = legacy_notice_id(&c.session_id, &r.request_id);
-    // A steer whose turn ends first may still reach the agent, so it settles before any queued copy (#1579). Only one
-    // that failed, or whose agent was lost (its turn ended unknown, or no agent runs), falls back to the queue.
-    let lost = |s: &Receipt| {
-        let target = s.input["target_request_id"].as_str();
-        p.handle.is_none()
-            || target
-                .and_then(|t| p.receipts.get(t))
-                .is_some_and(|t| t.state.starts_with("unknown"))
-    };
-    let steered = |s: &Receipt| s.state == "completed" || (s.state == "accepted" && !lost(s));
+    let sent = |steer: &str| p.receipts.get(steer).is_some_and(|s| steered(p, s));
     c.reported.contains(&r.request_id)
         || p.receipts.contains_key(&queued)
         || p.receipts.contains_key(&legacy)
-        || p.receipts.get(&steer).is_some_and(steered)
-        || p.receipts
-            .get(&format!("{legacy}_steer"))
-            .is_some_and(steered)
+        || sent(&steer)
+        || sent(&format!("{legacy}_steer"))
+}
+
+/// A notice for one of child `c`'s turns still being steered into `p`: its watcher stays, even once `c` closes, so one
+/// that fails still falls back to the queue (#1579).
+fn steering(p: &Session, c: &Session) -> bool {
+    (c.receipts.keys()).any(|r| {
+        (p.receipts.get(&notice_ids(&c.session_id, r).0)).is_some_and(|s| s.state == "accepted")
+    })
 }
 
 /// Waits for a change, or until `due` (ms) when a held report falls due. False once nothing will change again.
@@ -455,7 +561,7 @@ pub struct ForkOptions {
 }
 
 /// The session a side chat was forked from.
-fn fork_of(session: &Session) -> Option<&str> {
+pub(super) fn fork_of(session: &Session) -> Option<&str> {
     let start = session.receipts.values().find(|r| r.command == "start")?;
     start.input["fork"]["session"].as_str()
 }
@@ -498,6 +604,51 @@ fn continued_from<'a>(local: &'a Local, session: &Session) -> Option<&'a str> {
     (gone || old.close_request.is_some()).then_some(from.as_str())
 }
 
+/// How a session that `id` took over from, at any depth, took the relayed message `request`, and true while a steer of
+/// it there is still unconfirmed (the sender retries): the website retries in the thread's session now, so after a
+/// switch or project move it reaches one with no record of it (#1579). That holds from the switch on, before Core
+/// closes the old session: the website may name this one first, and the old one takes no message meanwhile
+/// (`SWITCHING`); a failed switch closes this one, which the website never named. A tell counts as `deliver` counts it
+/// in one session: any copy but a failed steer. A report counts once it reached the agent (`steered`) or the user
+/// stopped or removed it; one that failed or was lost is delivered again here, so the parent still hears of the turn.
+pub(super) fn taken_before(
+    local: &Local,
+    id: &str,
+    request: &str,
+    report: bool,
+) -> Option<(String, bool)> {
+    let mut session = local.sessions.get(id)?;
+    // Bounded, in case saved history ever holds a loop.
+    for _ in 0..local.sessions.len() {
+        let old = local
+            .sessions
+            .get(session.continued.as_ref()?["from"].as_str()?)?;
+        if let Some(r) = old.receipts.get(request) {
+            let lost = matches!(
+                r.state.as_str(),
+                "failed" | "unknown" | "unknown_after_restart"
+            );
+            if !report || !lost || old.prompts.get(request).is_some_and(|p| p.cancelled) {
+                return Some((r.state.clone(), false));
+            }
+        }
+        if let Some(s) = old.receipts.get(&format!("{request}_steer"))
+            && if report {
+                steered(old, s)
+            } else {
+                s.state != "failed"
+            }
+        {
+            return Some((
+                s.state.clone(),
+                s.state == "accepted" && old.handle.is_some(),
+            ));
+        }
+        session = old;
+    }
+    None
+}
+
 /// Any thread above a child may use it, so no grandchild outlives the threads above it.
 /// A side chat may use the child threads of the thread it was forked from, like its own,
 /// and a session the child threads of the sessions it continued once they closed (#1296).
@@ -535,6 +686,9 @@ fn moved_out(local: &Local, caller: &str, child: &Session) -> bool {
             .filter_map(|r| r.input["parent_session"].as_str())
             .any(|parent| reaches(local, caller, Some(parent)))
 }
+
+/// `thread show --self` when the website couldn't say who this thread's parent is now (#2785).
+const PARENT_UNCONFIRMED: &str = "Cloudroom's website didn't answer, so `parent` is the one this thread started with; the user may have moved it since. Retry to confirm.";
 
 pub(super) const MOVED_OUT: &str = "this child was moved to the top level, out of this thread's tree, so this thread can no longer read, tell or stop it";
 
@@ -627,12 +781,21 @@ pub(super) fn local_parent(local: &Local, sender: &str, id: &str) -> Option<Stri
 
 /// The calling thread under the app's thread ID, as `ROOM_THREAD_ID`, spawn and the website name it, not Core's
 /// session ID (#1803). A shared child or an older start has none: its session ID, which its parent's commands take,
-/// stays.
-fn this_thread(local: &Local, id: &str) -> Option<Value> {
+/// stays. The sandbox's own thread names the parent the website saves now, as `thread list` does, not its start's,
+/// which a move left behind (#2785); `missing`: the website didn't answer, so the start's shows with a note.
+fn this_thread(local: &Local, id: &str, parent: Option<Value>, missing: bool) -> Option<Value> {
     let session = local.sessions.get(id)?;
     let mut thread = item(local, session);
     if let Some(thread_id) = session.thread_id() {
         thread["id"] = json!(thread_id);
+    }
+    // A child started in this sandbox (still one once detached) or a side chat keeps its parent here (relay.rs).
+    if !session.shared_child() && fork_of(session).is_none() {
+        match parent {
+            Some(parent) => thread["parent"] = parent,
+            None if missing => thread["note"] = json!(PARENT_UNCONFIRMED),
+            None => {}
+        }
     }
     // The app names a top-level thread, so Core often has no title: leave it out instead of saying null.
     if thread["title"].is_null() {
@@ -690,9 +853,11 @@ pub(super) fn notice(
             "[Cloudroom] Child thread {name} was interrupted. If the user stopped it, do not restart or replace its work unless they ask."
         ),
         // It continues by itself at the reset or after an account switch (accounts.rs).
-        _ if error
-            .as_deref()
-            .is_some_and(|e| e.contains(crate::runtime::PLAN_LIMIT)) =>
+        // Not Antigravity's quota: nothing resumes it, so its parent resends (#2598).
+        _ if error.as_deref().is_some_and(|e| {
+            e.contains(crate::runtime::PLAN_LIMIT)
+                && !e.starts_with(crate::runtime::antigravity::QUOTA_USED_UP)
+        }) =>
         {
             format!(
                 "[Cloudroom] Child thread {name} failed or its outcome is uncertain. Cause: {} Do not resend its task.",
@@ -1159,14 +1324,20 @@ impl Manager {
     }
 
     /// Resumes parent notices for spawned children after a restart. Turns the restart cut off are
-    /// not reported: the parent stopped too, and the app decides what runs next.
+    /// not reported: the parent stopped too, and the app decides what runs next. One whose notice was already being
+    /// delivered ended before it, so that notice still falls back to the queue (#1579).
     pub(super) fn watch_children(self: &Arc<Self>, local: &Local) {
         for child in local.sessions.values() {
             if notifies(child) {
+                let parent = (child.parent_session.as_ref()).and_then(|p| local.sessions.get(p));
                 let cut = child
                     .receipts
                     .values()
                     .filter(|r| matches!(r.state.as_str(), "unknown" | "unknown_after_restart"))
+                    .filter(|r| {
+                        let steer = notice_ids(&child.session_id, &r.request_id).0;
+                        !parent.is_some_and(|p| p.receipts.contains_key(&steer))
+                    })
                     .map(|r| r.request_id.clone())
                     .collect();
                 self.watch_child(local, child.session_id.clone(), cut);
@@ -1244,9 +1415,12 @@ impl Manager {
                                 .map(|(_, text)| text.clone()),
                             title(c),
                             p.current_request.clone().filter(|_| steer),
-                            report_key(c, r),
+                            // One whose steer fell through repeats only that steer's reply, so it still queues (#1579).
+                            report_key(c, r).or_else(|| (!steer).then(|| json!(c.told_reply))),
                         )),
-                        None if c.close_request.is_some() || c.state == SessionState::Closed => {
+                        None if (c.close_request.is_some() || c.state == SessionState::Closed)
+                            && !steering(p, c) =>
+                        {
                             return;
                         }
                         None => None,
@@ -1343,8 +1517,8 @@ impl Manager {
     }
 
     /// The calling thread itself, for `room-cli status` and `thread show`.
-    pub(crate) fn thread(&self, id: &str) -> Option<Value> {
-        this_thread(&self.local.lock().unwrap(), id)
+    pub(crate) fn thread(&self, id: &str, parent: Option<Value>, missing: bool) -> Option<Value> {
+        this_thread(&self.local.lock().unwrap(), id, parent, missing)
     }
 
     /// The caller's children, or one child with its latest reply: live when idle, else its last completed one.
@@ -1390,6 +1564,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn an_antigravity_quota_failure_asks_its_parent_to_resend() {
+        // Even when the quoted reply happens to carry the plan-limit marker (#2598).
+        let error = format!(
+            "{} Resend the task after it resets. Antigravity said: plan limit (not Cloudroom's).",
+            crate::runtime::antigravity::QUOTA_USED_UP
+        );
+        let text = super::notice("c", None, "failed", Some(error), None);
+        assert!(
+            text.contains("resend the task if it still matters") && !text.contains("Do not resend")
+        );
+    }
+
+    #[test]
     fn thread_output_serves_the_whole_saved_reply_of_a_sleeping_child() {
         let dir = std::env::temp_dir().join(format!("cloudroom-replies-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1423,19 +1610,43 @@ mod tests {
                 json!({"thread_id":"thr_own","parent_thread":"thr_boss"}),
             ),
             ("cr_old", json!({})),
+            ("cr_side", json!({"fork":{"session":"cr_top"}})),
         ] {
             let start =
                 json!({"request_id":"s","command":"start","state":"completed","input":input});
             local.append(id, "receipt", start, None).unwrap();
         }
         let ids = |id| {
-            let t = this_thread(&local, id).unwrap();
+            let t = this_thread(&local, id, None, false).unwrap();
             (t["id"].clone(), t["parent"].clone())
         };
         assert_eq!(ids("cr_top"), (json!("thr_top"), json!(null)));
         assert_eq!(ids("cr_sub_kid"), (json!("cr_sub_kid"), json!("thr_top")));
         assert_eq!(ids("cr_own"), (json!("thr_own"), json!("thr_boss")));
         assert_eq!(ids("cr_old"), (json!("cr_old"), json!(null)));
+        // #2785: the website's current parent, null once the user made it top-level, replaces the start's; one it
+        // couldn't say keeps the start's with a note. A shared child or side chat keeps its parent here.
+        let shown = |id, parent, missing| {
+            let t = this_thread(&local, id, parent, missing).unwrap();
+            (t["parent"].clone(), t["note"].is_string())
+        };
+        assert_eq!(
+            shown("cr_own", Some(json!(null)), false),
+            (json!(null), false)
+        );
+        assert_eq!(
+            shown("cr_own", Some(json!("thr_new")), false),
+            (json!("thr_new"), false)
+        );
+        assert_eq!(shown("cr_own", None, true), (json!("thr_boss"), true));
+        assert_eq!(
+            shown("cr_sub_kid", Some(json!(null)), true),
+            (json!("thr_top"), false)
+        );
+        assert_eq!(
+            shown("cr_side", Some(json!("thr_x")), true),
+            (json!(null), false)
+        );
         // `thread tell` to the parent `status` printed reaches the parent session here, not the website.
         let parent = ids("cr_sub_kid").1;
         let tell = |sender, id| local_parent(&local, sender, id);
@@ -1455,6 +1666,44 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    /// ADR 20261128-121637: a child turn whose agent sent nothing for 10 minutes tells its parent once. A top-level
+    /// thread, and a child whose agent answered, tell nobody.
+    #[test]
+    fn a_silent_child_turn_tells_its_parent_once() {
+        let dir = std::env::temp_dir().join(format!("cloudroom-silent-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut local = Local::open(&dir).unwrap();
+        for (id, input) in [
+            ("top", json!({})),
+            (
+                "kid",
+                json!({"thread_id":"thr_kid","parent_thread":"thr_top"}),
+            ),
+            ("answered", json!({"parent_session":"top"})),
+        ] {
+            let start =
+                json!({"request_id":"s","command":"start","state":"completed","input":input});
+            local.append(id, "receipt", start, None).unwrap();
+            let turn = json!({"state":"starting_turn","request_id":"app_0123456789ab_p1"});
+            local.append(id, "state", turn, None).unwrap();
+        }
+        let running = json!({"state":"running","request_id":"app_0123456789ab_p1"});
+        local.append("answered", "state", running, None).unwrap();
+        let since = local.sessions["kid"].starting_since.unwrap();
+        assert!(silent_children(&mut local, since + SILENT_MS - 1).is_empty());
+        let silent = silent_children(&mut local, since + SILENT_MS);
+        let [(session, key, text)] = silent.as_slice() else {
+            panic!("one silent child: {silent:?}")
+        };
+        assert_eq!(session, "kid");
+        assert!(key.len() <= 40 && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'));
+        assert!(
+            text.contains("room-cli thread stop thr_kid") && text.contains("has not stopped it")
+        );
+        assert!(silent_children(&mut local, since + 2 * SILENT_MS).is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// #2060: inspection and child notices name a thread by its latest title, also after a restart, not its start's.
     #[test]
     fn a_renamed_thread_shows_its_new_title() {
@@ -1468,7 +1717,10 @@ mod tests {
         local
             .append("cr_kid", "title", json!({"title":"B"}), None)
             .unwrap();
-        assert_eq!(this_thread(&local, "cr_kid").unwrap()["title"], "B");
+        assert_eq!(
+            this_thread(&local, "cr_kid", None, false).unwrap()["title"],
+            "B"
+        );
         drop(local);
         let mut local = Local::open(&dir).unwrap();
         assert_eq!(title(&local.sessions["cr_kid"]).as_deref(), Some("B"));
@@ -1547,7 +1799,26 @@ mod tests {
         let start = json!({"request_id":"s","command":"start","state":"completed","input":{}});
         local.append("other", "receipt", start, None).unwrap();
         let use_kid = |local: &Local, caller| may_use(local, caller, &local.sessions["kid"]);
+        // A relayed report the session a switch replaced took counts for the one continuing it once it got there, or
+        // the user stopped or removed it, also before that one closes; a tell in any copy (#1579).
+        for (request, state) in [
+            ("n_ran", "completed"),
+            ("n_failed", "failed"),
+            ("n_stopped", "interrupted"),
+            ("n_removed", "accepted"),
+        ] {
+            let r = json!({"request_id":request,"command":"prompt","state":state,"input":{}});
+            local.append("a", "receipt", r, None).unwrap();
+        }
+        let cancel = json!({"request_id":"c1","command":"cancel","state":"completed","input":{"target_request_id":"n_removed"}});
+        local.append("a", "receipt", cancel, None).unwrap();
         assert!(!use_kid(&local, "b"), "a is still live");
+        let ran = Some(("completed".to_owned(), false));
+        assert_eq!(
+            taken_before(&local, "c", "n_ran", true),
+            ran,
+            "a is still live"
+        );
         for id in ["a", "b"] {
             local
                 .append(id, "state", json!({"state":"closed"}), None)
@@ -1555,6 +1826,16 @@ mod tests {
         }
         drop(local);
         let local = Local::open(&dir).unwrap();
+        for (request, report, taken) in [
+            ("n_ran", true, Some("completed")),
+            ("n_failed", true, None),
+            ("n_failed", false, Some("failed")),
+            ("n_stopped", true, Some("interrupted")),
+            ("n_removed", true, Some("accepted")),
+        ] {
+            let found = taken_before(&local, "c", request, report);
+            assert_eq!(found, taken.map(|s| (s.to_owned(), false)), "{request}");
+        }
         for (caller, allowed) in [
             ("a", true),
             ("b", true),

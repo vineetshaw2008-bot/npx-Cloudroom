@@ -1,4 +1,5 @@
 import type { IconName } from "@cloudroom/shared-ui/icon";
+import { OverlayTriggerHiddenContext } from "@cloudroom/shared-ui/overlay-trigger";
 import type { FollowUpSubmitMode } from "@cloudroom/client-core";
 import {
   memo,
@@ -17,7 +18,7 @@ import type {
   ThreadRuntimeDisplayStatus,
   ThreadTimelineActivePromptMode,
 } from "@cloudroom/domain";
-import type { ComposerView, PluginComposerScope } from "@get-bb/plugin-sdk";
+import type { ComposerView, PluginComposerScope } from "@cloudroom/plugin-sdk";
 import type { ComposerTextEffectSource } from "@/lib/composer-text-effects";
 import { modifierSubmitShortcutLabel } from "./modifier-submit-shortcut";
 import { isKeyboardFocusTarget } from "@/components/layout/useMobileVisualViewportHeight";
@@ -40,11 +41,13 @@ import {
   promptModelShortcuts,
   type AttachmentsConfig,
   type HistoryConfig,
+  type PromptAppCommand,
   type PromptBoxAction,
   type PromptBoxHandle,
   type TypeaheadConfig,
 } from "@/components/promptbox/PromptBoxInternal";
 import { usePromptModePermissionDisplay } from "@/components/promptbox/usePromptModePermissionDisplay";
+import { useAppSlashCommands } from "@/components/promptbox/app-slash-commands";
 import {
   usePromptVoice,
   type PromptVoiceTarget,
@@ -174,6 +177,8 @@ export interface FollowUpPromptBoxProps {
   permissionInToolbar?: boolean;
   typeahead: TypeaheadConfig;
   promptActions?: readonly PromptBoxAction[];
+  /** The thread's own "/" rows (rename, fork, /mcp, ...); useAppSlashCommands adds every composer's rows. */
+  appCommands?: readonly PromptAppCommand[];
   suppressPluginComposerCustomizations?: boolean;
   pluginComposerHost?: PluginComposerHost | null;
   pluginComposerScope?: PluginComposerScope | null;
@@ -250,6 +255,7 @@ function FollowUpPromptBoxWithComposer({
   permissionInToolbar = false,
   typeahead,
   promptActions,
+  appCommands,
   suppressPluginComposerCustomizations,
   pluginComposerHost,
   pluginComposerScope,
@@ -687,7 +693,35 @@ function FollowUpPromptBoxWithComposer({
     ),
     [execution, executionControlsDisabled, permissionControl, permissionInToolbar],
   );
-  const composerElement = (
+  const fastModeCommand = useMemo(
+    () =>
+      executionCommandsEnabled
+        ? promptFastModeCommand(execution.serviceTier)
+        : undefined,
+    [execution.serviceTier, executionCommandsEnabled],
+  );
+  const modelShortcutCommands = useMemo(
+    () =>
+      canSwitchModel && threadProviderId
+        ? promptModelShortcuts(execution, {
+            providerId: threadProviderId,
+            models:
+              cloudShortcutModels ??
+              [...execution.model.options, ...execution.model.moreOptions].map(
+                ({ value }) => value,
+              ),
+          })
+        : undefined,
+    [canSwitchModel, cloudShortcutModels, execution, threadProviderId],
+  );
+  const allAppCommands = useAppSlashCommands({
+    execution,
+    permission: permissionPickerDisabled ? null : permission,
+    canSwitchModel,
+    executionCommandsEnabled,
+    viewCommands: appCommands,
+  });
+  const composerBody = (
     <div
       ref={composerInteractionRef}
       className="relative z-20"
@@ -700,6 +734,7 @@ function FollowUpPromptBoxWithComposer({
     >
       <PromptBoxWithScrollAnchor
         id={id}
+        autoFocus={!(paneContext?.isHidden ?? false)}
         promptBoxRef={promptBoxRef}
         voice={voice}
         minHeight={FOLLOW_UP_PROMPT_BOX_MIN_HEIGHT}
@@ -768,17 +803,9 @@ function FollowUpPromptBoxWithComposer({
         }}
         typeahead={typeahead}
         reasoning={executionCommandsEnabled ? execution.reasoning : undefined}
-        fastMode={
-          executionCommandsEnabled ? promptFastModeCommand(execution.serviceTier) : undefined
-        }
-        modelShortcuts={
-          canSwitchModel && threadProviderId
-            ? promptModelShortcuts(execution, {
-                providerId: threadProviderId,
-                models: cloudShortcutModels ?? [...execution.model.options, ...execution.model.moreOptions].map(({ value }) => value),
-              })
-            : undefined
-        }
+        fastMode={fastModeCommand}
+        modelShortcuts={modelShortcutCommands}
+        appCommands={allAppCommands}
         attachments={attachments}
         promptActions={promptActions}
         suppressPluginComposerCustomizations={
@@ -810,6 +837,13 @@ function FollowUpPromptBoxWithComposer({
         </div>
       ) : null}
     </div>
+  );
+  // Hidden, not unmounted, while a question waits: close its popovers and
+  // menus, or they jump to the window's top-left corner.
+  const composerElement = (
+    <OverlayTriggerHiddenContext.Provider value={hasPendingInteraction}>
+      {composerBody}
+    </OverlayTriggerHiddenContext.Provider>
   );
 
   return (

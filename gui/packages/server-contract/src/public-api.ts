@@ -866,6 +866,12 @@ export const publicApiRoutes = {
       request: noRequest<PathId>(),
       response: jsonResponse<HostActionResponse>(),
     }),
+    forget: defineRoute({
+      path: "/hosts/:id/forget",
+      method: "post",
+      request: noRequest<PathId>(),
+      response: jsonResponse<HostActionResponse>(),
+    }),
     delete: defineRoute({
       path: "/hosts/:id",
       method: "delete",
@@ -1549,7 +1555,7 @@ export const publicApiRoutes = {
       path: "/threads/:id/output",
       method: "get",
       request: noRequest<PathId>(),
-      response: jsonResponse<{ output: string | null; partialOutput?: string; error?: string | null; interruption?: SystemThreadInterruptedEventData | null }>(),
+      response: jsonResponse<{ output: string | null; outputInProgress?: true; partialOutput?: string; error?: string | null; interruption?: SystemThreadInterruptedEventData | null }>(),
     }),
     events: defineRoute({
       path: "/threads/:id/events",

@@ -20,6 +20,7 @@ import type {
   LoggedPendingInteractionWorkSessionDeps,
 } from "../types.js";
 import {
+  forgetReportedRunningThreads,
   interruptActiveThreadsForHost,
   reconcileDaemonReportedThreads,
 } from "../services/threads/thread-lifecycle.js";
@@ -30,6 +31,7 @@ import {
 } from "../services/threads/background-task-reconciliation.js";
 import { queueChildThreadLostBackgroundWorkNotifications } from "../services/threads/child-thread-notifications.js";
 import { interruptEnvironmentProvisioningForHost } from "../services/environments/environment-engine.js";
+import { withDaemonExit } from "../services/system/auth-failure-telemetry.js";
 
 const DAEMON_RESTARTED_PENDING_INTERACTION_REASON =
   "Host daemon restarted while awaiting user interaction; retry the thread to continue";
@@ -61,10 +63,25 @@ function rememberLostBackgroundTasks(
   for (const [threadId, tasks] of lost) {
     kept.set(threadId, [...(kept.get(threadId) ?? []), ...tasks]);
   }
-  // An interrupted turn resumes by itself, and Claude tells it what ended.
+  // An interrupted turn usually resumes by itself, and its retry says the
+  // restart ended it (#2732). No retry runs for a turn started before a
+  // reboot or past the retry limit.
   for (const { threadId } of interrupted?.threads ?? []) kept.delete(threadId);
   lostBackgroundTasksByHostId.set(hostId, kept);
   return kept;
+}
+
+/** Its "stopped" is only provisional: the same daemon may still report its end. */
+export function isLostBackgroundTask(
+  hostId: string,
+  task: { threadId: string; itemId: string },
+): boolean {
+  return (
+    lostBackgroundTasksByHostId
+      .get(hostId)
+      ?.get(task.threadId)
+      ?.some(({ itemId }) => itemId === task.itemId) ?? false
+  );
 }
 
 /** A job settled while its daemon was away finished after all. */
@@ -145,10 +162,18 @@ export async function handleHostSessionOpened(
         hostId: args.hostId,
         reason: DAEMON_RESTARTED_PENDING_INTERACTION_REASON,
       });
-      const interrupted = interruptActiveThreadsForHost(deps, {
-        hostId: args.hostId,
-        reason: "host-daemon-restarted",
-      });
+      const interrupted = withDaemonExit(
+        {
+          dataDir: deps.config.dataDir,
+          hostId: args.hostId,
+          since: args.previousSession.createdAt,
+        },
+        () =>
+          interruptActiveThreadsForHost(deps, {
+            hostId: args.hostId,
+            reason: "host-daemon-restarted",
+          }),
+      );
       lost = rememberLostBackgroundTasks(
         args.hostId,
         settleDanglingBackgroundTasks(deps, { hostId: args.hostId }),
@@ -168,7 +193,11 @@ export async function handleHostSessionOpened(
 
   await reconcileDaemonReportedThreads(deps, {
     activeThreadIds: args.activeThreads.map((thread) => thread.threadId),
+    turnEndedThreadIds: args.activeThreads
+      .filter((thread) => thread.turnEnded)
+      .map((thread) => thread.threadId),
     hostId: args.hostId,
+    sessionId: args.openedSession.id,
     sameDaemonInstance,
   });
   if (lost) {
@@ -185,6 +214,7 @@ export function handleDaemonSocketClosed(
   deps.logger.info({ sessionId: args.sessionId }, "Daemon WebSocket closed");
   deps.hub.unregisterDaemon(args.sessionId);
   deps.sharedPorts.clearHostConnectCapability(args.sessionId);
+  forgetReportedRunningThreads(args.sessionId);
 
   const session = deps.db
     .select()
@@ -267,6 +297,7 @@ export function startRunningTurnDeadlinesAfterRestart(
       startRunningTurnDeadline(deps, hostId);
     }
   }
+  deps.pendingInteractions.resumeResolvingInteractionsAfterRestart();
 }
 
 export function handleHostRemoved(
@@ -287,6 +318,7 @@ export function handleHostRemoved(
   }
 
   closeSession(deps.db, deps.hub, args.sessionId, "expired");
+  forgetReportedRunningThreads(args.sessionId);
   deps.hub.closeDaemonSession(args.sessionId, "expired");
   deps.terminalSessions.handleDaemonSessionClosed({
     sessionId: args.sessionId,
@@ -316,10 +348,6 @@ function completeDaemonDisconnectGrace(
     return;
   }
 
-  interruptPendingInteractionsForHostThreads(deps, {
-    hostId: args.hostId,
-    reason: DAEMON_DISCONNECTED_PENDING_INTERACTION_REASON,
-  });
   rememberLostBackgroundTasks(
     args.hostId,
     settleDanglingBackgroundTasks(deps, args),
@@ -339,6 +367,10 @@ function completeDaemonActiveWorkDisconnectGrace(
     hostId: args.hostId,
     reason: "host-daemon-restarted",
     cause: "host-connection-lost",
+  });
+  interruptPendingInteractionsForHostThreads(deps, {
+    hostId: args.hostId,
+    reason: DAEMON_DISCONNECTED_PENDING_INTERACTION_REASON,
   });
   rememberLostBackgroundTasks(args.hostId, new Map(), interrupted);
 }

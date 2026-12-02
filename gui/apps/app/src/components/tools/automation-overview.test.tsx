@@ -10,14 +10,14 @@ import {
 } from "@testing-library/react";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { CompactViewportOverrideProvider } from "@cloudroom/shared-ui/hooks/use-compact-viewport";
-import { AutomationOverviewView } from "bb-plugin-automations/overview-view";
+import { AutomationOverviewView } from "room-plugin-automations/overview-view";
 import { focusWithKeyboard } from "@/test/keyboard-focus";
 import type {
   AutomationResponse,
   AutomationsOverviewResponse,
-} from "bb-plugin-automations/rpc-types";
+} from "room-plugin-automations/rpc-types";
 
-vi.mock("@get-bb/plugin-sdk/app", () => ({
+vi.mock("@cloudroom/plugin-sdk/app", () => ({
   experimental_ProviderIcon: ({ provider }: { provider: { id: string } }) => (
     <span data-provider-icon={provider.id} />
   ),
@@ -294,8 +294,7 @@ describe("AutomationOverviewView", () => {
             { id: "proj_2", name: "notes", path: null, github: null },
           ],
           onAdd: async () => {},
-          locked: false,
-          onUpgrade: () => {},
+          onAddProject: () => {},
         }}
       />,
     );
@@ -318,6 +317,52 @@ describe("AutomationOverviewView", () => {
     fireEvent.click(item(/^Off/));
     expect(screen.getByText("Old cleanup")).toBeTruthy();
     expect(screen.queryByText("Notes sync")).toBeNull();
+  });
+
+  it("stays on All when a picked repo's only loop turns off and on again (#2869)", () => {
+    const base = INSTALLED_AUTOMATIONS[0]!;
+    if ("problem" in base.automation) throw new Error("Expected a loop");
+    const entries = (notesOn: boolean) => [
+      base,
+      {
+        automation: {
+          ...base.automation,
+          id: "auto_notes",
+          projectId: "proj_2",
+          name: "Notes sync",
+          enabled: notesOn,
+        },
+        project: { id: "proj_2", name: "notes" },
+      },
+    ];
+    // null: the list reloads, as after Retry.
+    const view = (notesOn: boolean | null) => (
+      <AutomationOverviewView
+        entries={notesOn === null ? null : entries(notesOn)}
+        error={null}
+        onRetry={() => {}}
+        onOpenDetail={() => {}}
+        onEnabledChange={async () => {}}
+        onPriorityChange={async () => {}}
+        onCreateViaChat={() => {}}
+        activeMode="installed"
+        onModeChange={() => {}}
+      />
+    );
+    const { rerender } = render(view(true));
+    const pressed = (name: RegExp) =>
+      within(screen.getByRole("navigation", { name: "Repos" }))
+        .getByRole("button", { name })
+        .getAttribute("aria-pressed");
+    fireEvent.click(screen.getByRole("button", { name: /^notes/ }));
+    rerender(view(null));
+    rerender(view(true));
+    expect(pressed(/^notes/)).toBe("true");
+    rerender(view(false));
+    rerender(view(true));
+    expect(pressed(/^All/)).toBe("true");
+    expect(screen.getByText("Nightly digest")).toBeTruthy();
+    expect(screen.getByText("Notes sync")).toBeTruthy();
   });
 
   it("uses compact, icon-free sort options and preserves disabled state", () => {
@@ -621,8 +666,7 @@ describe("AutomationOverviewView", () => {
             { id: "proj_1", name: "Repo one", path: "/repo-one", github: null },
           ],
           onAdd,
-          locked: false,
-          onUpgrade: () => {},
+          onAddProject: () => {},
         }}
       />,
     );
@@ -638,6 +682,95 @@ describe("AutomationOverviewView", () => {
         "cloud",
       ),
     );
+  });
+
+  it("defaults templates to Local on Free and warns before switching to Cloud", async () => {
+    const onAdd = vi.fn().mockResolvedValue(undefined);
+    render(
+      <AutomationOverviewView
+        entries={[]}
+        error={null}
+        onRetry={() => {}}
+        onOpenDetail={() => {}}
+        onEnabledChange={async () => {}}
+        onPriorityChange={async () => {}}
+        onCreateViaChat={() => {}}
+        activeMode="templates"
+        onModeChange={() => {}}
+        templates={{
+          projects: [
+            { id: "proj_1", name: "Repo one", path: "/repo-one", github: null },
+          ],
+          freePlan: true,
+          onAdd,
+          onAddProject: () => {},
+        }}
+      />,
+    );
+    fireEvent.click(
+      screen.getByRole("button", { name: "Add Security sweep to repos" }),
+    );
+    expect(
+      screen.queryByText(/10 free Cloud threads\/month/),
+    ).toBeNull();
+    fireEvent.click(await screen.findByRole("checkbox"));
+    fireEvent.click(screen.getByRole("button", { name: "Add to 1 repo" }));
+    await waitFor(() =>
+      expect(onAdd).toHaveBeenCalledWith(
+        expect.objectContaining({ name: "Security sweep" }),
+        ["proj_1"],
+        "local",
+      ),
+    );
+
+    fireEvent.click(
+      screen.getByRole("button", { name: "Add Security sweep to repos" }),
+    );
+    fireEvent.click(await screen.findByRole("button", { name: "Cloud" }));
+    expect(
+      screen.getByText(/10 free Cloud threads\/month/),
+    ).toBeTruthy();
+    fireEvent.click(screen.getByRole("checkbox"));
+    fireEvent.click(screen.getByRole("button", { name: "Add to 1 repo" }));
+    await waitFor(() =>
+      expect(onAdd).toHaveBeenLastCalledWith(
+        expect.objectContaining({ name: "Security sweep" }),
+        ["proj_1"],
+        "cloud",
+      ),
+    );
+  });
+
+  it("offers Add project instead of an empty search when there are no projects (#997)", async () => {
+    const onAddProject = vi.fn();
+    render(
+      <AutomationOverviewView
+        entries={[]}
+        error={null}
+        onRetry={() => {}}
+        onOpenDetail={() => {}}
+        onEnabledChange={async () => {}}
+        onPriorityChange={async () => {}}
+        onCreateViaChat={() => {}}
+        activeMode="templates"
+        onModeChange={() => {}}
+        templates={{
+          projects: [],
+          onAdd: async () => {},
+          onAddProject,
+        }}
+      />,
+    );
+    fireEvent.click(
+      screen.getByRole("button", { name: "Add Security sweep to repos" }),
+    );
+    const addProject = await screen.findByRole("button", {
+      name: "Add project",
+    });
+    expect(screen.queryByLabelText("Search repos")).toBeNull();
+    expect(screen.queryByText("No repos match.")).toBeNull();
+    fireEvent.click(addProject);
+    expect(onAddProject).toHaveBeenCalledOnce();
   });
 
   it("tags loops whose last run failed", () => {

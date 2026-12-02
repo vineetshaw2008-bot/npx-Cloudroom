@@ -1,10 +1,11 @@
 import { createHash } from "node:crypto";
-import { commandGuardBlockReason } from "@get-bb/plugin-sdk/internal/command-guard";
+import { commandGuardBlockReason } from "@cloudroom/plugin-sdk/internal/command-guard";
 import { cloudroomCommands, cloudroomThreads, deleteThreadEventSuffixInTransaction, events, listOpenBackgroundTaskItemRowsForThread, threads, threadConversationOutlines, threadSearchSegments, getThread, type DbConnection, type DbQueryConnection, type DbTransaction, type AppendStoredThreadEventArgs } from "@cloudroom/db";
 import { and, desc, eq, gt } from "drizzle-orm";
 import { appendThreadEventsInTransaction, appendThreadProvisioningEventInTransaction } from "../threads/thread-events.js";
 import { markCustomInstructionsLost } from "../threads/custom-instructions.js";
 import { CORE_PLAN_LIMIT, LIMIT_RESUME } from "../system/plan-limit-telemetry.js";
+import { cloudTurnsElsewhere, emitPluginTurnFailed } from "../plugins/plugin-thread-events.js";
 import { LEGACY_CODEX_GOAL_EXTENSION_KIND, CLOUD_AGENT_GONE_STATES, THREAD_ACCOUNT_SWITCH_OPERATION, cloudBackgroundCommandEnd, cloudBackgroundCommandEvent, cloudDeltaEvent, cloudItemEvent, codexItemEvent, isStreamDeltaEvent, joinStreamDeltas, reasoningLevelSchema, serviceTierSchema, threadEventSchema, threadScope, turnScope, encodeClientTurnRequestIdNumber, type ProvisioningTranscriptEntry, type SystemThreadProvisioningStatus, type ThreadEvent, type ThreadEventTurnStatus, type CloudBackgroundCommand } from "@cloudroom/domain";
 import { z } from "zod";
 import { cloudAccountSwitch } from "./account-switches.js";
@@ -277,7 +278,9 @@ export function projectRecords(
   records: readonly SessionRecord[],
   codexOutage = false,
 ): ThreadEvent["type"][] {
-  return db.transaction((tx) => {
+  let cloudPlanLimit = false;
+  let receiptPlanLimit = false;
+  const types = db.transaction((tx) => {
     // The newest streamed piece, not yet written, so the next piece can join it.
     const held: { piece: AppendStoredThreadEventArgs | null } = { piece: null };
     // Where Codex output goes for the newest request, looked up once per request and started turn, not per frame.
@@ -341,6 +344,9 @@ export function projectRecords(
         return tx.select({ data: events.data }).from(events).where(and(eq(events.threadId, threadId), eq(events.type, "system/error"), gt(events.sequence, turn))).orderBy(desc(events.sequence)).limit(1).get();
       };
       const error = receipt.error ? codexErrorFields(receipt.error, codexOutage) : null;
+      if (["failed", "unknown", "unknown_after_restart"].includes(receipt.state) && error?.message.includes(CORE_PLAN_LIMIT)) {
+        receiptPlanLimit = true;
+      }
       if (["failed", "unknown", "unknown_after_restart"].includes(receipt.state) && error && !projected.some((event) => event.type === "system/error" && event.message === error.message) && !sameError(JSON.parse(lastError()?.data ?? "{}"), error.message)) {
         emit({ type: "system/error", scope: threadScope(), threadId, ...error });
       }
@@ -376,7 +382,10 @@ export function projectRecords(
     if (record.kind === "rewind" && typeof data.id === "string") {
       const checkpoints = tx.select({ data: events.data }).from(events).where(and(eq(events.threadId, threadId), eq(events.type, "system/operation"))).all();
       const checkpoint = checkpoints.map((row) => JSON.parse(row.data)).find((event) => event.operation === "checkpoint" && event.metadata?.id === data.before);
-      const cutoff = typeof checkpoint?.metadata?.request_id === "string" ? requestedTurns(tx, threadId).get(roomRequestId(checkpoint.metadata.request_id))?.sequence : undefined;
+      const cutoffRequestId = typeof checkpoint?.metadata?.request_id === "string"
+        ? checkpoint.metadata.request_id
+        : typeof data.before === "string" ? data.before : undefined;
+      const cutoff = cutoffRequestId ? requestedTurns(tx, threadId).get(roomRequestId(cutoffRequestId))?.sequence : undefined;
       if (cutoff !== undefined) {
         const last = tx.select({ sequence: events.sequence }).from(events).where(eq(events.threadId, threadId)).orderBy(desc(events.sequence)).get();
         deleteThreadEventSuffixInTransaction(tx, { threadId, cutoffSequence: cutoff, oldMaxSequence: last?.sequence ?? cutoff });
@@ -414,14 +423,14 @@ export function projectRecords(
       const context = data.contextUsage && typeof data.contextUsage === "object" ? object.parse(data.contextUsage) : data;
       const used = typeof context.tokens === "number" ? context.tokens : typeof context.used === "number" ? context.used : typeof context.usedTokens === "number" ? context.usedTokens : null;
       const total = typeof context.contextWindow === "number" ? context.contextWindow : typeof context.total === "number" ? context.total : typeof context.modelContextWindow === "number" ? context.modelContextWindow : null;
+      // Core reads usage after the turn ends, so a follow-up may already own saved.turnId. Credit the last started turn.
+      const usageTurn = lastStartedTurn(tx, threadId);
       emit({
         type: "thread/contextWindowUsage/updated",
-        scope: threadScope(),
+        scope: usageTurn ? turnScope(usageTurn) : threadScope(),
         threadId, providerThreadId: saved.nativeId,
         contextWindowUsage: { usedTokens: used, modelContextWindow: total, estimated: harness === "pi" },
       });
-      // Core reads usage after the turn ends, so a follow-up may already own saved.turnId. Credit the last started turn.
-      const usageTurn = lastStartedTurn(tx, threadId);
       if (data.tokens && data.lastUsage && usageTurn) {
         const totals = object.parse(data.tokens);
         const last = object.parse(data.lastUsage);
@@ -457,7 +466,10 @@ export function projectRecords(
         const waiting = status !== "error" && status !== "stopping" && !saved.queuePaused && unstartedTurn(tx, threadId);
         // A wake restarts an idle thread's agent (`resuming`) with nothing to run: it stays idle, so its row neither spins nor jumps up.
         const wake = state === "resuming" && !waiting && getThread(tx, threadId)?.status === "idle";
-        if (!wake) saveStatus(tx, threadId, waiting ? "active" : status, status === "error" ? coreFailure(state, data) : undefined, record.timestamp_ms);
+        const entered = !wake && saveStatus(tx, threadId, waiting ? "active" : status, status === "error" ? coreFailure(state, data) : undefined, record.timestamp_ms);
+        if (entered && status === "error" && !cloudTurnsElsewhere.has(threadId) && ((typeof data.reason === "string" && data.reason.includes(CORE_PLAN_LIMIT)) || receiptPlanLimit)) {
+          cloudPlanLimit = true;
+        }
       }
       if (status === "error") emit({
         type: "system/error", scope: threadScope(), threadId,
@@ -643,4 +655,8 @@ export function projectRecords(
     appendThreadEventsInTransaction(tx, takeHeld());
     return types;
   });
+  if (cloudPlanLimit && getThread(db, threadId)?.status === "error") {
+    emitPluginTurnFailed(threadId);
+  }
+  return types;
 }

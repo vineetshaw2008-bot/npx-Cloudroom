@@ -1,5 +1,6 @@
 import { useEffect, useId, useRef, useState } from "react";
 import { useMutation, useQueryClient, type QueryClient } from "@tanstack/react-query";
+import { COMPUTER } from "@cloudroom/domain/computer-name";
 import { Button } from "@cloudroom/shared-ui/button";
 import { Icon } from "@cloudroom/shared-ui/icon";
 import { PersistentResponsiveDrawerShell } from "@cloudroom/shared-ui/responsive-overlay";
@@ -13,6 +14,16 @@ import { openUrlInExternalBrowser } from "@/lib/url-open-routing";
 import { CLOUD_LOGIN_FIXED_EVENT } from "@/lib/cloud-reconnect";
 
 export type AntigravityCloudDialogMode = "google" | "key";
+
+/** Where an Antigravity login runs. Cloud and this computer sign in apart, so each sign-in shows it plainly. */
+export function AntigravityLoginPlace({ cloud }: { cloud: boolean }) {
+  return (
+    <span className="inline-flex w-fit shrink-0 items-center gap-1.5 rounded-md border border-primary/40 bg-primary/10 px-2 py-0.5 text-xs font-semibold text-primary-text">
+      <Icon name={cloud ? "Cloud" : "Laptop"} className="size-3.5" aria-hidden />
+      {cloud ? "Cloud threads" : `This ${COMPUTER} · Local threads`}
+    </span>
+  );
+}
 
 async function applyAntigravityResult(
   query: QueryClient,
@@ -182,12 +193,39 @@ function useAntigravityCloudFlow(
 }
 
 /** One-line Cloud sign-in bar under the new-thread composer. */
-export function AntigravityCloudLogin(_props?: { composer?: boolean }) {
-  const account = useCloudroomAccount().data?.account?.id;
-  return account ? <ComposerLogin key={account} account={account} /> : null;
+export function AntigravityCloudLogin({ state }: { state: "checking" | "unavailable" | "signed_out" }) {
+  const accountQuery = useCloudroomAccount();
+  const query = useQueryClient();
+  const account = accountQuery.data?.account?.id;
+  if (account) return <ComposerLogin key={account} account={account} state={state} />;
+  // No account answer yet, so the status check can't run: still say why Send is blocked.
+  if (accountQuery.isSuccess && state !== "unavailable") return null;
+  return accountQuery.isError || state === "unavailable"
+    ? <AgyCheckFailed onRetry={() => void retryAgyChecks(query)} />
+    : <div className="px-[18px] pt-2 text-xs text-muted-foreground">Checking Antigravity…</div>;
 }
 
-function ComposerLogin({ account }: { account: string }) {
+function retryAgyChecks(query: QueryClient, status?: { refetch: () => Promise<unknown> }) {
+  void status?.refetch();
+  void query.invalidateQueries({ queryKey: ["cloudroom-account"] });
+  return query.invalidateQueries({ queryKey: ["cloudroom-connection"] });
+}
+
+function AgyCheckFailed({ onRetry, inline }: { onRetry: () => void; inline?: boolean }) {
+  const body = (
+    <>
+      <Icon name="AlertTriangle" className="size-3.5 shrink-0 text-warning-text" aria-hidden />
+      Couldn't check Antigravity.
+      <button type="button" className="font-medium text-primary-text hover:underline" onClick={onRetry}>
+        Retry
+      </button>
+    </>
+  );
+  return inline ? body : <div className="flex flex-wrap items-center gap-1.5 px-[18px] pt-2 text-xs text-muted-foreground">{body}</div>;
+}
+
+// Stays mounted while the status rechecks, so a Google code being pasted isn't lost (#2637).
+function ComposerLogin({ account, state }: { account: string; state: "checking" | "unavailable" | "signed_out" }) {
   const {
     status,
     mode,
@@ -200,6 +238,7 @@ function ComposerLogin({ account }: { account: string }) {
     canRetryCode,
     submit,
   } = useAntigravityCloudFlow(account);
+  const query = useQueryClient();
   const quiet = (label: string, onClick: () => void, disabled = busy) => (
     <button
       type="button"
@@ -217,10 +256,14 @@ function ComposerLogin({ account }: { account: string }) {
   );
   return (
     <div className="flex flex-wrap items-center gap-1.5 px-[18px] pt-2 text-xs text-muted-foreground">
-      {!mode ? (
+      {!mode && state === "checking" ? (
+        "Checking Antigravity…"
+      ) : !mode && state === "unavailable" ? (
+        <AgyCheckFailed inline onRetry={() => void retryAgyChecks(query, status)} />
+      ) : !mode ? (
         <>
-          <Icon name="AlertTriangle" className="size-3.5 shrink-0 text-warning-text" aria-hidden />
-          Antigravity isn't connected.
+          <AntigravityLoginPlace cloud />
+          Cloud can't use your {COMPUTER}'s Antigravity login.
           <button
             type="button"
             className="font-medium text-primary-text hover:underline disabled:opacity-50"
@@ -369,11 +412,18 @@ function AntigravityCloudDialogBody({
     >
       <div className="space-y-5">
         <div className="space-y-2">
+          <AntigravityLoginPlace cloud />
           <h2 id={titleId} className="text-xl font-semibold">
             {title}
           </h2>
           <p id={descriptionId} className="text-sm text-muted-foreground">
-            {description}
+            {description}{" "}
+            {showingKey ? null : (
+              <>
+                This login is for <strong className="font-semibold text-foreground">Cloud threads only</strong>. Your{" "}
+                {COMPUTER}'s Antigravity sign-in stays on your {COMPUTER}.
+              </>
+            )}
           </p>
         </div>
 

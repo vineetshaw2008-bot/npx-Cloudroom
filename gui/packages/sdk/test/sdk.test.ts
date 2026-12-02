@@ -2,9 +2,9 @@ import { describe, expect, it } from "vitest";
 import { z } from "zod";
 import type { Environment, JsonValue } from "@cloudroom/domain";
 import { createRoomSdk } from "../src/core.js";
-import { createHttpTransport } from "../src/transport-http.js";
+import { createHttpTransport } from "../src/http.js";
 import { ThreadWaitTimeoutError } from "../src/areas/threads.js";
-import type { FetchImplementation } from "../src/response.js";
+import type { FetchImplementation } from "../src/http.js";
 
 interface CapturedRequest {
   bodyText: string | undefined;
@@ -1526,7 +1526,7 @@ describe("@cloudroom/sdk", () => {
     expect(
       queue.requests.map((request) => `${request.method} ${request.url}`),
     ).toEqual([
-      "GET http://bb.test/api/v1/queued-messages?",
+      "GET http://bb.test/api/v1/queued-messages",
       "POST http://bb.test/api/v1/threads/thr_123/queued-messages/qm_1/send",
       "DELETE http://bb.test/api/v1/threads/thr_123/queued-messages/qm_1",
     ]);
@@ -1631,7 +1631,7 @@ describe("@cloudroom/sdk", () => {
       ],
     });
 
-    expect(queue.requests[0].url).toBe("http://bb.test/api/v1/threads/count?");
+    expect(queue.requests[0].url).toBe("http://bb.test/api/v1/threads/count");
     expect(queue.requests[1].url).toBe(
       "http://bb.test/api/v1/threads/count?status=active&hostId=host_a&providerId=codex&projectId=proj_123&parentThreadId=none&groupBy=host",
     );
@@ -1733,6 +1733,7 @@ describe("@cloudroom/sdk", () => {
       sourceDisplay: "npm · @bb/notes · tracks compatible",
       updateState: {},
       enabled: true,
+      alwaysEnabled: false,
       description: "Notes",
       name: "Notes",
       screenshots: [],
@@ -2156,7 +2157,7 @@ describe("@cloudroom/sdk", () => {
               name: "local-skill",
               description: null,
               provider: null,
-              scope: "bb-user",
+              scope: "room-user",
               pluginId: null,
               filePath: "/skills/local-skill/SKILL.md",
               manageable: true,

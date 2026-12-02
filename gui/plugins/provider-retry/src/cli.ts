@@ -1,4 +1,4 @@
-import type { BbPluginApi, PluginCliContext } from "@get-bb/plugin-sdk";
+import type { RoomPluginApi, PluginCliContext } from "@cloudroom/plugin-sdk";
 import {
   findQueuedRetry,
   listQueuedRetries,
@@ -16,9 +16,11 @@ function requestedThreadId(
 
 function textQueuedRetry(queued: QueuedRetry): string {
   const retry =
-    queued.sendAt === null
-      ? "pending"
-      : `retrying ${new Date(queued.sendAt).toISOString()}`;
+    queued.failureReason !== null
+      ? `failed, \`room-cli thread queue send ${queued.threadId} ${queued.id}\` sends it again: ${queued.failureReason}`
+      : queued.sendAt === null
+        ? "pending"
+        : `retrying ${new Date(queued.sendAt).toISOString()}`;
   return `${queued.threadId}\t${queued.id}\t${retry}`;
 }
 
@@ -31,7 +33,7 @@ function textQueuedRetry(queued: QueuedRetry): string {
  * schedule, and this reads and acts on it. `retry` is a Send-now and `cancel`
  * is a cancel, so both do exactly what the queued card's buttons do.
  */
-export function registerProviderRetryCli(room: BbPluginApi): void {
+export function registerProviderRetryCli(room: RoomPluginApi): void {
   room.cli.register({
     name: "provider-retry",
     summary: "Manage pending automatic provider retries",

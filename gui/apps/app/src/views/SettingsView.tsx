@@ -1,4 +1,5 @@
 import { AutoDeleteSettingsSection } from "@/components/settings/AutoDeleteSettingsSection";
+import { ThreadAccessSettingsSection } from "@/components/settings/ThreadAccessSettingsSection";
 import { CloudEnvironmentSettingsSection } from "@/components/settings/CloudEnvironmentSettingsSection";
 import { DefaultsSettingsSection } from "@/components/settings/DefaultsSettingsSection";
 import { MachineEnvironmentSettings } from "@/components/settings/MachineEnvironmentSettings";
@@ -15,12 +16,8 @@ import {
   builtInThemes,
   defaultAppSettings,
   defaultAppTheme,
-  defaultExperiments,
-  experimentKeys,
   managedBranchPrefixSchema,
   type AppTheme,
-  type ExperimentKey,
-  type Experiments,
   type FaviconColorPreference,
   type PluginThemeMeta,
 } from "@cloudroom/domain";
@@ -54,8 +51,10 @@ import {
   type ThemePreference,
 } from "@/hooks/useTheme";
 import { useHostDaemon, useLocalHostDaemonAccess } from "@/hooks/useHostDaemon";
+import { useOpenAtLoginSetting } from "@/hooks/useDesktopUpdateInfo";
 import { useAppThemePreview } from "@/hooks/useAppThemePreview";
 import { useBrandMark } from "@/hooks/useBrandMark";
+import { useSlowBackgroundAnimations } from "@/hooks/useSlowBackgroundAnimations";
 import {
   useCloudIconStyle,
   type CloudIconStyle,
@@ -66,7 +65,10 @@ import {
   ProvidersSettingsSection,
 } from "@/components/settings/ProvidersSettingsSection";
 import { CodeRendererSettings } from "@/components/settings/CodeRendererSettings";
-import { CollapseSubagentsSetting } from "@/components/settings/CollapseSubagentsSetting";
+import {
+  CollapseSubagentsSetting,
+  SubagentBarSetting,
+} from "@/components/settings/CollapseSubagentsSetting";
 import { SidebarThreadListSetting } from "@/components/settings/SidebarThreadListSetting";
 import { SidebarFooterSettings } from "@/components/settings/SidebarFooterSettings";
 import { SidebarNavigationSetting } from "@/components/settings/SidebarNavigationSetting";
@@ -83,7 +85,6 @@ import {
 import { PluginsOverview } from "@/components/plugin/PluginsOverview";
 import { PluginDetailPaneView } from "@/views/ToolsView";
 import { SETTINGS_PLUGIN_ROUTE_PATH } from "@/lib/route-paths";
-import { PluginSettingsPage } from "@/components/plugin/PluginSettings";
 import { PluginSettingsSections } from "@/components/plugin/PluginSettingsSections";
 import { FileOpenersSettingsSection } from "@/components/settings/FileOpenersSettingsSection";
 import { VoiceInputSettingsSection } from "@/components/settings/VoiceInputSettingsSection";
@@ -97,13 +98,12 @@ import {
   ThreadNamingSettingsSection,
   ThreadPurposeSettingsSection,
 } from "@/components/settings/ThreadNamingSettingsSection";
-import { CommunitySettingsSection } from "@/components/settings/CommunitySettingsSection";
-import { UpdatesSettingsSection } from "@/components/settings/UpdatesSettingsSection";
+import { AboutSettingsSection } from "@/components/settings/AboutSettingsSection";
 import { KeyboardSettingsSection } from "@/components/settings/KeyboardSettingsSection";
 import { BrowserSettingsSection } from "@/components/settings/BrowserSettingsSection";
 import { AdvancedMachineSettings, MachinesSettingsSection } from "@/components/settings/MachinesSettingsSection";
 import { CloudroomAccountSettings } from "@/components/settings/CloudroomAccountSettings";
-import { InviteSettingsCard } from "@/components/InviteOffer";
+import { ReferralsSettingsSection } from "@/components/settings/ReferralsSettingsSection";
 import { ProjectsSettingsSection } from "@/components/settings/ProjectsSettingsSection";
 import { ArchivedThreadsSettingsSection } from "@/components/settings/ArchivedThreadsSettingsSection";
 import { ImportChatsSettingsSection } from "@/components/settings/ImportChats";
@@ -114,7 +114,6 @@ import { MarketplacesSettingsSection } from "@/components/settings/MarketplacesS
 import {
   useUpdateGeneralSettings,
   useUpdateAppearance,
-  useUpdateExperiments,
 } from "@/hooks/mutations/settings-mutations";
 import { useSystemConfig } from "@/hooks/queries/system-queries";
 import { WorktreeDiskUse } from "@/components/layout/LowDiskBanner";
@@ -129,7 +128,6 @@ import { useRewriteLocalhostLinksPreference } from "@/lib/localhost-link-rewrite
 import { useRichTextEditingPreference } from "@/lib/rich-text-editing-preference";
 import {
   SETTINGS_ROUTE_PATH,
-  getPluginDetailRoutePath,
   getRootComposeRoutePath,
 } from "@/lib/route-paths";
 import { useNavigateToThreadAfterCreatePreference } from "@/lib/root-compose-create-preference";
@@ -246,12 +244,6 @@ function appPaletteLabel(
     pluginThemes.find((entry) => entry.id === appearance.themeId)?.name ??
     appearance.themeId
   );
-}
-
-interface ExperimentsSettingsSectionProps {
-  disabled: boolean;
-  experiments: Experiments;
-  onExperimentChange: (key: ExperimentKey, enabled: boolean) => void;
 }
 
 const THEME_PREFERENCE_OPTIONS: ReadonlyArray<ThemePreferenceOption> = [
@@ -548,6 +540,23 @@ function BrandMarkSetting() {
         checked={showBrandMark}
         onCheckedChange={setShowBrandMark}
         aria-label="Show Cloudroom name"
+      />
+    </SettingsWithControl>
+  );
+}
+
+function SlowBackgroundAnimationsSetting() {
+  const [slowBackgroundAnimations, setSlowBackgroundAnimations] =
+    useSlowBackgroundAnimations();
+  return (
+    <SettingsWithControl
+      label="Slow animations when unfocused"
+      description="Save CPU on slower devices by throttling spinners and pausing decorative animations when Cloudroom is not in focus."
+    >
+      <Switch
+        checked={slowBackgroundAnimations}
+        onCheckedChange={setSlowBackgroundAnimations}
+        aria-label="Slow animations when unfocused"
       />
     </SettingsWithControl>
   );
@@ -872,6 +881,7 @@ export function AppearanceSettingsSection({
         <SidebarThreadListSetting />
         <SidebarNavigationSetting />
         <CollapseSubagentsSetting />
+        <SubagentBarSetting />
         <HarnessIconsSetting />
         <CodeRendererSettings />
         <SettingsWithControl label="Theme">
@@ -1007,6 +1017,7 @@ export function AppearanceSettingsSection({
         />
         <CloudIconSetting />
         <SplitDimmingSetting />
+        <SlowBackgroundAnimationsSetting />
         <SidebarFooterSettings />
         <SettingsWithControl
           label="Question cards"
@@ -1021,6 +1032,30 @@ export function AppearanceSettingsSection({
         </SettingsWithControl>
         <OneClickScansSetting />
         <PluginSettingsSections pluginId="wallpaper" />
+      </div>
+    </SettingsSection>
+  );
+}
+
+function OpenAtLoginSettingsSection() {
+  const { available, enabled, isPending, setEnabled } = useOpenAtLoginSetting();
+  if (!available) return null;
+  return (
+    <SettingsSection title="Startup">
+      <div className="space-y-5">
+        <SettingsWithControl
+          label="Open Cloudroom on login"
+          description="Start Cloudroom automatically when you sign in to this computer. Keeps phone access and local loops ready after a restart."
+        >
+          <Switch
+            checked={enabled}
+            disabled={isPending}
+            onCheckedChange={(checked) => {
+              void setEnabled(checked);
+            }}
+            aria-label="Open Cloudroom on login"
+          />
+        </SettingsWithControl>
       </div>
     </SettingsSection>
   );
@@ -1046,6 +1081,7 @@ export function GeneralSettingsSection({
   return (
     <>
       <PluginSettingsSections pluginId="time-in-cloudroom" />
+      <OpenAtLoginSettingsSection />
       <SettingsSection title="Threads & editing">
         <div className="space-y-5">
           <SettingsWithControl
@@ -1201,8 +1237,8 @@ export function PrivacySettingsSection({
           label="Share usage data and setup errors"
           description={
             telemetryAllowed
-              ? "Send app starts, thread, message, and skill counts, reply times, Local token totals, active days and minutes, plugin installs, scrubbed turn errors and crash logs, setup summaries, and short letters-only settings searches that find nothing. Failures are saved with your account. Never your prompts, code, or other tools' auth files. Custom models are masked. Takes effect immediately, or opt out via CLOUDROOM_TELEMETRY=false or DO_NOT_TRACK=1. Details: cloudroom.dev/privacy."
-              : "Turned off by environment variable (CLOUDROOM_TELEMETRY, BB_TELEMETRY, or DO_NOT_TRACK). No usage data or setup errors are sent from this server. Details: cloudroom.dev/privacy."
+              ? "Send app starts, thread, message, and skill counts, reply times, Local token totals, active days and minutes, plugin installs, background browser control counts (browser name only, never URLs or page content), scrubbed turn errors (with startup step times when a new Codex thread times out starting, or, when Cloudroom's background process dies during a Local turn, its exit code or signal, exit reason, uptime, and free and total memory) and crash logs, setup summaries, and short letters-only settings searches that find nothing. Failures are saved with your account. Never your prompts, code, or other tools' auth files (shared thread links upload scrubbed messages separately, and new links auto-update after replies until turned off in Share). Custom models are masked. Takes effect immediately, or opt out via CLOUDROOM_TELEMETRY=false or DO_NOT_TRACK=1. Details: cloudroom.dev/privacy."
+              : "Turned off by environment variable (CLOUDROOM_TELEMETRY, ROOM_TELEMETRY, or DO_NOT_TRACK). No usage data or setup errors are sent from this server. Details: cloudroom.dev/privacy."
           }
         >
           <Switch
@@ -1253,95 +1289,56 @@ export function PrivacySettingsSection({
   );
 }
 
-const EXPERIMENT_DEFINITIONS: Record<
-  Exclude<ExperimentKey, "mobileApp">,
-  { label: string; description: string }
-> = {
-  changelogPreview: {
-    label: "Changelog preview",
-    description:
-      "Show the latest release notes as a compact preview on the Updates page.",
-  },
-  hideLaptopHints: {
-    label: "Hide Cloud suggestions",
-    description:
-      "Stop suggesting Cloud when your Mac is low on battery, memory, or disk, or the internet is patchy.",
-  },
-  multiMachinePicker: {
-    label: "Multi-machine picker",
-    description:
-      "Use searchable, target-first environment and machine pickers when many machines are available.",
-  },
-  sidebarProgressiveDisclosure: {
-    label: "Sidebar progressive disclosure",
-    description:
-      "In By project and By machine, show the first five groups in the current sort order, keep attention groups visible, and reveal ten more per click. Manually is unchanged.",
-  },
-  timelineWindowing: {
-    label: "Timeline windowing",
-    description:
-      "Mount only nearby rows in long timelines and expanded timeline details.",
-  },
-};
-export function ExperimentsSettingsSection({
-  disabled,
-  experiments,
-  onExperimentChange,
-}: ExperimentsSettingsSectionProps) {
+const SETTINGS_CONTENT_ID = "settings-content";
+
+/** An installed plugin's one page: switch, settings, release and capabilities. */
+function SettingsPluginPage({
+  pluginId,
+  inFlow,
+}: {
+  pluginId: string;
+  /** Flows inside a Settings tab instead of scrolling on its own. */
+  inFlow?: boolean;
+}) {
+  const systemConfigQuery = useSystemConfig();
+  const updateGeneralSettingsMutation = useUpdateGeneralSettings();
   return (
-    <SettingsSection
-      title="Experiments"
-      description="Early features that are off by default. Opt in to try them."
-    >
-      <div className="space-y-5">
-        {experimentKeys.map((experimentKey) => {
-          if (experimentKey === "mobileApp") return null;
-          const definition = EXPERIMENT_DEFINITIONS[experimentKey];
-          return (
-            <SettingsWithControl
-              key={experimentKey}
-              label={definition.label}
-              description={definition.description}
-            >
-              <Switch
-                checked={experiments[experimentKey]}
-                disabled={disabled}
-                onCheckedChange={(enabled) =>
-                  onExperimentChange(experimentKey, enabled)
-                }
-                aria-label={definition.label}
-              />
-            </SettingsWithControl>
-          );
-        })}
-      </div>
-    </SettingsSection>
+    <PluginDetailPaneView
+      key={pluginId}
+      pluginId={pluginId}
+      inFlow={inFlow}
+      settings={
+        <ProviderTurnDisplaySection
+          disabled={
+            systemConfigQuery.data === undefined ||
+            updateGeneralSettingsMutation.isPending
+          }
+          generalSettings={
+            systemConfigQuery.data?.generalSettings ?? defaultAppSettings
+          }
+          onGeneralSettingsChange={(next) =>
+            updateGeneralSettingsMutation.mutateAsync(next)
+          }
+          pluginId={pluginId}
+        />
+      }
+    />
   );
 }
 
-const SETTINGS_CONTENT_ID = "settings-content";
-
 export function SettingsPluginsContent() {
   const location = useLocation();
-  const navigate = useNavigate();
-  const pluginId = matchPath(SETTINGS_PLUGIN_ROUTE_PATH, location.pathname)
-    ?.params.pluginId;
-  if (pluginId) {
-    return <PluginDetailPaneView key={pluginId} pluginId={pluginId} />;
-  }
-  const pluginAuthorKey = new URLSearchParams(location.search).get("author");
+  const pluginId =
+    matchPath(SETTINGS_PLUGIN_ROUTE_PATH, location.pathname)?.params.pluginId ??
+    null;
   return (
-    <div className="flex min-h-0 flex-1 flex-col pt-4 md:pt-5">
+    <div className="flex min-h-0 flex-1 flex-col">
       <PluginsOverview
-        mode={pluginAuthorKey === null ? "installed" : "browse"}
-        onOpenPlugin={(nextPluginId) =>
-          navigate(
-            getPluginDetailRoutePath({
-              pluginId: nextPluginId,
-              view: "installed",
-            }),
-          )
-        }
+        mode="installed"
+        selectedPluginId={pluginId}
+        renderDetail={(shownPluginId) => (
+          <SettingsPluginPage pluginId={shownPluginId} />
+        )}
       />
     </div>
   );
@@ -1368,8 +1365,6 @@ export function SettingsView() {
     useNavigateToThreadAfterCreatePreference();
   const [richTextEditing, setRichTextEditing] = useRichTextEditingPreference();
   const [desktopBrowserAvailable] = useState(isDesktopBrowserAvailable);
-  const experiments = systemConfigQuery.data?.experiments ?? defaultExperiments;
-  const updateExperimentsMutation = useUpdateExperiments();
   const generalSettings =
     systemConfigQuery.data?.generalSettings ?? defaultAppSettings;
   const updateGeneralSettingsMutation = useUpdateGeneralSettings();
@@ -1408,27 +1403,15 @@ export function SettingsView() {
 
   let content: ReactNode = null;
   if (activePluginId !== null) {
-    content = (
-      <PluginSettingsPage pluginId={activePluginId}>
-        <ProviderTurnDisplaySection
-          disabled={
-            systemConfigQuery.data === undefined ||
-            updateGeneralSettingsMutation.isPending
-          }
-          generalSettings={generalSettings}
-          onGeneralSettingsChange={(next) =>
-            updateGeneralSettingsMutation.mutateAsync(next)
-          }
-          pluginId={activePluginId}
-        />
-      </PluginSettingsPage>
-    );
+    content = <SettingsPluginPage pluginId={activePluginId} inFlow />;
   } else if (activeSection === "defaults") {
     content = <DefaultsSettingsSection />;
   } else if (activeSection === "cloud-environment") {
     content = <CloudEnvironmentSettingsSection />;
   } else if (activeSection === "auto-delete") {
     content = <AutoDeleteSettingsSection />;
+  } else if (activeSection === "thread-access") {
+    content = <ThreadAccessSettingsSection />;
   } else if (activeSection === "providers") {
     content = (
       <ProvidersSettingsSection
@@ -1520,27 +1503,10 @@ export function SettingsView() {
     content = <CloudroomAccountSettings />;
   } else if (activeSection === "analytics") {
     content = <AnalyticsTabs />;
+  } else if (activeSection === "referrals") {
+    content = <ReferralsSettingsSection />;
   } else if (activeSection === "machines") {
     content = <MachinesSettingsPage />;
-  } else if (activeSection === "updates") {
-    content = (
-      <UpdatesSettingsSection
-        showChangelogPreview={experiments.changelogPreview}
-      />
-    );
-  } else if (activeSection === "experiments") {
-    content = (
-      <ExperimentsSettingsSection
-        disabled={
-          systemConfigQuery.data === undefined ||
-          updateExperimentsMutation.isPending
-        }
-        experiments={experiments}
-        onExperimentChange={(key, enabled) =>
-          updateExperimentsMutation.mutate({ ...experiments, [key]: enabled })
-        }
-      />
-    );
   } else if (activeSection === "command-guard") {
     content = (
       <SettingsSection title="Command Guard" description="For Codex and Pi (Local and Cloud), plus Local Claude Code. Start a new session after changing this setting. This is not a sandbox; running commands and personal guards are unchanged.">
@@ -1573,8 +1539,6 @@ export function SettingsView() {
     content = <FeaturePromptsSettingsSection />;
   } else if (activeSection === "marketplaces") {
     content = <MarketplacesSettingsSection />;
-  } else if (activeSection === "community") {
-    content = <CommunitySettingsSection />;
   } else if (activeSection === "archived") {
     content = <ArchivedThreadsSettingsSection />;
   } else if (activeSection === "import") {
@@ -1584,7 +1548,6 @@ export function SettingsView() {
   } else {
     content = (
       <>
-        <InviteSettingsCard />
         <GeneralSettingsSection
           desktopBrowserAvailable={desktopBrowserAvailable}
           generalSettingsDisabled={
@@ -1664,6 +1627,7 @@ export function SettingsView() {
             })
           }
         />
+        <AboutSettingsSection />
       </>
     );
   }

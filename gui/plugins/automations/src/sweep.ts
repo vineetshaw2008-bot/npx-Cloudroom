@@ -1,9 +1,9 @@
-import type { BbPluginApi } from "@get-bb/plugin-sdk";
+import type { RoomPluginApi } from "@cloudroom/plugin-sdk";
 import { z } from "zod";
 import {
   claimAutomationScheduledRun,
   closeAutomationRun,
-  deleteAutomation,
+  deleteFinishedOnceAutomation,
   listDueAutomations,
   listFinishedOnceAutomations,
   retryPausedAutomations,
@@ -26,6 +26,7 @@ import {
   errorMessage,
   executeAgentRun,
   executeScriptRun,
+  isProjectGoneError,
   type AgentRunApi,
 } from "./run.js";
 
@@ -42,6 +43,10 @@ export const RECOVERY_WAIT_MS = 6 * 60 * 60_000;
 const busyThreadSchema = z
   .object({ status: z.enum(["starting", "active"]), archivedAt: z.null(), deletedAt: z.null() })
   .passthrough();
+// A steer to an ACP agent cancels its turn, which killed the command a wake was set to check (#2877), except fx's
+// (native steering) and Agent Zero's (waits for the turn: steerWaits). A loop aimed at one waits for the thread to
+// go idle, then starts its own turn.
+const steerCancelsThreadSchema = busyThreadSchema.extend({ providerId: z.string().regex(/^acp-(?!(fx|agent-zero)$)/) });
 const idleThreadSchema = z
   .object({ status: z.literal("idle"), deletedAt: z.null() })
   .passthrough();
@@ -84,9 +89,10 @@ type SweepApi = AgentRunApi &
   ProjectListApi & {
     sdk: {
       hosts: { list(): Promise<unknown> };
+      projects: { get(input: { projectId: string }): Promise<unknown> };
       threads: {
         queue?: {
-          list(args: Parameters<BbPluginApi["sdk"]["threads"]["queue"]["list"]>[0]): Promise<unknown>;
+          list(args: Parameters<RoomPluginApi["sdk"]["threads"]["queue"]["list"]>[0]): Promise<unknown>;
         };
       };
     };
@@ -241,6 +247,15 @@ async function processDueAutomation(
   )
     return false;
 
+  if (
+    execution.mode === "agent" &&
+    args.automation.targetThreadId !== null &&
+    steerCancelsThreadSchema.safeParse(
+      await room.sdk.threads.get({ threadId: args.automation.targetThreadId }).catch(() => null),
+    ).success
+  )
+    return false;
+
   const claim = claimAutomationScheduledRun(db, {
     automationId: args.automation.id,
     expectedNextRunAt,
@@ -280,7 +295,7 @@ async function processDueAutomation(
 }
 
 async function hasConnectedHost(
-  room: Pick<BbPluginApi, "log"> & {
+  room: Pick<RoomPluginApi, "log"> & {
     sdk: { hosts: { list(): Promise<unknown> } };
   },
 ): Promise<boolean> {
@@ -322,8 +337,9 @@ export async function sweepDueAutomations(
   for (const projectId of retryPausedAutomations(db, now))
     publishAutomationChange(room, projectId, "automations-changed");
   // A timer or reminder that did its job leaves the list a week later.
-  for (const finished of listFinishedOnceAutomations(db, now - FINISHED_ONCE_KEEP_MS)) {
-    deleteAutomation(db, finished);
+  const before = now - FINISHED_ONCE_KEEP_MS;
+  for (const finished of listFinishedOnceAutomations(db, before)) {
+    if (!deleteFinishedOnceAutomation(db, { ...finished, before })) continue;
     await deleteAutomationScriptDir({
       dataDir: args.pluginDataDir,
       automationId: finished.automationId,
@@ -343,6 +359,18 @@ export async function sweepDueAutomations(
     last !== undefined &&
     now - last.wall < OVERDUE_SPACING_MS &&
     performance.now() - last.mono < OVERDUE_SPACING_MS;
+  // One lookup per missing project per sweep, shared by its due loops.
+  const lookups = new Map<string, Promise<boolean>>();
+  const projectGone = (projectId: string) => {
+    let gone = lookups.get(projectId);
+    if (!gone) {
+      gone = room.sdk.projects
+        .get({ projectId })
+        .then(() => false, isProjectGoneError);
+      lookups.set(projectId, gone);
+    }
+    return gone;
+  };
   for (const automation of due) {
     const nextRunAt = automation.nextRunAt ?? now;
     const overdue =
@@ -350,8 +378,13 @@ export async function sweepDueAutomations(
       now - Math.max(nextRunAt, lastRunFinishedAt(db, automation.id)) >
         OVERDUE_MS;
     if (overdue && overdueStarted) continue;
-    // A deleted project's automations would run unseen, so pause them.
-    if (projectIds.size > 0 && !projectIds.has(automation.projectId)) {
+    // A deleted project's automations would run unseen, so pause them. A list can miss a live project, so only a
+    // direct lookup that says it's gone pauses; any other answer runs it, as a failed list does (#3279).
+    if (
+      projectIds.size > 0 &&
+      !projectIds.has(automation.projectId) &&
+      (await projectGone(automation.projectId))
+    ) {
       setAutomationEnabled(db, {
         projectId: automation.projectId,
         automationId: automation.id,

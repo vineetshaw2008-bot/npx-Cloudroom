@@ -1,4 +1,8 @@
-import { COMPUTER, PERSONAL_PROJECT_ID } from "@cloudroom/domain";
+import {
+  COMPUTER,
+  PERSONAL_PROJECT_ID,
+  PROMPT_HISTORY_ENTRY_LIMIT,
+} from "@cloudroom/domain";
 import { appToast } from "@/components/ui/app-toast";
 import { sidebarNavigationQueryKey } from "@/hooks/queries/query-keys";
 import { appQueryClient } from "@/lib/app-query-client";
@@ -8,21 +12,35 @@ import {
   cloudApi,
   CloudError,
   SignedOutError,
+  type CloudAttachmentRef,
   type CloudCreate,
+  type CloudProjectSummary,
   type CloudThreadSummary,
 } from "./cloud-api";
+import { CloudAttachments } from "./cloud-attachments";
+import { CloudAutomations } from "./cloud-automations";
+import { CloudInteractions } from "./cloud-interactions";
 import { macOnline, markMacOff, SAVED_API, startupMac } from "./cloud-mode";
+import { CloudPlugins } from "./cloud-plugins";
 import {
   CloudThreadEvents,
+  cloudPromptHistory,
   cloudTimeline,
   cloudTurnDetails,
+  type CloudQueuedPrompt,
+  type CloudRecord,
   type CompletedTurnDisplay,
 } from "./cloud-timeline";
 
-type Change = "events-appended" | "status-changed" | "queue-changed";
+type Change =
+  | "events-appended"
+  | "status-changed"
+  | "queue-changed"
+  | "interactions-changed";
 type Outgoing = { requestId: string; text: string; at: number; after: number };
 
 type Json = Record<string, unknown>;
+type CloudQueuedRow = Json & CloudQueuedPrompt;
 type ThreadEntry = Json & {
   id: string;
   projectId: string;
@@ -35,10 +53,20 @@ type Sidebar = Json & { projects: Project[]; personalProject: Project };
 const THREAD = /^\/api\/v1\/threads\/(thr_[a-z0-9]+)(\/.*)?$/;
 const UI_PREFERENCE = /^\/api\/v1\/preferences\/ui\/([^/]+)$/;
 const PLUGIN_ASSET = /^\/api\/v1\/plugins\/[^/]+\/assets\//;
+const PLUGIN_RPC = /^\/api\/v1\/plugins\/([^/]+)\/rpc\/([^/]+)$/;
+const PROJECT_ATTACHMENT =
+  /^\/api\/v1\/projects\/([^/]+)\/attachments(\/content)?$/;
+const PROJECT_DEFAULTS =
+  /^\/api\/v1\/projects\/([^/]+)\/default-execution-options$/;
+const INTERACTION_PATH = /^\/interactions\/([^/]+)(?:\/(respond|cancel))?$/;
 const CLOUD_THREAD = /^\/api\/v1\/cloudroom\/threads\/(thr_[a-z0-9]+)(\/.*)?$/;
 const LIST_TTL_MS = 30_000;
-// No socket tells a Mac-off phone about new or archived threads, so its sidebar reloads the list this often.
+const PROJECTS_TTL_MS = 60_000;
+// Safety-net sidebar refresh when the live /__cloud/events socket is closed or unavailable.
 const SIDEBAR_REFRESH_MS = 60_000;
+const SIGNAL_DEBOUNCE_MS = 400;
+const READ_STORAGE_KEY = "cloudroom:mac-off-read-v1";
+const READ_MAX_ENTRIES = 500;
 const WAKE_MS = 90_000;
 const FIRST_ROWS_MS = 1500;
 const SAVED_TIMEOUT_MS = 700;
@@ -56,6 +84,149 @@ const AUTO_RETRIES = 3;
 const REQUEST_ID = /^[a-zA-Z0-9_-]{1,64}$/;
 const NEEDS_MAC = `This needs your ${COMPUTER} for now. Open Cloudroom on your ${COMPUTER} and try again.`;
 
+const FALLBACK_REASONING = (levels: string[]) =>
+  levels.map((reasoningEffort) => ({
+    reasoningEffort,
+    description: `${reasoningEffort} reasoning effort`,
+  }));
+
+const FALLBACK_CLOUD_PROVIDERS: Json[] = [
+  {
+    id: "claude-code",
+    pluginId: "claude-code",
+    displayName: "Claude Code",
+    logoUrl: null,
+    maintenance: { health: false, usage: false, installation: false },
+    capabilities: {
+      supportsThreadArchive: true,
+      supportsThreadRename: true,
+      supportsServiceTier: false,
+      supportsNativeUserQuestion: false,
+      supportsFork: false,
+      supportsSessionRewind: false,
+      permissionModes: ["full"],
+      modelCatalogScope: "host",
+    },
+    composerActions: [],
+    completedTurnDisplay: "collapse",
+    available: true,
+  },
+  {
+    id: "codex",
+    pluginId: "codex",
+    displayName: "Codex",
+    logoUrl: null,
+    maintenance: { health: false, usage: false, installation: false },
+    capabilities: {
+      supportsThreadArchive: true,
+      supportsThreadRename: true,
+      supportsServiceTier: false,
+      supportsNativeUserQuestion: false,
+      supportsFork: false,
+      supportsSessionRewind: false,
+      permissionModes: ["full"],
+      modelCatalogScope: "host",
+    },
+    composerActions: [],
+    completedTurnDisplay: "collapse",
+    available: true,
+  },
+];
+
+const FALLBACK_CLOUD_MODELS: Record<string, Json[]> = {
+  "claude-code": [
+    {
+      id: "claude-opus-5-5[1m]",
+      model: "claude-opus-5-5[1m]",
+      displayName: "Opus 5.5 (1M)",
+      description: "Opus 5.5 with 1M context",
+      supportedReasoningEfforts: FALLBACK_REASONING([
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max",
+      ]),
+      defaultReasoningEffort: "high",
+      isDefault: true,
+    },
+    {
+      id: "claude-opus-5[1m]",
+      model: "claude-opus-5[1m]",
+      displayName: "Opus 5 (1M)",
+      description: "Opus 5 with 1M context",
+      supportedReasoningEfforts: FALLBACK_REASONING([
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max",
+      ]),
+      defaultReasoningEffort: "high",
+      isDefault: false,
+    },
+    {
+      id: "claude-sonnet-5",
+      model: "claude-sonnet-5",
+      displayName: "Sonnet 5",
+      description: "Sonnet 5 for everyday coding",
+      supportedReasoningEfforts: FALLBACK_REASONING([
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+        "max",
+      ]),
+      defaultReasoningEffort: "medium",
+      isDefault: false,
+    },
+  ],
+  codex: [
+    {
+      id: "gpt-6.1-sol",
+      model: "gpt-6.1-sol",
+      displayName: "GPT-6.1 Sol",
+      description: "GPT-6.1 Sol",
+      supportedReasoningEfforts: FALLBACK_REASONING([
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+      ]),
+      defaultReasoningEffort: "high",
+      isDefault: true,
+    },
+    {
+      id: "gpt-6.2-astra",
+      model: "gpt-6.2-astra",
+      displayName: "GPT-6.2 Astra",
+      description: "GPT-6.2 Astra",
+      supportedReasoningEfforts: FALLBACK_REASONING([
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+      ]),
+      defaultReasoningEffort: "high",
+      isDefault: false,
+    },
+    {
+      id: "gpt-6.1-terra",
+      model: "gpt-6.1-terra",
+      displayName: "GPT-6.1 Terra",
+      description: "GPT-6.1 Terra",
+      supportedReasoningEfforts: FALLBACK_REASONING([
+        "low",
+        "medium",
+        "high",
+        "xhigh",
+      ]),
+      defaultReasoningEffort: "medium",
+      isDefault: false,
+    },
+  ],
+};
+
 const json = (value: unknown, status = 200) =>
   new Response(JSON.stringify(value), {
     status,
@@ -65,49 +236,140 @@ const empty = () => new Response(null, { status: 204 });
 const needsMac = (message = NEEDS_MAC) =>
   json({ message, ok: false, error: { code: "needs_mac", message } }, 422);
 
-const newProject = (id: string | null, name: string | null): Project => ({
+const projectDefaultsOf = (
+  cloudProject?: CloudProjectSummary | null,
+): Json | null =>
+  cloudProject?.default_harness && cloudProject?.default_model
+    ? {
+        providerId: cloudProject.default_harness,
+        model: cloudProject.default_model,
+        reasoningLevel: cloudProject.default_reasoning ?? "high",
+        serviceTier: "default",
+        permissionMode: "full",
+      }
+    : null;
+
+const newProject = (
+  id: string | null,
+  name: string | null,
+  cloudProject?: CloudProjectSummary,
+): Project => ({
   id: id ?? PERSONAL_PROJECT_ID,
   kind: id === null ? "personal" : "standard",
-  name: name ?? "Personal",
-  gitRemoteUrl: null,
+  name: name ?? cloudProject?.name ?? "Personal",
+  gitRemoteUrl: cloudProject?.repository ?? null,
   createdAt: 0,
   updatedAt: 0,
   sources: [],
-  defaultExecutionOptions: null,
+  defaultExecutionOptions: projectDefaultsOf(cloudProject),
   threads: [],
 });
+
+interface ReadState {
+  baseline: number;
+  read: Record<string, number>;
+}
+
+function loadReadState(): ReadState {
+  const now = Date.now();
+  try {
+    const raw = window.localStorage.getItem(READ_STORAGE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw) as { baseline?: unknown; read?: unknown };
+      const baseline =
+        typeof parsed.baseline === "number" && Number.isFinite(parsed.baseline)
+          ? parsed.baseline
+          : now;
+      const read: Record<string, number> = {};
+      if (parsed.read && typeof parsed.read === "object") {
+        for (const [k, v] of Object.entries(
+          parsed.read as Record<string, unknown>,
+        )) {
+          if (typeof v === "number" && Number.isFinite(v)) read[k] = v;
+        }
+      }
+      return { baseline, read };
+    }
+  } catch {
+    // Ignore storage errors (private mode / tests).
+  }
+  const initial: ReadState = { baseline: now, read: {} };
+  saveReadState(initial);
+  return initial;
+}
+
+function saveReadState(state: ReadState): void {
+  try {
+    const entries = Object.entries(state.read);
+    const trimmed =
+      entries.length > READ_MAX_ENTRIES
+        ? Object.fromEntries(
+            entries
+              .sort((a, b) => b[1] - a[1])
+              .slice(0, READ_MAX_ENTRIES),
+          )
+        : state.read;
+    window.localStorage.setItem(
+      READ_STORAGE_KEY,
+      JSON.stringify({ baseline: state.baseline, read: trimmed }),
+    );
+  } catch {
+    // Ignore storage errors.
+  }
+}
+
+const parseMs = (iso: string | null | undefined): number => {
+  if (!iso) return 0;
+  const parsed = Date.parse(iso);
+  return Number.isFinite(parsed) ? parsed : 0;
+};
+
+const statusFromSummary = (
+  summary: CloudThreadSummary | undefined,
+): "active" | "error" | "idle" => {
+  if (summary?.turn_state === "working") return "active";
+  if (summary?.turn_state === "error") return "error";
+  return "idle";
+};
 
 const cloudEntry = (
   thread: CloudThreadSummary,
   projectId: string,
   parentThreadId: string | null,
+  lastReadAt: number,
 ): ThreadEntry => {
-  const at = thread.woke_at ? Date.parse(thread.woke_at) : 0;
+  const wokeAt = parseMs(thread.woke_at);
+  const lastTurnAt = parseMs(thread.last_turn_at);
+  // Prefer actual turn completion time for unread/attention; fall back to woke_at only for older Cores without last_turn_at.
+  const attentionAt = lastTurnAt || wokeAt;
+  const at = Math.max(wokeAt, lastTurnAt);
+  const pinnedAt = parseMs(thread.pinned_at) || null;
+  const status = statusFromSummary(thread);
   return {
     id: thread.thread_id,
     projectId,
     environmentId: null,
     executionTarget: "cloud",
-    providerId: "claude-code",
+    providerId: thread.harness || "claude-code",
     title: thread.title,
     titleFallback: null,
     sectionId: null,
-    status: "idle",
+    status,
     parentThreadId,
     sourceThreadId: null,
     originKind: null,
     originPluginId: null,
     visibility: "visible",
     archivedAt: null,
-    pinnedAt: null,
+    pinnedAt,
     deletedAt: null,
-    lastReadAt: Date.now(),
-    latestAttentionAt: at,
-    createdAt: at,
+    lastReadAt,
+    latestAttentionAt: attentionAt,
+    createdAt: wokeAt || at,
     updatedAt: at,
     queuedWork: "none",
     pinSortKey: null,
-    hasPendingInteraction: false,
+    hasPendingInteraction: thread.turn_state === "waiting",
     activity: {
       activeBackgroundAgentCount: 0,
       activeBackgroundCommandCount: 0,
@@ -128,23 +390,6 @@ const object = (value: unknown): Json =>
   value !== null && typeof value === "object" && !Array.isArray(value)
     ? (value as Json)
     : {};
-const textOf = (body: Json): string | Response => {
-  const parts = (Array.isArray(body.input) ? body.input : []).map(object);
-  if (parts.some((part) => part.type !== "text"))
-    return needsMac(`Photos and files need your ${COMPUTER} for now.`);
-  const text = parts
-    .filter((part) => part.type === "text" && typeof part.text === "string")
-    .map((part) => part.text as string)
-    .join("\n")
-    .trim();
-  return (
-    text ||
-    json(
-      { message: `Only text messages work while your ${COMPUTER} is off.` },
-      400,
-    )
-  );
-};
 
 async function withTimeout<T>(work: Promise<T>, ms: number): Promise<T | null> {
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -192,6 +437,11 @@ class CloudThread {
   constructor(
     readonly id: string,
     private readonly changed: (id: string, changes: Change[]) => void,
+    private readonly onRecords: (
+      records: readonly CloudRecord[],
+      live: boolean,
+    ) => void,
+    private readonly onAsleep: () => void,
   ) {
     this.events = new CloudThreadEvents(id);
   }
@@ -200,6 +450,8 @@ class CloudThread {
     text: string,
     requestId: string | undefined,
     surface?: string,
+    attachments?: readonly CloudAttachmentRef[],
+    serviceTier?: string,
   ) {
     const outgoing: Outgoing | null =
       requestId && this.historyLoaded
@@ -210,7 +462,14 @@ class CloudThread {
             after: this.events.promptLog.length,
           }
         : null;
-    await cloudApi.send(this.id, text, requestId, surface);
+    await cloudApi.send(
+      this.id,
+      text,
+      requestId,
+      surface,
+      attachments,
+      serviceTier,
+    );
     if (outgoing && !this.logged(outgoing)) this.outbox.push(outgoing);
     if (this.historyLoaded) {
       this.keepFollowing();
@@ -235,7 +494,7 @@ class CloudThread {
       : null;
   }
 
-  queued(): Json[] {
+  queued(): CloudQueuedRow[] {
     this.outbox = this.outbox.filter(
       (item) => Date.now() - item.at < OUTBOX_MS,
     );
@@ -266,7 +525,7 @@ class CloudThread {
     );
   }
 
-  private row(id: string, text: string, at: number): Json {
+  private row(id: string, text: string, at: number): CloudQueuedRow {
     return {
       id,
       initiator: "user",
@@ -287,8 +546,13 @@ class CloudThread {
     };
   }
 
-  private add(records: Parameters<CloudThreadEvents["add"]>[0]) {
+  private add(
+    records: Parameters<CloudThreadEvents["add"]>[0],
+    live = true,
+  ) {
+    this.onRecords(records, live);
     const waiting = this.events.waitingVersion;
+    const startedBefore = this.started;
     if (this.events.add(records)) this.announce();
     const before = this.outbox.length;
     const log = this.events.promptLog;
@@ -309,7 +573,11 @@ class CloudThread {
       if (match !== -1) this.outbox.splice(match, 1);
     }
     this.started = this.events.promptLog.length;
-    if (this.outbox.length !== before || this.events.waitingVersion !== waiting)
+    if (
+      this.outbox.length !== before ||
+      this.events.waitingVersion !== waiting ||
+      this.started !== startedBefore
+    )
       this.changed(this.id, ["queue-changed"]);
   }
 
@@ -346,7 +614,8 @@ class CloudThread {
         throw failure;
       })
       .finally(() => (this.loading = false));
-    this.add(history.records);
+    this.add(history.records, false);
+    if (!history.awake) this.onAsleep();
     this.historyLoaded = true;
     this.autoRetries = 0;
     this.ready = Promise.resolve();
@@ -386,6 +655,7 @@ class CloudThread {
       records: (records) => this.add(records),
       asleep: () => {
         this.unlisten = null;
+        this.onAsleep();
         if (Date.now() >= this.wakingUntil) return;
         this.retryLater(this.wakeDelay);
         this.wakeDelay = Math.min(this.wakeDelay * 1.5, 15_000);
@@ -424,10 +694,19 @@ class CloudThread {
 
 class CloudServer {
   private readonly threads = new Map<string, CloudThread>();
-  private readonly readAt = new Map<string, number>();
+  private readonly readState: ReadState = loadReadState();
+  private readonly summaryById = new Map<string, CloudThreadSummary>();
+  private readonly projectNameById = new Map<string, string>();
+  private readonly unpinnedIds = new Set<string>();
   private readonly tabs = new Map<string, Json>();
+  private readonly plugins: CloudPlugins;
+  private readonly attachments = new CloudAttachments();
+  private readonly interactions: CloudInteractions;
+  private readonly automations: CloudAutomations;
   private busy = 0;
   private warmedAt = 0;
+  private unsubscribeEvents: (() => void) | null = null;
+  private signalTimer: ReturnType<typeof setTimeout> | undefined;
   private readonly preferences: Json = {};
   private readonly savedCopies = new Map<
     string,
@@ -435,8 +714,35 @@ class CloudServer {
   >();
   private list: { at: number; value: Promise<CloudThreadSummary[]> } | null =
     null;
+  private projectsList: {
+    at: number;
+    value: Promise<CloudProjectSummary[]>;
+  } | null = null;
 
-  constructor(private readonly network: typeof fetch) {}
+  constructor(private readonly network: typeof fetch) {
+    this.plugins = new CloudPlugins(network);
+    this.interactions = new CloudInteractions((threadId) =>
+      this.emitThreadChanges(threadId, [
+        "interactions-changed",
+        "status-changed",
+      ]),
+    );
+    this.automations = new CloudAutomations({
+      getThreadSummary: (id) => this.summaryById.get(id),
+      getProjectName: (projectId) => this.projectNameById.get(projectId) ?? null,
+    });
+  }
+
+  private emitThreadChanges(id: string, changes: Change[]): void {
+    wsManager.handleIncomingMessage(
+      JSON.stringify({
+        type: "changed",
+        entity: "thread",
+        id,
+        changes,
+      }),
+    );
+  }
 
   install() {
     document.documentElement.dataset.cloudroomCloudOnly = "true";
@@ -482,20 +788,49 @@ class CloudServer {
         checkMac(Math.min(delay * 2, MAC_CHECK_MAX_MS));
       }, delay);
     checkMac(MAC_CHECK_MS);
-    // A tick keeps the 30 s list cache, so one firing just after a resume reads nothing new.
+    // Safety-net refresh if the live /__cloud/events socket drops or isn't supported yet.
     setInterval(() => {
       if (document.visibilityState === "visible") this.refreshSidebar();
     }, SIDEBAR_REFRESH_MS);
+    const connectEvents = () => {
+      this.unsubscribeEvents?.();
+      this.unsubscribeEvents = cloudApi.subscribeEvents(() =>
+        this.scheduleSidebarRefresh(),
+      );
+    };
+    if (document.visibilityState === "visible") connectEvents();
     document.addEventListener("visibilitychange", () => {
       if (document.visibilityState !== "visible") {
+        this.unsubscribeEvents?.();
+        this.unsubscribeEvents = null;
         for (const thread of this.threads.values()) thread.pause();
         return;
       }
       reloadIfMacBack();
+      connectEvents();
       this.list = null;
       this.refreshSidebar();
       for (const thread of this.threads.values()) thread.refresh();
     });
+  }
+
+  private scheduleSidebarRefresh() {
+    clearTimeout(this.signalTimer);
+    this.signalTimer = setTimeout(() => {
+      this.list = null;
+      this.refreshSidebar();
+    }, SIGNAL_DEBOUNCE_MS);
+  }
+
+  private readAtFor(id: string): number {
+    return Object.hasOwn(this.readState.read, id)
+      ? this.readState.read[id]!
+      : this.readState.baseline;
+  }
+
+  private markRead(id: string, at: number): void {
+    this.readState.read[id] = at;
+    saveReadState(this.readState);
   }
 
   private refreshSidebar() {
@@ -511,10 +846,51 @@ class CloudServer {
     if (request.method === "GET") {
       if (path === "/api/v1/sidebar-bootstrap")
         return json(await this.sidebar());
+      if (path === "/api/v1/projects")
+        return json(await this.projectsEndpoint(url));
+      if (path === "/api/v1/cloudroom")
+        return json(await this.cloudroomConnection());
       if (path === "/api/v1/cloudroom/account")
         return json(await this.account());
       if (path === "/api/v1/hosts") return json(await this.hosts(url));
+      if (path === "/api/v1/system/version")
+        return json(await this.systemVersion());
+      if (path === "/api/v1/system/providers")
+        return json(await this.systemProviders(url));
+      if (path === "/api/v1/system/execution-options")
+        return json(await this.systemExecutionOptions(url));
+      if (
+        path === "/api/v1/system/providers/state" ||
+        path === "/api/v1/system/environment-providers" ||
+        path === "/api/v1/system/machine-providers"
+      )
+        return json(
+          (await this.saved(url.pathname + url.search)) ?? { providers: [] },
+        );
+      if (path === "/api/v1/plugins") {
+        const result = await this.plugins.list(await this.saved(path));
+        if (url.searchParams.get("enabled") === "true") {
+          return json({
+            plugins: result.plugins.filter((p) => p.enabled !== false),
+          });
+        }
+        return json(result);
+      }
       if (PLUGIN_ASSET.test(path)) return this.network(request);
+      const projectAttachment = PROJECT_ATTACHMENT.exec(path);
+      if (projectAttachment && projectAttachment[2] === "/content") {
+        return this.attachments.content(url.searchParams.get("path"));
+      }
+      const projectDefaults = PROJECT_DEFAULTS.exec(path);
+      if (projectDefaults) {
+        const projectId = decodeURIComponent(projectDefaults[1]!);
+        const synced = (await this.cloudProjects()).find(
+          (p) => p.project_id === projectId,
+        );
+        const fromCloud = projectDefaultsOf(synced);
+        if (fromCloud) return json(fromCloud);
+        return json((await this.saved(path)) ?? null);
+      }
       if (path === "/api/v1/preferences/ui") {
         const saved = object((await this.saved(path))?.preferences);
         return json({ preferences: { ...saved, ...this.preferences } });
@@ -522,40 +898,194 @@ class CloudServer {
       if (thread) return this.threadGet(thread[1], thread[2] ?? "", url);
       if (cloudThread)
         return this.cloudThreadGet(cloudThread[1], cloudThread[2] ?? "");
-      return (await this.copy(request)) ?? needsMac();
+      return (await this.copy(request, SAVED_TIMEOUT_MS)) ?? needsMac();
     }
     const onMac =
-      thread && (thread[2] === "/send" || thread[2] === "/stop")
+      thread &&
+      [
+        "",
+        "/send",
+        "/stop",
+        "/archive-all",
+        "/unarchive",
+        "/pin",
+        "/unpin",
+      ].includes(thread[2] ?? "")
         ? await this.onMac(thread[1])
         : null;
     if (onMac) return onMac;
     if (thread && thread[2] === "/send") {
       const body = object(await request.json().catch(() => null));
-      const text = textOf(body);
-      if (text instanceof Response) return text;
+      const parsed = this.attachments.parseInput(body);
+      if (parsed instanceof Response) return parsed;
       const requestId =
         typeof body.requestId === "string" && REQUEST_ID.test(body.requestId)
           ? body.requestId
           : undefined;
+      const uploaded = parsed.staged.length
+        ? await this.attachments.uploadToThread(thread[1], parsed.staged)
+        : undefined;
+      const serviceTier =
+        body.serviceTier === "fast" || body.serviceTier === "default"
+          ? body.serviceTier
+          : undefined;
       const queuedMessage = await this.thread(thread[1]).send(
-        text,
+        parsed.text,
         requestId,
         await this.usageSurface(),
+        uploaded,
+        serviceTier,
       );
+      this.markRead(thread[1], Date.now());
       return json(
         queuedMessage
           ? { ok: true, delivery: "queued", queuedMessage }
           : { ok: true, delivery: "sent" },
       );
     }
+    const interactionMatch = thread ? INTERACTION_PATH.exec(thread[2] ?? "") : null;
+    if (
+      thread &&
+      interactionMatch &&
+      interactionMatch[2] &&
+      request.method === "POST"
+    ) {
+      const interactionId = decodeURIComponent(interactionMatch[1]!);
+      if (interactionMatch[2] === "respond") {
+        const body = object(await request.json().catch(() => null));
+        try {
+          const resolved = await this.interactions.respond(
+            thread[1],
+            interactionId,
+            body.value,
+          );
+          return resolved
+            ? json(resolved)
+            : json({ message: "Interaction not found." }, 404);
+        } catch (error) {
+          return json(
+            {
+              message:
+                error instanceof Error
+                  ? error.message
+                  : "Could not submit interaction.",
+            },
+            error instanceof CloudError ? error.status : 400,
+          );
+        }
+      }
+      if (interactionMatch[2] === "cancel") {
+        try {
+          const cancelled = await this.interactions.cancel(
+            thread[1],
+            interactionId,
+          );
+          return cancelled
+            ? json(cancelled)
+            : json({ message: "Interaction not found." }, 404);
+        } catch (error) {
+          return json(
+            {
+              message:
+                error instanceof Error
+                  ? error.message
+                  : "Could not cancel interaction.",
+            },
+            error instanceof CloudError ? error.status : 502,
+          );
+        }
+      }
+    }
     if (thread && (thread[2] === "/read" || thread[2] === "/unread")) {
-      this.readAt.set(thread[1], thread[2] === "/read" ? Date.now() : 0);
+      this.markRead(thread[1], thread[2] === "/read" ? Date.now() : 0);
       return this.threadGet(thread[1], "", url);
     }
     if (thread && thread[2] === "/stop") {
       await cloudApi.stop(thread[1]);
       this.thread(thread[1]).listenIfLoaded();
       return json({ ok: true, cancelledRetries: 0 });
+    }
+    if (thread && thread[2] === "/archive-all" && request.method === "POST") {
+      const includeLive = url.searchParams.get("includeLive") !== "false";
+      const result = await cloudApi.archive(thread[1], includeLive);
+      const archivedThreadIds = result.archivedThreadIds?.length
+        ? result.archivedThreadIds
+        : [thread[1]];
+      for (const id of archivedThreadIds) this.summaryById.delete(id);
+      this.list = null;
+      this.refreshSidebar();
+      return json({
+        ok: true,
+        archivedThreadIds,
+        ...(result.keptLiveThreadIds?.length
+          ? { keptLiveThreadIds: result.keptLiveThreadIds }
+          : {}),
+      });
+    }
+    if (thread && thread[2] === "/unarchive" && request.method === "POST") {
+      await cloudApi.unarchive(thread[1]);
+      this.list = null;
+      this.refreshSidebar();
+      return json({ ok: true, unarchivedThreadIds: [thread[1]] });
+    }
+    if (
+      thread &&
+      (thread[2] === "/pin" || thread[2] === "/unpin") &&
+      request.method === "POST"
+    ) {
+      const pinned = thread[2] === "/pin";
+      await cloudApi.pin(thread[1], pinned);
+      if (pinned) this.unpinnedIds.delete(thread[1]);
+      else this.unpinnedIds.add(thread[1]);
+      const summary = this.summaryById.get(thread[1]);
+      if (summary) summary.pinned_at = pinned ? new Date().toISOString() : null;
+      this.list = null;
+      this.refreshSidebar();
+      return this.threadGet(thread[1], "", url);
+    }
+    if (thread && (thread[2] ?? "") === "" && request.method === "PATCH") {
+      const body = object(await request.json().catch(() => null));
+      const title =
+        typeof body.title === "string" && body.title.trim()
+          ? body.title.trim()
+          : undefined;
+      const model =
+        typeof body.model === "string" && body.model.trim()
+          ? body.model.trim()
+          : undefined;
+      const reasoning =
+        typeof body.reasoningLevel === "string" && body.reasoningLevel.trim()
+          ? body.reasoningLevel.trim()
+          : undefined;
+      if (!title && !model && !reasoning) return needsMac();
+      if (title) {
+        await cloudApi.rename(thread[1], title);
+        const summary = this.summaryById.get(thread[1]);
+        if (summary) summary.title = title;
+      }
+      if (model || reasoning) {
+        await cloudApi.setModel(thread[1], {
+          ...(model ? { model } : {}),
+          ...(reasoning ? { reasoning } : {}),
+        });
+        const summary = this.summaryById.get(thread[1]);
+        if (summary) {
+          if (model) summary.model = model;
+          if (reasoning) summary.reasoning = reasoning;
+        }
+      }
+      this.list = null;
+      this.refreshSidebar();
+      return this.threadGet(thread[1], "", url);
+    }
+    if (thread && (thread[2] ?? "") === "" && request.method === "DELETE") {
+      await cloudApi.delete(thread[1]);
+      this.summaryById.delete(thread[1]);
+      this.threads.get(thread[1])?.pause();
+      this.threads.delete(thread[1]);
+      this.list = null;
+      this.refreshSidebar();
+      return json({ ok: true });
     }
     if (thread && thread[2] === "/tabs" && request.method === "PUT") {
       const body = object(await request.json().catch(() => null));
@@ -596,10 +1126,26 @@ class CloudServer {
         .catch(() => undefined);
       return json({ key, ...entry });
     }
+    const pluginRpc = PLUGIN_RPC.exec(path);
+    if (pluginRpc && request.method === "POST") {
+      const pluginId = decodeURIComponent(pluginRpc[1]!);
+      const method = decodeURIComponent(pluginRpc[2]!);
+      if (pluginId === "automations") {
+        const rpcInput = await request.json().catch(() => null);
+        return this.automations.handleRpc(method, rpcInput);
+      }
+      return needsMac();
+    }
     if (path === "/api/v1/threads" && request.method === "POST")
       return this.create(object(await request.json().catch(() => null)));
-    if (/^\/api\/v1\/projects\/[^/]+\/attachments/.test(path))
-      return needsMac(`Photos and files need your ${COMPUTER} for now.`);
+    const projectAttachment = PROJECT_ATTACHMENT.exec(path);
+    if (
+      projectAttachment &&
+      !projectAttachment[2] &&
+      request.method === "POST"
+    ) {
+      return this.attachments.stage(request);
+    }
     if (path === "/api/v1/cloudroom/account/activity") {
       if (Date.now() - this.warmedAt >= WARM_EVERY_MS) {
         this.warmedAt = Date.now();
@@ -615,15 +1161,14 @@ class CloudServer {
       return needsMac(
         `Local threads need your ${COMPUTER}. Pick Cloud to start one now.`,
       );
-    const prompt = textOf(body);
-    if (prompt instanceof Response) return prompt;
+    const parsed = this.attachments.parseInput(body);
+    if (parsed instanceof Response) return parsed;
     const optional = (value: unknown) =>
       typeof value === "string" ? value : undefined;
     const onMac = [
       "sourceThreadId",
       "parentThreadId",
       "sendAt",
-      "baseBranch",
       "pluginSubmission",
     ];
     const startNeedsMac = `Starting a new thread needs your ${COMPUTER} for now.`;
@@ -632,17 +1177,23 @@ class CloudServer {
       onMac.some((key) => body[key] != null)
     )
       return needsMac(startNeedsMac);
+    const requestId = optional(body.requestId) ?? crypto.randomUUID();
+    const surface = await this.usageSurface();
+    const hasAttachments = parsed.staged.length > 0;
     const thread = await createSoon({
       project: body.projectId,
-      request_id: optional(body.requestId) ?? crypto.randomUUID(),
-      text: prompt,
+      request_id: requestId,
+      text: parsed.text,
       title: optional(body.title),
       harness: optional(body.providerId),
       model: optional(body.model),
       reasoning: optional(body.reasoningLevel),
       service_tier: optional(body.serviceTier),
       target: optional(body.cloudTarget),
-      surface: await this.usageSurface(),
+      base_branch: optional(body.baseBranch),
+      ...(hasAttachments ? { defer_prompt: true } : {}),
+      environment_id: optional(body.cloudEnvironmentId),
+      surface,
     }).catch((failure: unknown) => {
       if (!(failure instanceof CloudError)) throw failure;
       return failure.code === "no_cloud_thread"
@@ -650,14 +1201,35 @@ class CloudServer {
         : json({ message: failure.message }, failure.status);
     });
     if (thread instanceof Response) return thread;
+    if (hasAttachments) {
+      const uploaded = await this.attachments.uploadToThread(
+        thread.thread_id,
+        parsed.staged,
+      );
+      await cloudApi.send(
+        thread.thread_id,
+        parsed.text,
+        requestId,
+        surface,
+        uploaded,
+        optional(body.serviceTier),
+      );
+    }
+    this.summaryById.set(thread.thread_id, { ...thread, turn_state: "working" });
     this.list = null;
+    this.markRead(thread.thread_id, Date.now());
     return json(
       this.live({
         activeBackgroundAgentCount: 0,
         canSpawnChild: false,
         projectCopy: null,
-        ...cloudEntry(thread, body.projectId, null),
-        providerId: optional(body.providerId) ?? "claude-code",
+        ...cloudEntry(
+          { ...thread, turn_state: "working" },
+          body.projectId,
+          null,
+          Date.now(),
+        ),
+        providerId: optional(body.providerId) ?? thread.harness ?? "claude-code",
         queuedMessageCount: 0,
       }),
       201,
@@ -672,6 +1244,82 @@ class CloudServer {
       object(config.generalSettings).telemetryEnabled === true
       ? getAppSurface()
       : undefined;
+  }
+
+  private async cloudroomConnection(): Promise<Json> {
+    const saved = await this.saved("/api/v1/cloudroom");
+    if (saved) return { ...saved, ready: true, error: null };
+    return {
+      ready: true,
+      projectId: null,
+      repository: null,
+      model: null,
+      workspaces: true,
+      teleport: false,
+      error: null,
+      harnesses: null,
+    };
+  }
+
+  private async systemVersion(): Promise<Json> {
+    const saved = await this.saved("/api/v1/system/version");
+    if (saved) return saved;
+    return {
+      currentVersion: "0.0.0",
+      latestVersion: null,
+      source: "npm",
+      updateAvailable: false,
+      isDevelopment: false,
+      upgradeCommand: "",
+    };
+  }
+
+  private async savedArray(path: string): Promise<unknown[] | null> {
+    const response = await this.copy(path, SAVED_TIMEOUT_MS);
+    const body: unknown = response?.ok
+      ? await response.json().catch(() => null)
+      : null;
+    return Array.isArray(body) ? body : null;
+  }
+
+  private async systemProviders(url: URL): Promise<unknown[]> {
+    const exact = await this.savedArray(url.pathname + url.search);
+    if (exact) return exact;
+    if (url.searchParams.get("capability") === "usage") return [];
+    const providerId = url.searchParams.get("providerId");
+    const list =
+      (url.search ? await this.savedArray(url.pathname) : null) ??
+      FALLBACK_CLOUD_PROVIDERS;
+    return providerId
+      ? list.filter((p) => object(p).id === providerId)
+      : list;
+  }
+
+  private async systemExecutionOptions(url: URL): Promise<Json> {
+    const exact = await this.saved(url.pathname + url.search);
+    if (exact) return exact;
+    const providerId = url.searchParams.get("providerId");
+    if (providerId && url.searchParams.has("projectId")) {
+      const byProvider = await this.saved(
+        `${url.pathname}?providerId=${encodeURIComponent(providerId)}`,
+      );
+      if (byProvider) return byProvider;
+    }
+    const providers =
+      (await this.savedArray("/api/v1/system/providers")) ??
+      FALLBACK_CLOUD_PROVIDERS;
+    const activeProvider =
+      providerId ||
+      (typeof object(providers[0]).id === "string"
+        ? (object(providers[0]).id as string)
+        : "claude-code");
+    return {
+      providers,
+      permissionCeiling: "full",
+      models: FALLBACK_CLOUD_MODELS[activeProvider] ?? [],
+      selectedOnlyModels: [],
+      modelLoadError: null,
+    };
   }
 
   private async account(): Promise<Json> {
@@ -717,15 +1365,11 @@ class CloudServer {
   private thread(id: string): CloudThread {
     let thread = this.threads.get(id);
     if (!thread) {
-      thread = new CloudThread(id, (changed, changes) =>
-        wsManager.handleIncomingMessage(
-          JSON.stringify({
-            type: "changed",
-            entity: "thread",
-            id: changed,
-            changes,
-          }),
-        ),
+      thread = new CloudThread(
+        id,
+        (changed, changes) => this.emitThreadChanges(changed, changes),
+        (records, live) => this.interactions.follow(id, records, live),
+        () => this.interactions.clearSecrets(id),
       );
       this.threads.set(id, thread);
     }
@@ -733,29 +1377,97 @@ class CloudServer {
   }
 
   private live(entry: ThreadEntry): ThreadEntry {
+    const summary = this.summaryById.get(entry.id);
     const status = this.status(entry.id);
-    const readAt = this.readAt.get(entry.id);
+    const readAt = this.readAtFor(entry.id);
+    const cachedPin = typeof entry.pinnedAt === "number" ? entry.pinnedAt : null;
+    // Preserve Mac pins when website pinned_at is null, unless explicitly unpinned in this Mac-off session.
+    const pinnedAt = this.unpinnedIds.has(entry.id)
+      ? null
+      : parseMs(summary?.pinned_at) || cachedPin;
+    const summaryLastTurn = parseMs(summary?.last_turn_at);
+    const summaryWoke = parseMs(summary?.woke_at);
+    // Avoid marking threads unread on simple wakes when last_turn_at is available.
+    const summaryAttention = summaryLastTurn || summaryWoke;
+    const attentionAt = Math.max(
+      summaryAttention,
+      typeof entry.latestAttentionAt === "number" ? entry.latestAttentionAt : 0,
+    );
+    const hasPendingInteraction =
+      this.interactions.hasPending(entry.id) ||
+      (summary?.turn_state !== undefined
+        ? summary.turn_state === "waiting" && status !== "active"
+        : Boolean(entry.hasPendingInteraction));
     return {
       ...entry,
+      ...(summary?.title ? { title: summary.title } : {}),
+      ...(summary?.harness ? { providerId: summary.harness } : {}),
+      pinnedAt,
       status,
+      hasPendingInteraction,
+      latestAttentionAt: attentionAt,
+      updatedAt: Math.max(
+        summaryLastTurn,
+        summaryWoke,
+        attentionAt,
+        typeof entry.updatedAt === "number" ? entry.updatedAt : 0,
+      ),
       runtime: { displayStatus: status, hostReconnectGraceExpiresAt: null },
-      ...(readAt === undefined ? {} : { lastReadAt: readAt }),
+      lastReadAt: readAt,
     };
   }
 
-  private status(id: string): "active" | "idle" {
-    return this.threads.get(id)?.events.working ? "active" : "idle";
+  private status(id: string): "active" | "error" | "idle" {
+    const open = this.threads.get(id);
+    if (open?.events.working) return "active";
+    return statusFromSummary(this.summaryById.get(id));
   }
 
   private cloudThreads(): Promise<CloudThreadSummary[]> {
     if (!this.list || Date.now() - this.list.at > LIST_TTL_MS) {
-      const value = cloudApi.threads();
+      const value = cloudApi.threads().then((items) => {
+        this.summaryById.clear();
+        for (const item of items) this.summaryById.set(item.thread_id, item);
+        return items;
+      });
       this.list = { at: Date.now(), value };
       value.catch(() => {
         this.list = null;
       });
     }
     return this.list.value;
+  }
+
+  private cloudProjects(): Promise<CloudProjectSummary[]> {
+    if (
+      !this.projectsList ||
+      Date.now() - this.projectsList.at > PROJECTS_TTL_MS
+    ) {
+      const value = cloudApi.projects().then((items) => {
+        for (const item of items) {
+          this.projectNameById.set(item.project_id, item.name);
+        }
+        return items;
+      });
+      this.projectsList = { at: Date.now(), value };
+      value.catch(() => {
+        this.projectsList = null;
+      });
+    }
+    return this.projectsList.value;
+  }
+
+  private async projectsEndpoint(url: URL): Promise<unknown[]> {
+    const sidebar = await this.sidebar();
+    const includeThreads = (url.searchParams.get("include") ?? "")
+      .split(",")
+      .includes("threads");
+    const includePersonal = url.searchParams.get("includePersonal") === "true";
+    const list = includePersonal
+      ? [sidebar.personalProject, ...sidebar.projects]
+      : sidebar.projects;
+    if (includeThreads) return list;
+    return list.map(({ threads: _threads, ...project }) => project);
   }
 
   private async copy(
@@ -765,10 +1477,11 @@ class CloudServer {
     const cache = await this.savedCache();
     const saved = await cache?.match(request).catch(() => undefined);
     if (saved) return saved;
+    const expectedMac = await startupMac();
     const network = this.network(request)
       .then((response) => {
         const mac = response.headers.get("x-cloudroom-mac");
-        return response.ok && (mac === null || mac === startupMac())
+        return response.ok && (mac === null || mac === expectedMac)
           ? response
           : null;
       })
@@ -777,14 +1490,20 @@ class CloudServer {
   }
 
   private savedCache(): Promise<Cache | null> {
-    this.macCache ??= this.openSavedCache();
+    if (!this.macCache) {
+      const pending = this.openSavedCache().then((cache) => {
+        if (cache === null && this.macCache === pending) this.macCache = null;
+        return cache;
+      });
+      this.macCache = pending;
+    }
     return this.macCache;
   }
 
   private macCache: Promise<Cache | null> | null = null;
 
   private async openSavedCache(): Promise<Cache | null> {
-    const mac = startupMac();
+    const mac = await startupMac();
     if (typeof caches === "undefined" || mac === null) return null;
     return caches.open(`${SAVED_API}:${mac}`).catch(() => null);
   }
@@ -812,9 +1531,10 @@ class CloudServer {
   }
 
   private async sidebar(): Promise<Sidebar> {
-    const [saved, cloud] = await Promise.all([
+    const [saved, cloud, syncedProjects] = await Promise.all([
       this.saved("/api/v1/sidebar-bootstrap"),
       this.cloudThreads(),
+      this.cloudProjects(),
     ]);
     const ids = new Set(cloud.map((thread) => thread.thread_id));
     const keep = (project: Project): Project => ({
@@ -828,6 +1548,19 @@ class CloudServer {
     const projects = new Map(
       (sidebar?.projects ?? []).map((project) => [project.id, keep(project)]),
     );
+    // Merge synced Cloudroom projects so fresh Mac-off phones see every project even without a Mac cache.
+    for (const synced of syncedProjects) {
+      if (synced.project_id === personal.id) continue;
+      const existing = projects.get(synced.project_id);
+      if (!existing) {
+        projects.set(
+          synced.project_id,
+          newProject(synced.project_id, synced.name, synced),
+        );
+      } else if (!existing.gitRemoteUrl && synced.repository) {
+        existing.gitRemoteUrl = synced.repository;
+      }
+    }
     const known = new Set(
       [personal, ...projects.values()].flatMap((project) =>
         project.threads.map((entry) => entry.id),
@@ -866,6 +1599,7 @@ class CloudServer {
             thread,
             project.id,
             parent && ids.has(parent) ? parent : null,
+            this.readAtFor(thread.thread_id),
           ),
         ),
       );
@@ -875,6 +1609,7 @@ class CloudServer {
       sections: [],
       projects: [...projects.values()],
       personalProject: personal,
+      mentionableHiddenThreads: [],
     };
   }
 
@@ -1043,9 +1778,52 @@ class CloudServer {
         },
       });
     }
+    if (rest === "/default-execution-options") {
+      const summary = this.summaryById.get(id);
+      const saved = await this.saved(`/api/v1/threads/${id}/default-execution-options`);
+      const model =
+        this.threads.get(id)?.events.model ||
+        summary?.model ||
+        (typeof saved?.model === "string" ? saved.model : "");
+      if (!model) return json(saved ?? null);
+      return json({
+        serviceTier: "default",
+        permissionMode: "full",
+        source: "override",
+        ...saved,
+        model,
+        reasoningLevel:
+          summary?.reasoning ||
+          (typeof saved?.reasoningLevel === "string" ? saved.reasoningLevel : "high"),
+      });
+    }
     if (rest === "/queued-messages")
       return json(this.threads.get(id)?.queued() ?? []);
-    if (rest === "/interactions") return json([]);
+    if (rest === "/prompt-history") {
+      const thread = this.thread(id);
+      await thread.loaded().catch(() => undefined);
+      const rawLimit = Number(url.searchParams.get("limit"));
+      const limit =
+        Number.isInteger(rawLimit) && rawLimit > 0
+          ? Math.min(rawLimit, PROMPT_HISTORY_ENTRY_LIMIT)
+          : PROMPT_HISTORY_ENTRY_LIMIT;
+      return json(cloudPromptHistory(thread.events, thread.queued(), limit));
+    }
+    if (rest === "/interactions") {
+      const thread = this.thread(id);
+      await thread.loaded().catch(() => undefined);
+      return json(this.interactions.list(id));
+    }
+    const interactionMatch = INTERACTION_PATH.exec(rest);
+    if (interactionMatch && !interactionMatch[2]) {
+      const found = this.interactions.get(
+        id,
+        decodeURIComponent(interactionMatch[1]!),
+      );
+      return found
+        ? json(found)
+        : json({ message: "Interaction not found." }, 404);
+    }
     if (rest === "/tabs")
       return json(
         this.tabs.get(id) ??
@@ -1061,9 +1839,23 @@ class CloudServer {
   }
 
   private async cloudThreadGet(id: string, rest: string): Promise<Response> {
+    if (rest === "/running") {
+      const running: string[] = [];
+      if (this.status(id) === "active") running.push(id);
+      for (const summary of this.summaryById.values()) {
+        if (
+          summary.parent_thread_id === id &&
+          this.status(summary.thread_id) === "active"
+        ) {
+          running.push(summary.thread_id);
+        }
+      }
+      return json({ running });
+    }
     const saved = await this.saved(`/api/v1/cloudroom/threads/${id}${rest}`);
     if (rest === "") {
-      const model = this.threads.get(id)?.events.model;
+      const summary = this.summaryById.get(id);
+      const model = this.threads.get(id)?.events.model || summary?.model || "";
       return json({
         authRequired: false,
         starting: false,
@@ -1080,6 +1872,7 @@ class CloudServer {
         pendingDelivery: 0,
         ...saved,
         ...(model ? { model } : {}),
+        ...(summary?.reasoning ? { reasoning: summary.reasoning } : {}),
       });
     }
     if (rest === "/share") return json(saved);

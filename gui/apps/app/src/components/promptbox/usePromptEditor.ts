@@ -25,6 +25,7 @@ import {
 } from "./editor/prompt-decoration-extension";
 import { promptEditorExtensions } from "./editor/prompt-editor-extensions";
 import {
+  pillSpacer,
   promptEditorClipboardTextFromSlice,
   promptEditorContentFromValue,
   promptEditorInlineContentFromValue,
@@ -400,12 +401,25 @@ export function usePromptEditor(
           const current = doc.ref.current;
           if (paste.value.text.length === 0 || !current) return true;
 
+          const [onlyMention] = paste.value.mentions;
+          const trailingSpace =
+            paste.kind === "inline" &&
+            paste.value.mentions.length === 1 &&
+            onlyMention !== undefined &&
+            onlyMention.start === 0 &&
+            onlyMention.end === paste.value.text.length
+              ? pillSpacer(view.state.doc, view.state.selection.to)
+              : "";
+          const pasteValue = trailingSpace
+            ? { ...paste.value, text: `${paste.value.text}${trailingSpace}` }
+            : paste.value;
+
           const content =
             paste.kind === "quote"
-              ? (promptEditorContentFromValue(paste.value, {
+              ? (promptEditorContentFromValue(pasteValue, {
                   richTextMarkdown: richText,
                 }).content ?? [])
-              : promptEditorInlineContentFromValue(paste.value);
+              : promptEditorInlineContentFromValue(pasteValue);
           current
             .chain()
             .focus()
@@ -426,7 +440,6 @@ export function usePromptEditor(
       },
       onCreate({ editor: created }) {
         doc.ref.current = created;
-        doc.agreed.current = initial.value;
       },
       onSelectionUpdate({ editor: moved, transaction }) {
         if (transaction.docChanged) return;
@@ -499,20 +512,25 @@ export function usePromptEditor(
   useLayoutEffect(() => {
     if (!editor) return;
     const applied = appliedProps.current;
-    if (
-      applied?.editor === editor &&
-      applied.text === text &&
-      applied.mentions === mentions
-    ) {
+    const sameEditor = applied?.editor === editor;
+    if (sameEditor && applied.text === text && applied.mentions === mentions) {
       return;
     }
     appliedProps.current = { editor, text, mentions };
     const next = { text, mentions };
-    if (arePromptEditorValuesEqual(doc.agreed.current, next)) return;
+    // A new editor (e.g. after a hidden thread is shown again) starts from the
+    // draft it was first mounted with, so it always takes the current draft.
+    if (sameEditor && arePromptEditorValuesEqual(doc.agreed.current, next))
+      return;
     doc.silently(() => {
-      editor.commands.setContent(
-        promptEditorContentFromValue(next, { richTextMarkdown: richText }),
-      );
+      // A new editor's first sync is not an edit: Undo must not bring back its stale start.
+      editor
+        .chain()
+        .setMeta("addToHistory", sameEditor)
+        .setContent(
+          promptEditorContentFromValue(next, { richTextMarkdown: richText }),
+        )
+        .run();
       doc.agreed.current = next;
     });
     latest.current.onValueReplaced(editor);
@@ -567,7 +585,7 @@ export function usePromptEditor(
 
   /** Inserts dictated or quoted text at the caret, padded with spaces where words would touch. */
   const insertText = useCallback(
-    (raw: string) => {
+    (raw: string, options?: { atEnd?: boolean }) => {
       const words = raw.replace(/\s+/g, " ").trim();
       if (words.length === 0) return;
       const current = doc.ref.current;
@@ -577,6 +595,10 @@ export function usePromptEditor(
           draft.text.length === 0 || /\s$/.test(draft.text) ? "" : " ";
         draft.change(`${draft.text}${gap}${words}`, [...draft.mentions]);
         return;
+      }
+      if (options?.atEnd) {
+        const { state, view } = current;
+        view.dispatch(state.tr.setSelection(TextSelection.atEnd(state.doc)));
       }
       const { doc: content, selection } = current.state;
       const before = textBeforeCursor(current);

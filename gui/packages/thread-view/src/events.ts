@@ -46,6 +46,63 @@ export function orderEvents(
   return events;
 }
 
+/**
+ * When the server loses the host it ends the running turn itself: an
+ * `interrupted` turn/completed, a system/error and a `host-connection-lost`
+ * interruption, written together. A turn it already ended gets only the last
+ * two. If the host later reports that turn `completed`, it never stopped: the
+ * server settles it, so those go and the rest shows (#2636). Any other late
+ * event, like a warning or a native `interrupted` end, leaves the error, as the
+ * thread stays failed. Takes ordered events.
+ */
+export function dropRecoveredHostLossEndings(
+  events: readonly ThreadEventWithMeta[],
+): readonly ThreadEventWithMeta[] {
+  // Every unrecovered ending of a turn: it can lose its host again before sending anything.
+  const endingsByTurnId = new Map<string, number[]>();
+  const dropped = new Set<number>();
+  let rootTurnId: string | undefined;
+  for (const [index, { event }] of events.entries()) {
+    if (event.type === "turn/started" && !event.parentToolCallId) {
+      rootTurnId = getThreadEventScopeTurnId(event.scope);
+    }
+    if (event.type === "system/thread/interrupted") {
+      const completed = events[index - 2]?.event;
+      const withCompleted =
+        completed?.type === "turn/completed" &&
+        completed.status === "interrupted";
+      const turnId = withCompleted
+        ? requireThreadEventScopeTurnId(completed)
+        : rootTurnId;
+      if (
+        event.cause === "host-connection-lost" &&
+        events[index - 1]?.event.type === "system/error" &&
+        turnId !== undefined
+      ) {
+        const ending = withCompleted
+          ? [index - 2, index - 1, index]
+          : [index - 1, index];
+        endingsByTurnId.set(turnId, [
+          ...(endingsByTurnId.get(turnId) ?? []),
+          ...ending,
+        ]);
+      }
+      continue;
+    }
+    if (event.type !== "turn/completed" || event.status !== "completed") {
+      continue;
+    }
+    const turnId = requireThreadEventScopeTurnId(event);
+    const endings = endingsByTurnId.get(turnId);
+    if (endings === undefined) continue;
+    endingsByTurnId.delete(turnId);
+    for (const i of endings) dropped.add(i);
+  }
+  return dropped.size === 0
+    ? events
+    : events.filter((_, index) => !dropped.has(index));
+}
+
 export function buildAcceptedClientRequestById(
   context: AcceptedClientRequestContext,
   events: readonly ThreadEventWithMeta[],
@@ -69,15 +126,23 @@ export function buildAcceptedClientRequestById(
   return byId;
 }
 
+export interface RejectedClientRequest {
+  meta: EventMeta;
+  reason?: string;
+}
+
 export function buildRejectedClientRequestById(
   context: AcceptedClientRequestContext,
   events: readonly ThreadEventWithMeta[],
-): Map<ClientTurnRequestId, EventMeta> {
-  const byId = new Map<ClientTurnRequestId, EventMeta>();
+): Map<ClientTurnRequestId, RejectedClientRequest> {
+  const byId = new Map<ClientTurnRequestId, RejectedClientRequest>();
   const scan = (list: readonly ThreadEventWithMeta[]) => {
     for (const { event, meta } of list) {
       if (event.type === "client/turn/rejected" && !byId.has(event.requestId)) {
-        byId.set(event.requestId, meta);
+        byId.set(event.requestId, {
+          meta,
+          ...(event.reason !== undefined ? { reason: event.reason } : {}),
+        });
       }
     }
   };

@@ -6,7 +6,7 @@ import {
   createFakePluginHost,
   makeThreadResponse,
   makeTurnFailedEvent,
-} from "@get-bb/plugin-sdk/testing";
+} from "@cloudroom/plugin-sdk/testing";
 import plugin from "./server.js";
 
 const dirs: string[] = [];
@@ -83,7 +83,6 @@ it.each([
     pluginId: "accounts",
     dataDir,
     sdk: {
-      system: { config: async () => ({ primaryHostId: "h" }) as never },
       threads: {
         get: async ({ threadId }: { threadId: string }) =>
           makeThreadResponse({
@@ -95,6 +94,7 @@ it.each([
       },
     },
   });
+  await fs.writeFile(path.join(dataDir, "host-id"), "h\n");
   // A has a one-year token; on another machine it also has a folder, except in the token row.
   const secrets = path.join(dataDir, "plugins", "accounts", "secrets");
   await fs.mkdir(secrets, { recursive: true });
@@ -188,10 +188,8 @@ while [ $# -gt 0 ]; do [ "$1" = -s ] && s="$2"; shift; done
       const { bb, harness } = createFakePluginHost({
         pluginId: "accounts",
         dataDir,
-        sdk: {
-          system: { config: async () => ({ primaryHostId: "h" }) as never },
-        },
       });
+      await fs.writeFile(path.join(dataDir, "host-id"), "h");
       await bb.storage.kv.set("accounts:v1", [
         { ...account("a"), profile: "pa" },
       ]);
@@ -214,6 +212,69 @@ while [ $# -gt 0 ]; do [ "$1" = -s ] && s="$2"; shift; done
   },
 );
 
+// This computer is the server's host-id file, never the only connected host: until it reads, another machine gets
+// no folder that exists only here; a failed read keeps a known id; a one-year token never waits for it (#2758).
+it("an SSH host keeps its own login while this computer is unknown", async () => {
+  const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), "accounts-test-"));
+  dirs.push(dataDir);
+  // The server's fallback would name the only connected host, the SSH one.
+  const { bb, harness } = createFakePluginHost({
+    pluginId: "accounts",
+    dataDir,
+    sdk: { system: { config: async () => ({ primaryHostId: "m" }) as never } },
+  });
+  const secrets = path.join(dataDir, "plugins", "accounts", "secrets");
+  await fs.mkdir(secrets, { recursive: true });
+  await fs.writeFile(
+    path.join(secrets, "b.json"),
+    JSON.stringify({ accessToken: "fake", refreshToken: "", expiresAt: null }),
+  );
+  await bb.storage.kv.set("accounts:v1", [
+    { ...account("a"), profile: "pa" },
+    account("b"),
+  ]);
+  await bb.storage.kv.set("order:v1", { "claude-code": ["a", "b"] });
+  await plugin(bb);
+  // Reads of host-id wait for the test while any are queued; otherwise the real file (never written) is missing.
+  const pending: ((id: string | Error) => void)[] = [];
+  const queued: Promise<string>[] = [];
+  let hostIdReads = 0;
+  const readFile = fs.readFile;
+  vi.spyOn(fs, "readFile").mockImplementation(((file: string, ...rest: []) => {
+    if (!String(file).endsWith("host-id")) return readFile(file, ...rest);
+    hostIdReads++;
+    return queued.shift() ?? readFile(file, ...rest);
+  }) as typeof fs.readFile);
+  const queueRead = () =>
+    queued.push(
+      new Promise<string>((resolve, reject) =>
+        pending.push((id) => (typeof id === "string" ? resolve(id) : reject(id))),
+      ),
+    );
+  const env = async (hostId: string, name: string) =>
+    (await harness.resolveProviderEnv("claude-code", { projectId: "p", hostId }))
+      .some((entry) => entry.name === name && entry.value !== "");
+  const folder = (hostId: string) => env(hostId, "CLAUDE_CONFIG_DIR");
+  expect(await folder("m")).toBe(false);
+  expect(await folder("h")).toBe(false);
+  // A failed read that started first lands right after a read that found this computer.
+  queueRead();
+  queueRead();
+  const turns = [folder("h"), folder("h")];
+  await vi.waitFor(() => expect(queued).toHaveLength(0));
+  pending[1]!("h");
+  pending[0]!(new Error("EIO"));
+  await Promise.all(turns);
+  expect(await folder("m")).toBe(false);
+  expect(await folder("h")).toBe(true);
+  // A one-year token never waits for host-id.
+  await harness.callRpc("accounts.use", { provider: "claude-code", id: "b" });
+  const reads = hostIdReads;
+  expect(await env("m", "CLAUDE_CODE_OAUTH_TOKEN")).toBe(true);
+  expect(hostIdReads).toBe(reads);
+  vi.restoreAllMocks();
+});
+
 // Usage lived only in memory, so a restart emptied every account that isn't in use: those are not checked again.
 it("accounts not in use keep their usage bars and reset times across a restart", async () => {
   const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), "accounts-test-"));
@@ -221,7 +282,6 @@ it("accounts not in use keep their usage bars and reset times across a restart",
   const { bb, harness } = createFakePluginHost({
     pluginId: "accounts",
     dataDir,
-    sdk: { system: { config: async () => ({ primaryHostId: "h" }) as never } },
   });
   const home = path.join(dataDir, "plugins", "accounts");
   await fs.mkdir(path.join(home, "secrets"), { recursive: true });
@@ -415,7 +475,6 @@ it.each(["added", "local"])("reconciles %s Claude warnings on Reload", async (lo
         get: async () =>
           makeThreadResponse({ providerId: "claude-code", executionTarget: "cloud" }),
       },
-      system: { config: async () => ({ primaryHostId: "here" }) as never },
       cloudroom: {
         claudeAuth: async (input) => {
           sent.push(input?.plan);
@@ -551,3 +610,109 @@ it.each(["added", "local"])("reconciles %s Claude warnings on Reload", async (lo
     vi.unstubAllEnvs();
   }
 });
+
+// A Local thread A's limit stopped never continues on B after the user picks B when B's last read said a Local turn there
+// fails: its key was rejected (401), or its full login can't be renewed. It keeps waiting for the next switch (#2678).
+// A rejected one-year token alone doesn't count when the Local turn runs on a full login Claude Code renews.
+it.each([
+  { b: "rejected", retries: 0 },
+  { b: "login ended", retries: 0 },
+  { b: "rejected, login ended", retries: 0 },
+  { b: "rejected, full login renews", retries: 1 },
+  { b: "fine", retries: 1 },
+])(
+  "a limited thread on a switch to an account that is $b",
+  async ({ b, retries }) => {
+    const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), "accounts-test-"));
+    dirs.push(dataDir);
+    const retried: unknown[] = [];
+    const { bb, harness } = createFakePluginHost({
+      pluginId: "accounts",
+      dataDir,
+      sdk: {
+        threads: {
+          get: async () => makeThreadResponse({ providerId: "claude-code" }),
+          retry: async (input) => {
+            retried.push(input);
+            return {} as never;
+          },
+        },
+      },
+    });
+    await fs.writeFile(path.join(dataDir, "host-id"), "h\n");
+    const home = path.join(dataDir, "plugins", "accounts");
+    await fs.mkdir(path.join(home, "secrets"), { recursive: true });
+    for (const id of ["a", "b"])
+      await fs.writeFile(
+        path.join(home, "secrets", `${id}.json`),
+        JSON.stringify({ accessToken: id, refreshToken: "", expiresAt: null }),
+      );
+    await fs.mkdir(path.join(home, "profiles", "pb"), { recursive: true });
+    await fs.writeFile(
+      path.join(home, "profiles", "pb", ".credentials.json"),
+      JSON.stringify({
+        claudeAiOauth: {
+          accessToken: "b",
+          refreshToken: "r",
+          expiresAt: 1,
+          refreshTokenExpiresAt: b.endsWith("login ended") ? 1 : null,
+        },
+      }),
+    );
+    await bb.storage.kv.set("accounts:v1", [
+      account("a"),
+      { ...account("b"), profile: b.includes("login") ? "pb" : null },
+    ]);
+    // B is in use first, so its own read runs at start.
+    await bb.storage.kv.set("order:v1", { "claude-code": ["b", "a"] });
+    vi.stubGlobal("fetch", async (url: string, init: RequestInit) =>
+      url.endsWith("/v1/messages") &&
+      new Headers(init.headers).get("authorization") === "Bearer b" &&
+      b.startsWith("rejected")
+        ? new Response(null, { status: 401 })
+        : new Response("{}", {
+            headers: { "anthropic-ratelimit-unified-7d-utilization": "0.1" },
+          }),
+    );
+    try {
+      await plugin(bb);
+      await vi.waitFor(async () => {
+        const rows = (await harness.callRpc("accounts.list", {
+          provider: "claude-code",
+        })) as { id: string; signedOut: boolean; localSignedOut: boolean }[];
+        expect(rows.find((row) => row.id === "b")).toMatchObject({
+          signedOut: b !== "fine",
+          localSignedOut: retries === 0,
+        });
+      });
+      await harness.callRpc("accounts.use", {
+        provider: "claude-code",
+        id: "a",
+      });
+      await harness.resolveProviderEnv("claude-code", {
+        threadId: "t",
+        projectId: "p",
+        hostId: "h",
+      });
+      await harness.emitThreadEvent(
+        "turn.failed",
+        makeTurnFailedEvent({
+          threadId: "t",
+          errorInfo: {
+            category: "rate-limit",
+            providerCode: null,
+            httpStatusCode: 429,
+          },
+        }),
+      );
+      await harness.callRpc("accounts.use", {
+        provider: "claude-code",
+        id: "b",
+      });
+      expect(retried).toHaveLength(retries);
+    } finally {
+      await harness.dispose();
+      vi.unstubAllGlobals();
+    }
+  },
+);

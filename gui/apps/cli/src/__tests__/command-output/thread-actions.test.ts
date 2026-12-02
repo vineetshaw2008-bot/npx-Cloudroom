@@ -1,3 +1,7 @@
+import { execFileSync } from "node:child_process";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import * as domain from "@cloudroom/domain";
 import {
@@ -112,6 +116,68 @@ describe("room-cli thread action command output", () => {
       param: { id: "thread-unarchive-1" },
       query: { keepParent: "true" },
     });
+  });
+
+  it("room-cli thread worktree refuses a thread that already has its own worktree", async () => {
+    stubServerApi({
+      "v1.threads.:id.$get": vi.fn(async () =>
+        fixtures.makeThread({
+          id: "thread-1",
+          projectId: "proj-1",
+          providerId: "codex",
+          environmentId: "env-1",
+        }),
+      ),
+      "v1.environments.:id.$get": vi.fn(async () =>
+        fixtures.makeEnvironment({
+          id: "env-1",
+          projectId: "proj-1",
+          hostId: "host-test-001",
+          environmentProviderId: "git-worktree",
+          lifecycle: { phase: "parked", retireAt: null, teardown: null },
+        }),
+      ),
+    });
+
+    await expect(
+      runCommand(["thread", "worktree", "thread-1"], register),
+    ).rejects.toThrow("process.exit:1");
+    expect(collectLogLines(vi.mocked(console.error))).toContain(
+      "Error: This thread already has its own worktree.",
+    );
+  });
+
+  it("room-cli thread worktree says which Git call failed in a checkout that has commits (#3137)", async () => {
+    // A committed checkout whose file scan fails while HEAD still resolves. An inherited GIT_DIR would beat `-C`.
+    for (const name of execFileSync("git", ["rev-parse", "--local-env-vars"], { encoding: "utf8" }).split("\n"))
+      if (name) vi.stubEnv(name, undefined);
+    const [checkout, decoy] = [mkdtempSync(join(tmpdir(), "worktree-3137-")), mkdtempSync(join(tmpdir(), "decoy-3137-"))];
+    for (const dir of [checkout, decoy]) {
+      const git = (...args: string[]) => execFileSync("git", ["-C", dir, "-c", "user.name=t", "-c", "user.email=t@t", ...args]);
+      git("init", "-q");
+      git("commit", "-q", "--allow-empty", "-m", "c");
+    }
+    writeFileSync(join(checkout, ".git", "index"), "broken");
+    // The CLI's Git calls must read the thread's folder, not a healthy repo the caller's env points at.
+    vi.stubEnv("GIT_DIR", join(decoy, ".git"));
+    vi.stubEnv("GIT_WORK_TREE", decoy);
+    vi.stubEnv("GIT_INDEX_FILE", join(decoy, ".git", "index"));
+    vi.stubEnv("Git_Dir", join(decoy, ".git"));
+    vi.stubEnv("Git_Work_Tree", decoy);
+    const move = vi.fn();
+    stubServerApi({
+      "v1.threads.:id.$get": vi.fn(async () => fixtures.makeThread({ id: "thread-1", projectId: "proj-1", providerId: "codex", environmentId: "env-1" })),
+      "v1.environments.:id.$get": vi.fn(async () => fixtures.makeEnvironment({ id: "env-1", projectId: "proj-1", hostId: "host-test-001", path: checkout })),
+      "v1.threads.:id.worktree.$post": move,
+    });
+    await expect(runCommand(["thread", "worktree", "thread-1", "--allow-dirty"], register)).rejects.toThrow("process.exit:1");
+    for (const dir of [checkout, decoy]) rmSync(dir, { recursive: true, force: true });
+    const error = collectLogLines(vi.mocked(console.error)).join("\n");
+    expect(error).toContain(`Git could not list the uncommitted files in ${checkout}:`);
+    expect(error).toMatch(/Command failed: git -C \S+ (diff|ls-files) /u);
+    expect(error).toContain("index file smaller than expected");
+    expect(error).not.toContain("with commits");
+    expect(move).not.toHaveBeenCalled();
   });
 
   it("room-cli thread edit-message targets the latest editable message by default", async () => {
@@ -492,9 +558,13 @@ describe("room-cli thread action command output", () => {
 
     await runCommand(["thread", "compact", "thread-compact"], register);
     await runCommand(
-      ["thread", "compact", "thread-compact", "--no-then"],
+      ["thread", "compact", "thread-compact", "--no-then", "--json"],
       register,
     );
+    expect(JSON.parse(collectLogLines(vi.mocked(console.log)).at(-1) ?? "")).toMatchObject({
+      ok: true,
+      note: expect.stringContaining("compacts now, or once its running turn ends"),
+    });
 
     expect(post).toHaveBeenNthCalledWith(1, {
       param: { id: "thread-compact" },

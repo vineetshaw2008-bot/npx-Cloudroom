@@ -44,6 +44,8 @@ export const noopEventSink: Pick<EventSink, "emit" | "flush"> = {
 export interface CommandDispatchOptions {
   /** Set for `environment.attach`: aborted by a cancel received after it (#2171). */
   attachCancelSignal?: AbortSignal;
+  /** Aborted once the session that sent this command closes (#2858). */
+  sessionSignal?: AbortSignal;
   /** An interrupting Stop for this thread is waiting behind the command now running. */
   isThreadStopPending?: (threadId: string) => boolean;
   emitEnvironmentHookProgress?: (
@@ -183,6 +185,45 @@ export async function resolveRuntimeBridgeLaunch(
     providerOptions,
     envPassthrough,
   };
+}
+
+/** Asks provider/installation/status. A busy machine can make one probe miss
+ *  the bridge's 30 s request timeout, so it asks once more (#2251). Thread
+ *  starts and status reads share this probe through the gate (#2670). */
+export async function probeProviderInstallationStatus(
+  options: Pick<
+    CommandDispatchOptions,
+    | "dataDir"
+    | "fetchPluginHostArtifact"
+    | "logger"
+    | "providerInstallationStatus"
+  >,
+  args: {
+    providerId: string;
+    bridgeLaunch: HostDaemonBridgeLaunch;
+    cwd?: string | undefined;
+    requirement?: "thread_rewind" | undefined;
+  },
+): Promise<ProviderInstallationStatus> {
+  const bridgeLaunch = await resolveRuntimeBridgeLaunch(
+    args.bridgeLaunch,
+    options,
+  );
+  const probe = () =>
+    options.providerInstallationStatus({
+      providerId: args.providerId,
+      bridgeLaunch,
+      ...(args.cwd !== undefined ? { cwd: args.cwd } : {}),
+      ...(args.requirement !== undefined
+        ? { requirement: args.requirement }
+        : {}),
+    });
+  return probe().catch((error: unknown) => {
+    if ((error as { code?: unknown } | null)?.code !== "rpc_timeout") {
+      throw error;
+    }
+    return probe();
+  });
 }
 
 export function getErrorCode(error: unknown): string {

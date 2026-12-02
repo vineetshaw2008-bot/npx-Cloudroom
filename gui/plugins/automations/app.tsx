@@ -5,12 +5,12 @@ import { buildAutomationEditThreadPrompt } from "@cloudroom/shared-ui/resource-e
 import {
   definePluginApp,
   experimental_useProviders as useProviders,
-  useBbNavigate,
+  useRoomNavigate,
   useRealtime,
   useRpc,
   useSdk,
   type PluginNavPanelProps,
-} from "@get-bb/plugin-sdk/app";
+} from "@cloudroom/plugin-sdk/app";
 import type { automationRpcContract } from "./src/rpc.js";
 import { toast } from "sonner";
 import type {
@@ -35,18 +35,25 @@ import {
   type LoopDialogRun,
   type Priority,
 } from "./loop-dialog";
-import { replaceWebhookUrl, showLoopError, useCloudAutomations } from "./cloud-view";
+import {
+  openRunThread,
+  replaceWebhookUrl,
+  showLoopError,
+  stopRunThread,
+  useCloudAutomations,
+} from "./cloud-view";
 import {
   AutomationOverviewView,
   automationProjectLabel,
   CREATE_AUTOMATION_PROMPT,
   type AutomationCollectionMode,
+  type FixLoopTarget,
   type LoopReviewState,
 } from "./overview-view";
 import { PERSONAL_PROJECT_ID } from "./lib/format-schedule";
 import { loopsChanged, PausedLoopsLabel, usePlanLoopsChanged } from "./paused-notice";
 import { ScanCard } from "./scan-card";
-import { failurePause } from "./lib/paused.js";
+import { buildFixLoopPrompt, failurePause } from "./lib/paused.js";
 import type { LoopTemplate } from "./templates";
 import type {
   LoopTarget,
@@ -208,7 +215,7 @@ function useOverview(): {
 
 function useReview(): LoopReviewState {
   const rpc = useRpc<typeof automationRpcContract>();
-  const navigate = useBbNavigate();
+  const navigate = useRoomNavigate();
   const [state, setState] = useState<{
     data: ReviewResponse | null;
     error: string | null;
@@ -358,7 +365,7 @@ function localRun(run: AutomationRunResponse): LoopDialogRun[] {
   const line = (run.error ?? run.output)?.trim().split("\n")[0];
   return [
     {
-      id: run.id,
+      id: `run:${run.id}`,
       at: run.startedAt,
       status: run.status === "succeeded" ? "done" : run.status,
       text:
@@ -371,6 +378,8 @@ function localRun(run: AutomationRunResponse): LoopDialogRun[] {
               ? "Script ran"
               : "Agent run finished"),
       threadId: run.runMode === "agent" ? run.threadId : null,
+      output: run.runMode === "script" ? run.output : null,
+      error: run.error,
     },
   ];
 }
@@ -456,22 +465,18 @@ function DeleteAutomationDialog({
   );
 }
 
-// Templates tab: the repos to pick from, and one Cloud (default) or Local loop per picked repo.
+// Templates tab: the repos to pick from, and one Cloud (or Local by default on Free) loop per picked repo.
 function useTemplates(onAdded: () => void): LoopTemplatesState {
   const rpc = useRpc<typeof automationRpcContract>();
   const sdk = useSdk();
-  const navigate = useBbNavigate();
+  const navigate = useRoomNavigate();
   const { providers } = useProviders();
   const [projects, setProjects] = useState(lastLoaded.projects);
   const [plan, setPlan] = useState(lastLoaded.plan);
   const [usage, setUsage] = useState(lastLoaded.usage);
-  const paid = plan !== undefined && plan !== "free";
-  // A plan bought while this page is open: the pop-up after the purchase says so, and the paywall goes away.
   const [planAsked, setPlanAsked] = useState(0);
   usePlanLoopsChanged(() => setPlanAsked((count) => count + 1));
-  // Free never sees the templates, so it never pays for the estimate.
   useEffect(() => {
-    if (!paid) return;
     let cancelled = false;
     rpc.call("templates_usage", null).then(
       (result) => {
@@ -483,7 +488,7 @@ function useTemplates(onAdded: () => void): LoopTemplatesState {
     return () => {
       cancelled = true;
     };
-  }, [rpc, paid]);
+  }, [rpc]);
   useEffect(() => {
     let cancelled = false;
     rpc.call("account_plan", null).then(
@@ -527,59 +532,69 @@ function useTemplates(onAdded: () => void): LoopTemplatesState {
       cancelled = true;
     };
   }, [sdk]);
-  const onAdd = useCallback(
-    async (template: LoopTemplate, projectIds: string[], target: LoopTarget) => {
+  const createTemplateLoop = useCallback(
+    async (template: LoopTemplate, projectId: string, target: LoopTarget) => {
       const timezone = Intl.DateTimeFormat().resolvedOptions().timeZone;
       // The template's agent when it is set up here, else each project's default agent.
       const ownAgent = providers.some(
         (provider) => provider.id === template.providerId && provider.available,
       );
+      const defaults = await sdk.projects.defaultExecutionOptions({
+        projectId,
+      });
+      const agent = ownAgent || defaults === null ? template : defaults;
+      if (target === "cloud" && !template.localOnly) {
+        await rpc.call("cloud_template_add", {
+          projectId,
+          name: template.name,
+          prompt: template.prompt,
+          cron: template.cron,
+          timezone,
+          providerId: agent.providerId,
+          model: agent.model,
+          reasoningLevel: agent.reasoningLevel,
+          priority: template.priority,
+          ...(template.secrets !== undefined
+            ? { secrets: [...template.secrets] }
+            : {}),
+        });
+        return;
+      }
+      await rpc.call("automations_create", {
+        projectId,
+        name: template.name,
+        origin: "human",
+        priority: template.priority,
+        trigger: { triggerType: "schedule", cron: template.cron, timezone },
+        execution: {
+          mode: "agent",
+          prompt: template.prompt,
+          providerId: agent.providerId,
+          model: agent.model,
+          reasoningLevel: agent.reasoningLevel,
+          permissionMode: defaults?.permissionMode ?? "full",
+          environment: { type: "project-default" },
+        },
+      });
+    },
+    [providers, rpc, sdk],
+  );
+  const onAdd = useCallback(
+    async (template: LoopTemplate, projectIds: string[], target: LoopTarget) => {
       const results = await Promise.allSettled(
-        projectIds.map(async (projectId) => {
-          const defaults = await sdk.projects.defaultExecutionOptions({
-            projectId,
-          });
-          const agent = ownAgent || defaults === null ? template : defaults;
-          if (target === "cloud" && !template.localOnly) {
-            await rpc.call("cloud_template_add", {
-              projectId,
-              name: template.name,
-              prompt: template.prompt,
-              cron: template.cron,
-              timezone,
-              providerId: agent.providerId,
-              model: agent.model,
-              reasoningLevel: agent.reasoningLevel,
-              priority: template.priority,
-              ...(template.secrets !== undefined
-                ? { secrets: [...template.secrets] }
-                : {}),
-            });
-            return;
-          }
-          await rpc.call("automations_create", {
-            projectId,
-            name: template.name,
-            origin: "human",
-            priority: template.priority,
-            trigger: { triggerType: "schedule", cron: template.cron, timezone },
-            execution: {
-              mode: "agent",
-              prompt: template.prompt,
-              providerId: agent.providerId,
-              model: agent.model,
-              reasoningLevel: agent.reasoningLevel,
-              permissionMode: defaults?.permissionMode ?? "full",
-              environment: { type: "project-default" },
-            },
-          });
-        }),
+        projectIds.map((projectId) =>
+          createTemplateLoop(template, projectId, target),
+        ),
       );
       const failed = results.filter((result) => result.status === "rejected");
       const added = results.length - failed.length;
       if (added > 0) {
+        const where =
+          target === "cloud" && !template.localOnly
+            ? " in the Cloud"
+            : `, on this ${COMPUTER}`;
         toast.success(
-          `${template.name} is on for ${added} repo${added === 1 ? "" : "s"}${target === "cloud" ? " in the Cloud" : `, on this ${COMPUTER}`}.`,
+          `${template.name} is on for ${added} repo${added === 1 ? "" : "s"}${where}.`,
         );
       }
       if (failed[0]?.status === "rejected") {
@@ -590,18 +605,51 @@ function useTemplates(onAdded: () => void): LoopTemplatesState {
       }
       onAdded();
     },
-    [navigate, providers, rpc, sdk, onAdded],
+    [createTemplateLoop, navigate, onAdded],
   );
-  const onUpgrade = useCallback(
-    () => navigate.openUrl("https://www.cloudroom.dev/billing"),
-    [navigate],
+  const onAddMany = useCallback(
+    async (
+      batch: readonly LoopTemplate[],
+      projectId: string,
+      target: LoopTarget,
+    ) => {
+      const results = await Promise.allSettled(
+        batch.map((template) => createTemplateLoop(template, projectId, target)),
+      );
+      const failed = results.filter((result) => result.status === "rejected");
+      const added = results.length - failed.length;
+      const projectName = projects?.find((p) => p.id === projectId)?.name;
+      if (added > 0) {
+        const where =
+          target === "cloud" ? " in the Cloud" : `, on this ${COMPUTER}`;
+        toast.success(
+          `${added} ${added === 1 ? "loop is" : "loops are"} on${projectName ? ` for ${projectName}` : ""}${where}.`,
+        );
+      }
+      if (failed[0]?.status === "rejected") {
+        showLoopError(
+          `Couldn't add ${failed.length} ${failed.length === 1 ? "loop" : "loops"}: ${errorText(failed[0].reason)}`,
+          () => navigate.openUrl("https://www.cloudroom.dev/billing"),
+        );
+      }
+      onAdded();
+    },
+    [createTemplateLoop, navigate, onAdded, projects],
   );
+  const onAddProject = useCallback(() => {
+    // Older apps (SDK < 0.6.55) lack this method.
+    if (typeof navigate.experimental_openAddProject !== "function")
+      toast.error("Use New project in the sidebar to add a project.");
+    else if (!navigate.experimental_openAddProject())
+      toast.error("Can't add a project: no machine is connected.");
+  }, [navigate]);
   return {
     projects,
     onAdd,
-    locked: plan === undefined ? null : plan === "free",
-    onUpgrade,
+    onAddMany,
+    freePlan: plan === "free",
     usage,
+    onAddProject,
   };
 }
 
@@ -618,17 +666,57 @@ function OverviewView({
   openRoute: DetailRoute | null;
   onCloseRoute: () => void;
 }) {
-  const navigate = useBbNavigate();
+  const navigate = useRoomNavigate();
+  const sdk = useSdk();
   const { entries, error, refetch } = useOverview();
   const cloud = useCloudAutomations();
   const review = useReview();
   const mutations = useMutations();
+  const [fixingKey, setFixingKey] = useState<string | null>(null);
   const reloadCloud = cloud.reload;
   const templates = useTemplates(
     useCallback(() => {
       refetch();
       void reloadCloud();
     }, [refetch, reloadCloud]),
+  );
+
+  const fixLoop = useCallback(
+    (target: FixLoopTarget) => {
+      if (fixingKey !== null) return;
+      const knownProjects = new Set<string>([
+        ...(entries ?? []).map((entry) => entry.project.id),
+        ...(templates.projects ?? []).map((project) => project.id),
+      ]);
+      const projectId =
+        target.projectId &&
+        (target.projectId === PERSONAL_PROJECT_ID ||
+          knownProjects.has(target.projectId))
+          ? target.projectId
+          : PERSONAL_PROJECT_ID;
+      setFixingKey(target.key);
+      void sdk.threads
+        .spawn({
+          projectId,
+          executionTarget: "local",
+          environment: { type: "project-default" },
+          title: `Fix: ${target.name}`,
+          prompt: buildFixLoopPrompt(target),
+        })
+        .then(
+          (thread) => {
+            onCloseRoute();
+            navigate.toThread(thread.id);
+          },
+          (spawnError: unknown) => {
+            toast.error(`Couldn't start fix thread: ${errorText(spawnError)}`);
+          },
+        )
+        .finally(() => {
+          setFixingKey((current) => (current === target.key ? null : current));
+        });
+    },
+    [entries, fixingKey, navigate, onCloseRoute, sdk, templates.projects],
   );
 
   const changeEnabled = useCallback(
@@ -674,6 +762,8 @@ function OverviewView({
       onOpenDetail={onOpenDetail}
       onEnabledChange={changeEnabled}
       onPriorityChange={changePriority}
+      onFixLoop={fixLoop}
+      fixingKey={fixingKey}
       onCreateViaChat={createViaChat}
       activeMode={activeMode}
       onModeChange={onModeChange}
@@ -693,6 +783,8 @@ function OverviewView({
                   context={context}
                   priority={priority}
                   onPriorityChange={onPriorityChange}
+                  onFixLoop={fixLoop}
+                  fixingKey={fixingKey}
                   onClose={onCloseRoute}
                 />
               ),
@@ -768,15 +860,20 @@ function LocalLoopDialog({
   context,
   priority,
   onPriorityChange,
+  onFixLoop,
+  fixingKey,
   onClose,
 }: {
   route: DetailRoute;
   context: LoopDialogContext;
   priority: Priority;
   onPriorityChange: (priority: Priority) => void;
+  onFixLoop: (target: FixLoopTarget) => void;
+  fixingKey: string | null;
   onClose: () => void;
 }) {
   const rpc = useRpc<typeof automationRpcContract>();
+  const navigate = useRoomNavigate();
   const { automation, error, refetch } = useAutomation(route);
   const ownRuns = useRuns(route);
   const mutations = useMutations();
@@ -788,11 +885,48 @@ function LocalLoopDialog({
     () => (readable === null ? null : localLoop(readable)),
     [readable],
   );
+  const dialogRuns = useMemo(() => {
+    const byId = new Map((ownRuns ?? []).map((run) => [run.id, run]));
+    if (context.runs?.length) {
+      return context.runs.map((item) => {
+        if (item.threadId !== null || !item.id.startsWith("run:")) return item;
+        const raw = byId.get(item.id.slice(4));
+        if (!raw) return item;
+        return {
+          ...item,
+          text: raw.error ?? item.text,
+          output: raw.output,
+          error: raw.error,
+        };
+      });
+    }
+    return ownRuns ? ownRuns.flatMap(localRun) : context.runs;
+  }, [context.runs, ownRuns]);
+
+  useEffect(() => stopRunThread, []);
 
   const runAction = (method: "pause" | "resume" | "run") =>
     mutations[method](route).then(
-      () => {
-        if (method === "run") toast.success("Run started");
+      (result) => {
+        if (method !== "run") return;
+        toast.success("Run started");
+        // Run now puts the user in the run's thread once it has one.
+        const runId = (result as { run?: { id?: string } }).run?.id;
+        if (runId)
+          void openRunThread(
+            () =>
+              rpc
+                .call("automations_runs", route)
+                .then((value) => {
+                  const run = (value as AutomationRunListResponse).runs.find(
+                    (each) => each.id === runId,
+                  );
+                  // A run that ended with no thread opens nothing.
+                  if (run?.threadId) return run.threadId;
+                  return run && run.status !== "running" ? false : null;
+                }),
+            navigate.toThread,
+          );
       },
       (rpcError: unknown) =>
         toast.error(`Failed to ${method} loop: ${errorText(rpcError)}`),
@@ -917,16 +1051,26 @@ function LocalLoopDialog({
         loop={loop}
         context={{
           ...context,
-          runs: context.runs?.length
-            ? context.runs
-            : ownRuns
-              ? ownRuns.flatMap(localRun)
-              : context.runs,
+          runs: dialogRuns,
         }}
         priority={priority}
         onPriorityChange={onPriorityChange}
         onEnabledChange={(enabled) => void runAction(enabled ? "resume" : "pause")}
         onRun={() => void runAction("run")}
+        {...(loop.paused
+          ? {
+              onFix: () =>
+                onFixLoop({
+                  key: `local:${readable.id}`,
+                  id: readable.id,
+                  name: readable.name,
+                  cloud: false,
+                  projectId: readable.projectId,
+                  reason: loop.paused!.reason,
+                }),
+              fixing: fixingKey === `local:${readable.id}`,
+            }
+          : {})}
         onDelete={() => setDeleteOpen(true)}
         onSave={save}
         onClose={onClose}
@@ -990,7 +1134,7 @@ function AutomationsPageFrame({
 }
 
 function AutomationsPanel({ subPath }: PluginNavPanelProps) {
-  const navigate = useBbNavigate();
+  const navigate = useRoomNavigate();
   const parsedRoute = useMemo(() => parseSubPath(subPath), [subPath]);
   const collectionMode: AutomationCollectionMode =
     subPath === "review" || subPath === "templates" || subPath === "scans"

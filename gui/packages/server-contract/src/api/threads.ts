@@ -115,6 +115,8 @@ export const createThreadRequestSchema = z
     baseBranch: z.string().regex(/^(?!-)[\w./-]{1,255}$/).optional(),
     /** Cloud only: the user picked their own VPS or Cloud (ADR 0319). Omitted lets the account's VPS setting decide. */
     cloudTarget: z.enum(["vps", "cloud"]).optional(),
+    /** Cloud only: optional named Cloud environment override (ADR 20261201-163000). Omitted auto-matches by repo/org. */
+    cloudEnvironmentId: z.string().regex(/^cenv_[a-z0-9]{12,32}$/).nullable().optional(),
     providerId: z.string().min(1).optional(),
     origin: threadCreateOriginSchema,
     originPluginId: z.string().min(1).optional(),
@@ -129,6 +131,7 @@ export const createThreadRequestSchema = z
     executionInputSources: createExecutionInputSourcesSchema.optional(),
     environment: createThreadEnvironmentArgsSchema,
     parentThreadId: z.string().min(1).optional(),
+    pinned: z.boolean().optional(),
     sectionId: z.string().min(1).nullable().optional(),
     sourceThreadId: z.string().min(1).optional(),
     sourceSeqEnd: z.number().int().nonnegative().optional(),
@@ -393,6 +396,8 @@ export const retryTurnRequestSchema = z
       })
       .strict()
       .optional(),
+    /** Run it in a new session of the same agent that gets the conversation so far, for one the agent can't reopen (#335). */
+    freshSession: z.literal(true).optional(),
   })
   .strict();
 export type RetryTurnRequest = z.infer<typeof retryTurnRequestSchema>;
@@ -563,6 +568,9 @@ export const threadResponseSchema = threadWithRuntimeSchema.extend({
   // A Cloud thread's sandbox has slept since then, as this computer first saw it (#237). Thread cleanup archives Cloud
   // threads only after a day of it: another computer may be using one.
   asleepSince: z.string().optional(),
+  // Set only on a new Cloud thread's create (spawn) response: where it runs, a Cloudroom sandbox of its own or a VM such
+  // as the user's own Core server, which every Cloud thread shares and which has no virtual desktop (#3106).
+  cloudDestination: z.enum(["sandbox", "vm"]).optional(),
 });
 export type ThreadResponse = z.infer<typeof threadResponseSchema>;
 

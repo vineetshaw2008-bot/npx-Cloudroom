@@ -1,7 +1,10 @@
 import { createHash } from "node:crypto";
-import { mkdir, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { createServer } from "node:http";
+import { once } from "node:events";
+import { tmpdir } from "node:os";
 import path from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   markThreadDeleted,
   setExperiments,
@@ -11,14 +14,15 @@ import {
   defaultExperiments,
   encodeClientTurnRequestIdNumber,
 } from "@cloudroom/domain";
-import { validatePluginProviderDeclaration } from "@get-bb/plugin-sdk/internal/host-policy";
-import type { PluginAgentConfigurationContext } from "@get-bb/plugin-sdk";
+import { validatePluginProviderDeclaration } from "@cloudroom/plugin-sdk/internal/host-policy";
+import type { PluginAgentConfigurationContext } from "@cloudroom/plugin-sdk";
 import { buildPluginProviderRegistration } from "../../src/services/providers/plugin-provider-registration.js";
 import type { DiscoveredSkill } from "@cloudroom/host-daemon-contract";
 import { setPluginAgentContributions } from "../../src/services/plugins/plugin-agent-contributions.js";
 import { readSkillTreeManifest } from "../../src/services/skills/injected-skills.js";
 import type { PluginAgentToolContribution } from "../../src/services/plugins/plugin-service.js";
 import { resolveThreadRuntimeCommandConfig } from "../../src/services/threads/thread-runtime-config.js";
+import { cloudroom } from "../../src/services/cloudroom/commands.js";
 import {
   buildExecutionOptions,
   buildThreadStartCommand,
@@ -270,7 +274,8 @@ describe("thread runtime config", () => {
     );
   });
 
-  it("starts an agent run with this computer's own binary only on this computer (#1884)", async () => {
+  it("starts an agent run only on machines where its command can exist (#1884, #3111)", async () => {
+    const windowsCommand = "C:\\Users\\me\\AppData\\Roaming\\npm\\my-agent.cmd";
     await withTestHarness(
       {
         extraProviders: [
@@ -280,10 +285,15 @@ describe("thread runtime config", () => {
             command: process.execPath,
             args: ["/Users/me/shim.mjs"],
           }),
+          await configuredAcpProvider({
+            id: "win",
+            displayName: "My Agent",
+            command: windowsCommand,
+          }),
         ],
       },
       async (harness) => {
-        const start = (hostId: string) => {
+        const start = (hostId: string, providerId = "acp-shim") => {
           const { project } = seedProjectWithSource(harness.deps, { hostId });
           const environment = seedEnvironment(harness.deps, {
             hostId,
@@ -302,25 +312,36 @@ describe("thread runtime config", () => {
             permissionEscalation: "ask",
             input: textInput("hello"),
             projectId: project.id,
-            providerId: "acp-shim",
+            providerId,
             requestId: encodeClientTurnRequestIdNumber({ value: 1 }),
             syncGeneratedTitle: false,
             thread: seedThread(harness.deps, {
               projectId: project.id,
               environmentId: environment.id,
-              providerId: "acp-shim",
+              providerId,
             }),
           });
         };
         const { host } = seedHostSession(harness.deps, { id: "host-mac" });
         seedPrimaryHost(harness.deps, host.id);
-        seedHostSession(harness.deps, { id: "host-linux", name: "linux-box" });
+        seedHostSession(harness.deps, {
+          id: "host-linux",
+          name: "linux-box",
+          platform: "linux",
+        });
+        seedHostSession(harness.deps, { id: "host-win", platform: "win32" });
 
         expect(
           (await start("host-mac")).bridgeLaunch.providerOptions,
         ).toMatchObject({ acpLaunchSpec: { command: process.execPath } });
         await expect(start("host-linux")).rejects.toThrow(
           `can't start on linux-box: its plugin (provider-acp) runs the agent with this computer's Cloudroom app (${process.execPath}), which only exists here. Use provider "acp-devin" there instead.`,
+        );
+        expect(
+          (await start("host-win", "acp-win")).bridgeLaunch.providerOptions,
+        ).toMatchObject({ acpLaunchSpec: { command: windowsCommand } });
+        await expect(start("host-linux", "acp-win")).rejects.toThrow(
+          `My Agent (provider "acp-win") can't start on linux-box: it launches from the Windows path ${windowsCommand}, which only works on Windows. Change that path to one that exists on linux-box or to a command on its PATH (for a custom agent: ACP providers → Custom agents), or start it on a Windows computer.`,
         );
       },
     );
@@ -1304,7 +1325,7 @@ describe("thread runtime config", () => {
         "You are working inside bb, an agentic IDE",
       );
       expect(runtimeConfig.instructions).toContain(
-        "The following workspace instructions come from .bb/AGENTS.md:",
+        "The following workspace instructions come from .cloudroom/AGENTS.md:",
       );
       expect(runtimeConfig.instructions).toContain(
         "Always run the smoke test before pushing.",
@@ -1418,7 +1439,7 @@ describe("thread runtime config", () => {
       );
 
       expect(runtimeConfig.instructions).not.toContain(
-        "The following workspace instructions come from .bb/AGENTS.md:",
+        "The following workspace instructions come from .cloudroom/AGENTS.md:",
       );
 
       const failReadsWith = (readErrorCode: string) =>
@@ -1443,6 +1464,101 @@ describe("thread runtime config", () => {
         body: { code: "host_unavailable" },
       });
     });
+  });
+
+  it("gives Local threads on another computer the account's DeepAPI key while the switch is on (#3119)", async () => {
+    const home = await mkdtemp(path.join(tmpdir(), "deepapi-desktop-"));
+    vi.stubEnv("HOME", home);
+    // A developer's own DeepAPI key would hide the switch.
+    vi.stubEnv("DEEPAPI_API_KEY", "");
+    let enabled = true;
+    const website = createServer((req, res) => {
+      let text = "";
+      req.on("data", (chunk) => (text += chunk));
+      req.on("end", () => {
+        const input = JSON.parse(text || "{}") as { enabled?: boolean };
+        if (input.enabled !== undefined) enabled = input.enabled;
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(
+          JSON.stringify({ key: enabled ? "dk_account" : null, enabled }),
+        );
+      });
+    });
+    website.listen(0, "127.0.0.1");
+    await once(website, "listening");
+    const { port } = website.address() as { port: number };
+    try {
+      await withTestHarness(async (harness) => {
+        const { host: primary } = seedHostSession(harness.deps, {
+          id: "host-deepapi-primary",
+        });
+        const { host, session } = seedHostSession(harness.deps, {
+          id: "host-deepapi-remote",
+        });
+        seedPrimaryHost(harness.deps, primary.id);
+        registerRemoteRuntimeFileResponder(harness, {
+          hostId: host.id,
+          sessionId: session.id,
+          files: new Map(),
+        });
+        const sandboxes = cloudroom(harness.deps).sandboxes;
+        vi.spyOn(sandboxes, "account").mockResolvedValue({
+          website: `http://127.0.0.1:${port}`,
+          userId: "user-a",
+          token: "a".repeat(64),
+        });
+        const env = async (hostId: string) => {
+          const { project } = seedProjectWithSource(harness.deps, {
+            hostId,
+            path: `/work/${hostId}`,
+          });
+          const environment = seedEnvironment(harness.deps, {
+            hostId,
+            projectId: project.id,
+            path: `/work/${hostId}`,
+          });
+          const thread = seedThread(harness.deps, {
+            environmentId: environment.id,
+            projectId: project.id,
+          });
+          const { contributedEnv } = await resolveThreadRuntimeCommandConfig(
+            harness.deps,
+            { thread, environment, model: "test-model" },
+          );
+          const sent = contributedEnv.filter((entry) =>
+            entry.name.startsWith("DEEPAPI_"),
+          );
+          // Marked, so the host drops only these when it has its own key.
+          expect(sent.every((entry) => entry.deepapiFallback)).toBe(true);
+          return Object.fromEntries(
+            sent.map((entry) => [entry.name, entry.value]),
+          );
+        };
+
+        await sandboxes.copyDeepapiKey();
+        expect(sandboxes.deepapiState()).toEqual({ enabled: true });
+        expect(
+          await readFile(path.join(home, ".deepapi", "env"), "utf8"),
+        ).toContain("dk_account");
+        // This computer's threads read ~/.deepapi; the other computer has none, so the key goes with each turn.
+        expect(await env(primary.id)).toEqual({});
+        expect(await env(host.id)).toEqual({
+          DEEPAPI_API_BASE_URL: "https://deepapi.co",
+          DEEPAPI_API_KEY: "dk_account",
+        });
+        // Switch off, or another account: the next turn gets no key.
+        await sandboxes.copyDeepapiKey(false);
+        expect(await env(host.id)).toEqual({});
+        await sandboxes.copyDeepapiKey(true);
+        expect(await env(host.id)).toHaveProperty("DEEPAPI_API_KEY");
+        sandboxes.reset();
+        expect(await env(host.id)).toEqual({});
+      });
+    } finally {
+      vi.unstubAllEnvs();
+      website.close();
+      await rm(home, { recursive: true, force: true });
+    }
   });
 
   it("enumerates project skills through a non-primary host", async () => {
@@ -1645,7 +1761,7 @@ describe("thread runtime config", () => {
       const userSource =
         "The following user instructions come from <dataDir>/AGENTS.md:";
       const workspaceSource =
-        "The following workspace instructions come from .bb/AGENTS.md:";
+        "The following workspace instructions come from .cloudroom/AGENTS.md:";
       expect(runtimeConfig.instructions).toContain(userSource);
       expect(runtimeConfig.instructions).toContain(
         "Prefer concise progress updates.",

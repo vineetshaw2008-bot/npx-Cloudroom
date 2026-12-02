@@ -19,6 +19,9 @@ export async function openMacOnPhone(handle: string): Promise<void> {
 
 export const SAVED_API = "cloudroom-api";
 const SHELL = "cloudroom-shell";
+const MAC_KEY = "/__cloudroom-mac";
+// Above the relay's 8 s GAP_HOLD_MS so a brief tunnel reconnect doesn't falsely flip to Mac-off mode.
+const PROBE_TIMEOUT_MS = 9_500;
 const SAVE_AFTER_MS = 5000;
 const CONFIRM_OFFLINE_MS = 5000;
 const ASSETS = "cloudroom-assets";
@@ -32,29 +35,58 @@ export const markMacOff = () => {
 
 export const tunnelOffline = (response: Response) =>
   response.status === 503 &&
-  response.headers.get("x-bb-tunnel-offline") === "1";
+  (response.headers.get("x-room-tunnel-offline") === "1" ||
+    response.headers.get("x-bb-tunnel-offline") === "1");
+
+export const tunnelTimedOut = (response: Response) =>
+  response.status === 504 &&
+  response.headers.get("x-cloudroom-tunnel-error") === "1";
 
 let bootMac: string | null | undefined;
 const nativeFetch = window.fetch.bind(window);
 
-export const startupMac = () => bootMac ?? null;
+export async function startupMac(): Promise<string | null> {
+  if (bootMac) return bootMac;
+  if (!isPhoneApp()) return window.location.hostname;
+  if (typeof caches === "undefined") return null;
+  const known = await caches
+    .open(SHELL)
+    .then((shell) => shell.match(MAC_KEY))
+    .catch(() => undefined);
+  const mac = (await known?.text().catch(() => ""))?.trim();
+  return mac || null;
+}
 
-const probeMac = async (timeoutMs = 4000) => {
-  const response = await nativeFetch("/api/v1/system/version", {
-    cache: "no-store",
-    signal: AbortSignal.timeout(timeoutMs),
-  }).catch(() => null);
-  if (bootMac === undefined && response) {
-    bootMac =
-      response.headers.get("x-cloudroom-mac") ??
-      (isPhoneApp() ? null : window.location.hostname);
-    tellWorkerMac();
-    navigator.serviceWorker?.addEventListener(
-      "controllerchange",
-      tellWorkerMac,
-    );
+type ProbeResult =
+  | { kind: "response"; response: Response }
+  | { kind: "timeout" }
+  | { kind: "error" };
+
+const probeMac = async (
+  timeoutMs = PROBE_TIMEOUT_MS,
+): Promise<ProbeResult> => {
+  try {
+    const response = await nativeFetch("/api/v1/system/version", {
+      cache: "no-store",
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    if (bootMac === undefined) {
+      bootMac =
+        response.headers.get("x-cloudroom-mac") ??
+        (isPhoneApp() ? null : window.location.hostname);
+      tellWorkerMac();
+      navigator.serviceWorker?.addEventListener(
+        "controllerchange",
+        tellWorkerMac,
+      );
+    }
+    return { kind: "response", response };
+  } catch (error) {
+    return error instanceof DOMException &&
+      (error.name === "TimeoutError" || error.name === "AbortError")
+      ? { kind: "timeout" }
+      : { kind: "error" };
   }
-  return response;
 };
 
 const tellWorkerMac = () =>
@@ -64,11 +96,23 @@ const tellWorkerMac = () =>
   });
 
 export const macOffline = async () => {
-  const response = await probeMac();
-  return response !== null && tunnelOffline(response);
+  const result = await probeMac();
+  if (result.kind === "timeout") return true;
+  return (
+    result.kind === "response" &&
+    (tunnelOffline(result.response) || tunnelTimedOut(result.response))
+  );
 };
 
-export const macOnline = async () => (await probeMac())?.ok === true;
+export const macOnline = async () => {
+  const result = await probeMac();
+  return result.kind === "response" && result.response.ok;
+};
+
+export function registerPhoneWorker(): void {
+  if (!("serviceWorker" in navigator)) return;
+  void navigator.serviceWorker.register("/sw.js").catch(() => undefined);
+}
 
 export function keepOfflineCopy(): void {
   if (!("serviceWorker" in navigator)) return;
@@ -201,7 +245,7 @@ export function reloadWhenMacGoesOffline(): void {
     if (write) writes++;
     try {
       const response = await network(input, init);
-      if (tunnelOffline(response)) check();
+      if (tunnelOffline(response) || tunnelTimedOut(response)) check();
       return response;
     } finally {
       if (write) writes--;

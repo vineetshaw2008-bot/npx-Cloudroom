@@ -1,8 +1,10 @@
-export { createConnection } from "./connection.js";
+export { createConnection, migrateLegacyDatabaseFile } from "./connection.js";
 export type {
   DbConnection,
   DbQueryConnection,
   DbTransaction,
+  LegacyDatabaseMigrationLogger,
+  MigrateLegacyDatabaseFileArgs,
   SlowDbQueryLogger,
   SlowDbQueryLogFields,
 } from "./connection.js";
@@ -11,6 +13,7 @@ export * from "./schema.js";
 export {
   createQueuedThreadMessageId,
   createEventId,
+  eventIdTime,
   createHostId,
   createThreadProvisioningId,
 } from "./ids.js";

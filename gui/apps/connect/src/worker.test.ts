@@ -24,7 +24,7 @@ const MAC_HEADERS: [string, string][] = [
   ["cache-control", "no-store"],
   ["set-cookie", `planted=1; Domain=${BASE}; Path=/`],
   ["clear-site-data", '"cookies"'],
-  ["x-bb-artifact-sha256", DIGEST],
+  ["x-room-artifact-sha256", DIGEST],
 ];
 const seen: { path: string; headers: Record<string, string>; target?: string }[] = [];
 type Seen = (typeof seen)[number];
@@ -33,6 +33,7 @@ const seenWaiters: { match: (entry: Seen) => boolean; resolve: () => void }[] = 
 const seenOnce = (match: (entry: Seen) => boolean) =>
   seen.some(match) ? Promise.resolve() : new Promise<void>((resolve) => seenWaiters.push({ match, resolve }));
 let website: (request: Request) => MiniflareResponse = () => MiniflareResponse.json({ userId: "user-1" });
+let edgeHtml = false;
 let mf: Miniflare;
 let tunnel: ClientWebSocket;
 let handle: string;
@@ -94,6 +95,14 @@ function serveMac(ws: ClientWebSocket): void {
       send({ type: "ws-open-ack", streamId: frame.streamId, protocol: null });
       return;
     }
+    if (frame.path === "/hang-html") {
+      return;
+    }
+    if (frame.path === "/assets/edge-only-bundle.js" || frame.path === "/assets/missing.js") {
+      send({ type: "resp-head", streamId: frame.streamId, status: 404, headers: [["content-type", "text/plain"]] });
+      send({ type: "body-end", streamId: frame.streamId });
+      return;
+    }
     if (asked["if-none-match"]) {
       send({ type: "resp-head", streamId: frame.streamId, status: 304, headers: [["etag", asked["if-none-match"]]] });
       send({ type: "body-end", streamId: frame.streamId });
@@ -152,11 +161,35 @@ beforeAll(async () => {
     durableObjects: { TUNNEL_DO: "TunnelDO" },
     d1Databases: { DB: "relay-test" },
     bindings: { BASE_DOMAIN: BASE, WEBSITE_URL: "https://website.test", CONNECT_SIGNAL_SECRET: "signal-secret" },
-    serviceBindings: { ASSETS: (request: { url: string }) => new MiniflareResponse(`asset:${new URL(request.url).pathname}`) },
+    serviceBindings: {
+      ASSETS: (request: { url: string }) => {
+        const pathname = new URL(request.url).pathname;
+        // Mirror Cloudflare Workers Static Assets auto-trailing-slash behavior: /index.html redirects 307 to /.
+        if (pathname === "/index.html") {
+          return new MiniflareResponse(null, { status: 307, headers: { location: "/" } });
+        }
+        if (edgeHtml && pathname === "/") {
+          return new MiniflareResponse("<!doctype html><title>Edge PWA</title>", {
+            status: 200,
+            headers: { "content-type": "text/html; charset=utf-8" },
+          });
+        }
+        if (edgeHtml && pathname === "/assets/edge-only-bundle.js") {
+          return new MiniflareResponse("console.log('edge');", {
+            status: 200,
+            headers: { "content-type": "application/javascript" },
+          });
+        }
+        if (pathname === "/assets/missing.js") {
+          return new MiniflareResponse("Not found", { status: 404 });
+        }
+        return new MiniflareResponse(`asset:${pathname}`);
+      },
+    },
     outboundService: (request: unknown) => website(request as Request),
   });
   const db = await mf.getD1Database("DB");
-  const migration = ["0001_init.sql", "0002_server_name.sql", "0003_machines.sql", "0004_account_sessions.sql", "0005_vps.sql", "0006_session_device_info.sql"]
+  const migration = ["0001_init.sql", "0002_server_name.sql", "0003_machines.sql", "0004_account_sessions.sql", "0005_vps.sql", "0006_session_device_info.sql", "0007_session_issuer.sql"]
     .map((file) => readFileSync(fileURLToPath(new URL(`../migrations/${file}`, import.meta.url)), "utf8"))
     .join(";\n");
   for (const statement of migration.replace(/--.*$/gm, "").split(";")) {
@@ -219,6 +252,7 @@ describe("Cloudroom Connect relay", () => {
     const downloads = {
       "/install.sh": "text/x-shellscript; charset=utf-8",
       "/install/version": "application/json",
+      "/install/room-runtime.tgz": "application/gzip",
       "/install/bb-app.tgz": "application/gzip",
     };
     for (const [path, type] of Object.entries(downloads)) {
@@ -228,12 +262,12 @@ describe("Cloudroom Connect relay", () => {
         "content-type": type,
         "content-security-policy": "sandbox, frame-ancestors 'self'",
         "x-content-type-options": "nosniff",
-        "x-bb-artifact-sha256": DIGEST,
+        "x-room-artifact-sha256": DIGEST,
       });
       expect(download.headers.get("set-cookie")).toBeNull();
       expect(download.headers.get("clear-site-data")).toBeNull();
     }
-    const unchanged = await fetchRelay(`${mac}/install/bb-app.tgz`, { headers: { "if-none-match": '"sha256-1"' } });
+    const unchanged = await fetchRelay(`${mac}/install/room-runtime.tgz`, { headers: { "if-none-match": '"sha256-1"' } });
     expect(unchanged.status).toBe(304);
     expect(unchanged.headers.get("etag")).toBe('"sha256-1"');
   });
@@ -248,7 +282,7 @@ describe("Cloudroom Connect relay", () => {
     for (const [url, cookie] of [[`https://${handle}.${BASE}/assets/mac.js`, await signInPhone()], [`https://app.${BASE}/assets/app.js`, appCookie]]) {
       for (const cache of ["miss", "hit"]) {
         const asset = await fetchRelay(url, { headers: { cookie, "accept-encoding": "gzip" } });
-        expect(asset.headers.get("x-bb-cache")).toBe(cache);
+        expect(asset.headers.get("x-room-cache")).toBe(cache);
         expect(await asset.text()).toBe(`mac:app:${new URL(url).pathname}`);
         policies.push(asset.headers.get("content-security-policy"));
       }
@@ -684,7 +718,7 @@ describe("Cloudroom Connect relay", () => {
     for (let i = 0; i < 2; i += 1) {
       const res = await fetchRelay(`${app}/api/v1/cache-probe`, { headers: { cookie: appCookie } });
       expect(res.status).toBe(200);
-      expect(res.headers.get("x-bb-cache")).toBeNull();
+      expect(res.headers.get("x-room-cache")).toBeNull();
     }
     expect(seen.length - beforeApi).toBe(2);
 
@@ -692,7 +726,7 @@ describe("Cloudroom Connect relay", () => {
     for (let i = 0; i < 2; i += 1) {
       const res = await fetchRelay(`${app}/custom-data`, { headers: { cookie: appCookie } });
       expect(res.status).toBe(200);
-      expect(res.headers.get("x-bb-cache")).toBeNull();
+      expect(res.headers.get("x-room-cache")).toBeNull();
     }
     expect(seen.length - beforeOther).toBe(2);
 
@@ -702,7 +736,7 @@ describe("Cloudroom Connect relay", () => {
     for (let i = 0; i < 2; i += 1) {
       const res = await fetchRelay(`https://${handle}--3000.${BASE}/assets/dev.js`, { headers: { cookie: shareCookie } });
       expect(res.status).toBe(200);
-      expect(res.headers.get("x-bb-cache")).toBeNull();
+      expect(res.headers.get("x-room-cache")).toBeNull();
     }
     expect(seen.length - beforeShare).toBe(2);
   });
@@ -714,6 +748,14 @@ describe("Cloudroom Connect relay", () => {
       headers: { "content-type": "application/x-www-form-urlencoded", ...(origin ? { origin } : {}) },
       body: new URLSearchParams({ token: "a.b.c" }).toString(),
     });
+    website = () => MiniflareResponse.json({ userId: "user-no-mac" });
+    const noMac = await signIn("https://website.test");
+    expect(noMac.status).toBe(302);
+    expect(noMac.headers.get("location")).toBe("https://website.test/m?setup=computer");
+    expect(noMac.headers.get("set-cookie")).toContain("__Host-cloudroom=; ");
+    expect(noMac.headers.get("set-cookie")).toContain("Max-Age=0");
+    expect(noMac.headers.get("set-cookie")).toContain("__Host-cloudroom-home=; ");
+
     website = () => MiniflareResponse.json({ userId: "user-1" });
     expect((await signIn()).headers.get("set-cookie")).toBeNull();
     expect((await signIn("https://evil.test")).headers.get("set-cookie")).toBeNull();
@@ -741,6 +783,28 @@ describe("Cloudroom Connect relay", () => {
     expect(revoke.status).toBe(200);
     expect((await fetchRelay(share, { headers: { cookie: shareCookie } })).status).toBe(401);
     expect((await fetchRelay(`${app}/`, { headers: { ...HTML, cookie } })).headers.get("location")).toBe("https://website.test/m");
+  });
+
+  it("asks a share visitor to sign in for the share, and says when the share is another account's (#1679)", async () => {
+    const app = `https://app.${BASE}`;
+    const hop = await fetchRelay(`https://${handle}.${BASE}/__share?port=3000&return=%2F`, { headers: HTML });
+    expect((await fetchRelay(hop.headers.get("location")!, { headers: HTML })).headers.get("location")).toBe("https://website.test/m?share=1");
+    website = () => MiniflareResponse.json({ userId: "user-2" });
+    await register("16791679167916791679167916791679");
+    const cookie = cookieFrom(await fetchRelay(`${app}/__signin`, {
+      method: "POST",
+      headers: { "content-type": "application/x-www-form-urlencoded", origin: "https://website.test" },
+      body: new URLSearchParams({ token: "a.b.c" }).toString(),
+    }));
+    const page = async (mac: string) => {
+      const response = await fetchRelay(`${app}/__share?mac=${mac}&port=3000&return=%2F`, { headers: { ...HTML, cookie } });
+      return [response.status, [...response.headers].join("\n"), await response.text()];
+    };
+    const other = await page(handle);
+    expect(other[2]).toContain("private window");
+    expect(other[1]).not.toContain("set-cookie");
+    expect(await page("zzzzzz1679")).toEqual(other);
+    website = () => MiniflareResponse.json({ userId: "user-1" });
   });
 
   it("retires a Mac's key when it signs out or signs in to another account", async () => {
@@ -1129,6 +1193,24 @@ describe("Cloudroom Connect relay", () => {
     expect(fromOtherAddress.headers.get("content-security-policy")).toBe("frame-ancestors 'self'");
   });
 
+  it("tells a remote host which computer is offline (#3274)", async () => {
+    const mac = await register("32743274327432743274327432743274");
+    const asMac = { authorization: `Bearer ${mac.credential}`, "content-type": "application/json" };
+    await fetchRelay(`https://${BASE}/api/computers`, { method: "POST", headers: asMac, body: JSON.stringify({ name: "Studio Mac" }) });
+    const added = await fetchRelay(`https://${BASE}/api/machines`, { method: "POST", headers: asMac, body: "{}" });
+    const machine = (await added.json()) as { credential: string };
+    const spawn = await fetchRelay(`${mac.serverUrl}/api/v1/threads`, {
+      method: "POST",
+      headers: { [MACHINE_CREDENTIAL_HEADER]: machine.credential },
+      body: "{}",
+    });
+    expect(spawn.status).toBe(503);
+    expect(spawn.headers.get("x-bb-tunnel-offline")).toBe("1");
+    expect(await spawn.text()).toBe(
+      'cloudroom: "Studio Mac" is offline. This host reaches Cloudroom through it: wake it or open Cloudroom on it, then try again.\n',
+    );
+  });
+
   it("lists remote sessions, notifies the Mac on new sign-in, and revokes one device without dropping others", async () => {
     const dialed = await dial(credential);
     if (!dialed.webSocket) throw new Error(`tunnel dial failed: ${dialed.status}`);
@@ -1258,6 +1340,127 @@ describe("Cloudroom Connect relay", () => {
     expect(machineSettings.status).toBe(403);
 
     ws2.close(1000, "done");
+  });
+
+  it("delivers /api/phones-changed to /__cloud/events without waking Macs, and closes the socket on session revoke", async () => {
+    seen.length = 0;
+    const cookie = await signInPhone();
+    const eventsResp = await fetchRelay(`https://${handle}.${BASE}/__cloud/events`, {
+      headers: { upgrade: "websocket", cookie, origin: `https://${handle}.${BASE}` },
+    });
+    expect(eventsResp.status).toBe(101);
+    const eventsWs = eventsResp.webSocket!;
+    eventsWs.accept();
+    eventsWs.send("hello");
+
+    const received = new Promise<string>((resolve) => {
+      eventsWs.addEventListener("message", (event) => resolve(String(event.data)), { once: true });
+    });
+    const closed = new Promise<void>((resolve) => {
+      eventsWs.addEventListener("close", () => { eventsWs.close(); resolve(); }, { once: true });
+    });
+
+    const ping = await fetchRelay(`https://${BASE}/api/phones-changed`, {
+      method: "POST",
+      headers: { authorization: "Bearer signal-secret", "content-type": "application/json" },
+      body: JSON.stringify({ user_id: "user-1" }),
+    });
+    expect(ping.status).toBe(202);
+    expect(JSON.parse(await received)).toMatchObject({ type: "threads-changed" });
+    // Phone-only signals must never wake online Macs.
+    await new Promise((resolve) => setTimeout(resolve, 150));
+    expect(seen.some((req) => req.path.includes("threads-changed"))).toBe(false);
+
+    // Revoking phone sessions immediately closes the hibernatable events socket.
+    const revoke = await fetchRelay(`https://${BASE}/api/phone-sessions/revoke`, {
+      method: "POST",
+      headers: { authorization: `Bearer ${credential}` },
+    });
+    expect(revoke.status).toBe(200);
+    await Promise.race([
+      closed,
+      new Promise<never>((_, reject) => setTimeout(() => reject(new Error(`events socket stayed open after revoke (readyState=${eventsWs.readyState})`)), 1000)),
+    ]);
+  });
+
+  it("falls back to edge ASSETS when an online Mac returns 404 for a content-hashed /assets/* file", async () => {
+    const cookie = await signInPhone();
+    edgeHtml = true;
+    try {
+      const fallbackJs = await fetchRelay(`https://${handle}.${BASE}/assets/edge-only-bundle.js`, {
+        headers: { cookie },
+      });
+      expect(fallbackJs.status).toBe(200);
+      expect(fallbackJs.headers.get("x-cloudroom-edge-fallback")).toBe("edge");
+      expect(await fallbackJs.text()).toContain("edge");
+
+      // Truly missing assets (404 on both Mac and edge) stay 404, never serving HTML even with Accept: text/html.
+      const missing = await fetchRelay(`https://${handle}.${BASE}/assets/missing.js`, {
+        headers: { ...HTML, cookie },
+      });
+      expect(missing.status).toBe(404);
+      expect(missing.headers.get("x-cloudroom-edge-fallback")).toBeNull();
+    } finally {
+      edgeHtml = false;
+    }
+  });
+
+  it("falls back to edge HTML after 5s when a zombie Mac socket hangs on a static HTML route", async () => {
+    const cookie = await signInPhone();
+    edgeHtml = true;
+    try {
+      const startedAt = Date.now();
+      const response = await fetchRelay(`https://${handle}.${BASE}/hang-html`, {
+        headers: { ...HTML, cookie },
+      });
+      const elapsedMs = Date.now() - startedAt;
+      expect(response.status).toBe(200);
+      expect(response.headers.get("x-cloudroom-edge-fallback")).toBe("edge");
+      expect(await response.text()).toContain("Edge PWA");
+      expect(elapsedMs).toBeLessThan(12_000);
+    } finally {
+      edgeHtml = false;
+    }
+  }, 15_000);
+
+  it("serves edge PWA via / (not /index.html 307) only while the Mac is offline, and keeps /api/* at 503", async () => {
+    const cookie = await signInPhone();
+    edgeHtml = true;
+    try {
+      // Mac online: never serves edge fallback.
+      const online = await fetchRelay(`https://${handle}.${BASE}/`, { headers: { ...HTML, cookie } });
+      expect(online.status).toBe(200);
+      expect(online.headers.get("x-cloudroom-edge-fallback")).toBeNull();
+      expect(await online.text()).toBe("mac:app:/");
+
+      // Mac goes offline: HTML routes and static assets fall back to edge ASSETS via / (not 307 /index.html).
+      tunnel.close(1000, "offline");
+      await new Promise((resolve) => setTimeout(resolve, 100));
+
+      const fallbackHtml = await fetchRelay(`https://${handle}.${BASE}/threads/thr_abc`, {
+        headers: { ...HTML, cookie },
+      });
+      expect(fallbackHtml.status).toBe(200);
+      expect(fallbackHtml.headers.get("x-cloudroom-edge-fallback")).toBe("edge");
+      expect(await fallbackHtml.text()).toContain("Edge PWA");
+
+      const fallbackJs = await fetchRelay(`https://${handle}.${BASE}/assets/edge-only-bundle.js`, {
+        headers: { cookie },
+      });
+      expect(fallbackJs.status).toBe(200);
+      expect(fallbackJs.headers.get("x-cloudroom-edge-fallback")).toBe("edge");
+      expect(await fallbackJs.text()).toContain("edge");
+
+      // Backend API paths MUST remain 503 offline even when Accept: text/html is sent, so macOffline() triggers.
+      const apiVersion = await fetchRelay(`https://${handle}.${BASE}/api/v1/system/version`, {
+        headers: { ...HTML, cookie },
+      });
+      expect(apiVersion.status).toBe(503);
+      expect(apiVersion.headers.get("x-room-tunnel-offline")).toBe("1");
+      expect(apiVersion.headers.get("x-bb-tunnel-offline")).toBe("1");
+    } finally {
+      edgeHtml = false;
+    }
   });
 });
 

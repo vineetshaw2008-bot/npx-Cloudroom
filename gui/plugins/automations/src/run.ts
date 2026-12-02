@@ -1,10 +1,11 @@
 import { createHash } from "node:crypto";
 import { mkdir, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import type { BbPluginApi } from "@get-bb/plugin-sdk";
+import type { RoomPluginApi } from "@cloudroom/plugin-sdk";
 import { z } from "zod";
 import {
   closeAutomationRun,
+  closeRunForSignIn,
   disableAutomationsForDeletedThread,
   getAutomation,
   listAutomationRuns,
@@ -19,6 +20,7 @@ import {
   setAutomationRunThread,
   REFUSED,
   THREAD_ARCHIVED_ERROR,
+  UNAVAILABLE,
   type AutomationRow,
   type AutomationRunRow,
   type Db,
@@ -33,24 +35,24 @@ import type { AutomationExecution } from "./rpc-types.js";
 type RunFailureHandler = (error: unknown) => void;
 type AgentThreadsSdk = {
   get(
-    args: Parameters<BbPluginApi["sdk"]["threads"]["get"]>[0],
+    args: Parameters<RoomPluginApi["sdk"]["threads"]["get"]>[0],
   ): Promise<unknown>;
   send(
-    args: Parameters<BbPluginApi["sdk"]["threads"]["send"]>[0],
+    args: Parameters<RoomPluginApi["sdk"]["threads"]["send"]>[0],
   ): Promise<unknown>;
   spawn(
-    args: Parameters<BbPluginApi["sdk"]["threads"]["spawn"]>[0],
+    args: Parameters<RoomPluginApi["sdk"]["threads"]["spawn"]>[0],
   ): Promise<unknown>;
   output?(
-    args: Parameters<BbPluginApi["sdk"]["threads"]["output"]>[0],
+    args: Parameters<RoomPluginApi["sdk"]["threads"]["output"]>[0],
   ): Promise<{ output?: string | null }>;
   events?: {
     list(
-      args: Parameters<BbPluginApi["sdk"]["threads"]["events"]["list"]>[0],
+      args: Parameters<RoomPluginApi["sdk"]["threads"]["events"]["list"]>[0],
     ): Promise<unknown>;
   };
 };
-export type AgentRunApi = Pick<BbPluginApi, "realtime" | "log"> & {
+export type AgentRunApi = Pick<RoomPluginApi, "realtime" | "log"> & {
   sdk: FallbackSdk & { threads: AgentThreadsSdk };
 };
 
@@ -92,7 +94,7 @@ export function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-function isProjectGoneError(error: unknown): boolean {
+export function isProjectGoneError(error: unknown): boolean {
   if (!(error instanceof Error)) return false;
   return projectGoneErrorSchema.safeParse(error).success;
 }
@@ -117,21 +119,29 @@ function withEvents(prompt: string, events: string | undefined): string {
 // Loop memory (ADR 0297): a fresh-thread run ends with a "Loop note:" line, and the next run gets the newest notes,
 // read from earlier runs' last replies. The same rules as Cloud loops (web/lib/automations.ts).
 const NOTES = 20;
+const NOTE_CHARS = 1000;
+const NOTES_BYTES = 10_000;
 const NOTE = /^[\s>*_-]*Loop note:[*_]*[ \t]*(.{3,})$/gm;
 const NOTE_ASK =
   'Loop memory: end your final message with one line that starts with "Loop note:" and says what you covered and the result, so later runs skip repeats.';
 
-/** The last "Loop note:" line in a run's reply, or null. */
+/** The last "Loop note:" line in a run's reply, or null, cut by `clip` (#672: a silent cut at 300 hid what runs had
+ *  covered). */
 export function lastNote(reply: string): string | null {
   const notes = [...reply.matchAll(NOTE)]
-    .map((match) =>
-      match[1]!
-        .replace(/[*_]+$/, "")
-        .trim()
-        .slice(0, 300),
-    )
+    .map((match) => clip(match[1]!.replace(/[*_]+$/, "").trim()))
     .filter((note) => !note.startsWith("<"));
   return notes.at(-1) ?? null;
+}
+
+/** A note's first 1,000 characters, never half an emoji, with "…". The cut goes back to a word break only while it
+ *  keeps 80%, so text without spaces (CJK, URLs, lists) keeps its 1,000. Same as Cloud loops. */
+function clip(note: string): string {
+  const chars = [...note];
+  if (chars.length <= NOTE_CHARS) return note;
+  const cut = chars.slice(0, NOTE_CHARS).join("");
+  const word = /\s/.test(chars[NOTE_CHARS]!) ? cut : cut.replace(/\s+\S*$/, "");
+  return `${(word.length >= cut.length * 0.8 ? word : cut).trimEnd()}…`;
 }
 
 // Loop run records (ADR 0298): every run reports what it did, why, and how sure it was. Same text as Cloud loops.
@@ -154,11 +164,15 @@ async function reportAsk(sdk: FallbackSdk): Promise<string> {
   return (await signedOut(sdk)) ? "" : `\n\n${REPORT_ASK}`;
 }
 
-export function memoryText(notes: string[]): string {
-  const past = notes.length
-    ? `\n\nPast runs of this loop, newest first (their Loop notes):\n${notes.map((note) => `- ${note}`).join("\n")}`
+/** The newest notes that fit in 10,000 bytes, then `runs`: the command that lists every past run. */
+export function memoryText(notes: string[], runs?: string): string {
+  let room = NOTES_BYTES;
+  const kept = notes.filter((note) => (room -= new TextEncoder().encode(note).length + 3) >= 0);
+  const past = kept.length
+    ? `\n\nPast runs of this loop, newest first (their Loop notes):\n${kept.map((note) => `- ${note}`).join("\n")}`
     : "";
-  return `${past}\n\n${NOTE_ASK}`;
+  // Local `loop runs` shows each run's status and thread, not its loop report.
+  return `${past}${runs ? `${past ? "\n" : "\n\n"}Every past run, with its thread and status: \`${runs}\`` : ""}\n\n${NOTE_ASK}`;
 }
 
 /** The newest notes from the loop's earlier runs, dated. A run whose reply can't be read is skipped. Failed, skipped,
@@ -230,7 +244,7 @@ export async function executeAgentRun(
       prompt: withEvents(
         fallbackNote(args.automation, args.execution, agent) +
           args.execution.prompt +
-          memoryText(notes) +
+          memoryText(notes, `room-cli loop runs ${args.automation.id} --project ${args.automation.projectId}`) +
           ask,
         args.events,
       ),
@@ -259,7 +273,9 @@ export async function executeAgentRun(
             });
         })
         .catch((late: unknown) => {
-          if (db.open) settleDispatchFailure(room, db, args, late);
+          // Still no answer after the host's timeout: still the outage, not the loop's fault (#2965).
+          const outage = hostTimedOut(error) && (unanswered(late) || (late as { code?: unknown }).code === "host_unavailable");
+          if (db.open) settleDispatchFailure(room, db, args, outage ? error : late);
         })
         .finally(() =>
           publishAutomationChange(room, args.automation.projectId, [
@@ -282,12 +298,18 @@ export async function executeAgentRun(
   }
 }
 
-/** No answer, so the thread may exist: a timeout or a dropped connection. */
+/** No answer, so the thread may exist: a timeout, a dropped connection, or a host that took too long (#2965). */
 function unanswered(error: unknown): boolean {
   return (
     error instanceof TypeError ||
-    (error instanceof Error && error.name === "BbRequestTimeoutError")
+    (error instanceof Error && error.name === "RoomRequestTimeoutError") ||
+    hostTimedOut(error)
   );
+}
+
+/** The loop's machine didn't answer Core in time: an outage, not the loop's fault (#2965). */
+function hostTimedOut(error: unknown): boolean {
+  return error instanceof Error && (error as { code?: unknown }).code === "command_timeout";
 }
 
 function linkSpawnedThread(
@@ -307,7 +329,7 @@ function linkSpawnedThread(
 }
 
 function settleDispatchFailure(
-  room: Pick<BbPluginApi, "log">,
+  room: Pick<RoomPluginApi, "log">,
   db: Db,
   args: AgentRunArgs,
   error: unknown,
@@ -328,7 +350,8 @@ function settleDispatchFailure(
       now: Date.now(),
     });
   } else {
-    args.onFailure(error);
+    // Marked as an outage, so a cron loop stays on through it instead of pausing (data.ts).
+    args.onFailure(hostTimedOut(error) ? new Error(`${UNAVAILABLE}${message}`) : error);
   }
   room.log.error(
     `Failed to dispatch automation ${args.automation.id}: ${message}`,
@@ -419,7 +442,7 @@ async function reuseTargetThreadForRun(
 }
 
 function closeRunForUnusableTargetThread(
-  room: Pick<BbPluginApi, "log">,
+  room: Pick<RoomPluginApi, "log">,
   db: Db,
   args: AgentRunArgs & { targetThreadId: string; detail: string },
 ): void {
@@ -440,7 +463,7 @@ function closeRunForUnusableTargetThread(
 }
 
 export async function executeScriptRun(
-  room: Pick<BbPluginApi, "realtime" | "log">,
+  room: Pick<RoomPluginApi, "realtime" | "log">,
   db: Db,
   args: {
     pluginDataDir: string;
@@ -521,6 +544,8 @@ export async function closeAutomationRunForSettledThread(
     status: "idle" | "failed";
     error?: string | null;
     rateLimited?: boolean;
+    /** The agent whose login failed this turn. */
+    signIn?: string;
     /** The provider refused the work: the run fails, and its retry goes to the other provider (fallback.ts). */
     refused?: boolean;
   },
@@ -533,7 +558,8 @@ export async function closeAutomationRunForSettledThread(
     const stopped =
       args.status === "idle" &&
       (await stoppedRunSkip(room, run, args.threadId, args.threadCreatedAt, true));
-    // A plan limit is the agent's account, not the loop: skip the run, so it never counts toward a pause.
+    // A plan limit is the agent's account, not the loop: skip the run, so it never counts toward a pause. So is a
+    // failed login of a one-agent repeating loop's own agent, which also holds the loop until it signs in again (#609).
     const closed = stopped
       ? closeAutomationRun(db, {
           runId: run.id,
@@ -549,13 +575,21 @@ export async function closeAutomationRunForSettledThread(
             threadId: args.threadId,
             now,
           })
-        : closeAutomationRun(db, {
-            runId: run.id,
-            status: args.status === "idle" ? "succeeded" : "failed",
-            error: args.status === "idle" ? null : error,
-            threadId: args.threadId,
-            now,
-          });
+        : args.status === "failed" && args.signIn
+          ? closeRunForSignIn(db, {
+              runId: run.id,
+              threadId: args.threadId,
+              providerId: args.signIn,
+              error,
+              now,
+            })
+          : closeAutomationRun(db, {
+              runId: run.id,
+              status: args.status === "idle" ? "succeeded" : "failed",
+              error: args.status === "idle" ? null : error,
+              threadId: args.threadId,
+              now,
+            });
     if (!closed) continue;
     const automation = getAutomation(db, closed.automationId);
     if (automation) changedProjects.add(automation.projectId);
@@ -575,9 +609,11 @@ type TurnEvent = {
   data: {
     status?: string;
     reason?: string;
+    archived?: boolean;
     parentToolCallId?: string;
     clientRequestId?: string;
     requestId?: string;
+    retryOfRequestId?: string;
     queuedMessageId?: string;
     input?: unknown[];
   };
@@ -591,7 +627,8 @@ const queuedSentId = (id: string, content: unknown[]) => {
 };
 
 /** The IDs of what the thread's current root turn took: each request Core accepted into it, and the queued row it
- *  delivered with the content it carried (#1100). A loop stores one per run, so the turn its message started reports. */
+ *  delivered with the content it carried (#1100). A retry, such as one after a plan limit, adds the request it re-runs
+ *  (#2763). A loop stores one per run, so the turn its message started reports. */
 export async function currentTurnSentIds(
   room: AgentRunApi,
   threadId: string,
@@ -616,9 +653,13 @@ export async function currentTurnSentIds(
   );
   // A request read without its record could map to another run: incomplete evidence reports nothing.
   if (took.some((id) => !requests.has(id))) return [];
-  return took.flatMap((id) => {
-    const { queuedMessageId, input = [] } = requests.get(id)!;
+  const ids = (id: string) => {
+    const { queuedMessageId, input = [] } = requests.get(id) ?? {};
     return queuedMessageId ? [id, queuedSentId(queuedMessageId, input)] : [id];
+  };
+  return took.flatMap((id) => {
+    const original = requests.get(id)!.retryOfRequestId;
+    return original ? [...ids(id), ...ids(original)] : ids(id);
   });
 }
 
@@ -649,8 +690,8 @@ async function stoppedRunSkip(
       end?.data.status === "interrupted" ? stop?.data.reason : null;
     if (reason !== "manual-stop" && reason !== "memory-limit") return null;
     const archived =
-      live && reason === "manual-stop" &&
-      (await archiveAfterReport(room, run.id, threadId, stop?.createdAt));
+      live && reason === "manual-stop" && stop?.data.archived === true &&
+      (await archiveAfterReport(room, run.id, threadId));
     if (archived) return null;
     return {
       status: "skipped",
@@ -663,18 +704,16 @@ async function stoppedRunSkip(
   }
 }
 
-/** The stop came from archiving the thread (#1561): archive marks it archived, then stops it, so `archivedAt` is at
- *  or before the stop. And the run's own report (ADR 0298) is saved, by run ID. Unreadable or over 3 s: false. */
+/** The stop came from archiving the thread (#1561), as its event says (#2880: not a Stop during a self-archive's wait),
+ *  the thread is still archived, and the run's own report (ADR 0298) is saved, by run ID. Unreadable or over 3 s: false. */
 async function archiveAfterReport(
   room: AgentRunApi,
   runId: string,
   threadId: string,
-  stoppedAt: number | undefined,
 ): Promise<boolean> {
   const check = async () => {
     const thread = sdkThreadSchema.parse(await room.sdk.threads.get({ threadId }));
     if (thread.deletedAt !== null || thread.archivedAt === null) return false;
-    if (stoppedAt === undefined || thread.archivedAt > stoppedAt) return false;
     return (await savedReports(room, [runId], [])).runs.has(runId);
   };
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -792,7 +831,7 @@ async function reconcileOutcome(
 }
 
 export function resumeAutomationsForUnarchivedThread(
-  room: Pick<BbPluginApi, "realtime" | "log">,
+  room: Pick<RoomPluginApi, "realtime" | "log">,
   db: Db,
   threadId: string,
 ): void {
@@ -846,7 +885,7 @@ export async function reconcileArchivePausedAutomations(
 }
 
 export function disableAutomationsForDeletedThreadEvent(
-  room: Pick<BbPluginApi, "realtime">,
+  room: Pick<RoomPluginApi, "realtime">,
   db: Db,
   threadId: string,
 ): void {

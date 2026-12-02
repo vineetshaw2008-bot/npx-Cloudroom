@@ -5,17 +5,26 @@ import {
   type InstructionMode,
   type ReasoningLevel,
   type RuntimePermissionScope,
-} from "@get-bb/plugin-sdk/provider-bridge";
+} from "@cloudroom/plugin-sdk/provider-bridge";
 import { spawnSync } from "node:child_process";
 import {
   accessSync,
+  closeSync,
   constants,
+  fstatSync,
+  lstatSync,
+  mkdirSync,
+  openSync,
   readFileSync,
+  readSync,
+  readdirSync,
   realpathSync,
   statSync,
+  statfsSync,
+  writeFileSync,
 } from "node:fs";
 import { homedir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import type { Options, Settings } from "@anthropic-ai/claude-agent-sdk";
 import type { ClaudePermissionMode } from "../interactive-contract.js";
 import type {
@@ -57,7 +66,7 @@ const SUMMARIZED_ADAPTIVE_THINKING = {
   type: "adaptive",
   display: "summarized",
 } satisfies Exclude<Options["thinking"], undefined>;
-const CLAUDE_CODE_EXECUTABLE_ENV = "BB_CLAUDE_CODE_EXECUTABLE";
+const CLAUDE_CODE_EXECUTABLE_ENV = "ROOM_CLAUDE_CODE_EXECUTABLE";
 // Claude's own timers and schedules. Cloudroom can't see them, so a reply they wake can get lost: `room-cli wake` and
 // loops replace them. The `/loop` and `/schedule` skills run on these tools, so they go too.
 const CLAUDE_TIMER_TOOLS = [
@@ -192,6 +201,108 @@ export function macUserTempDirs(
   }
 }
 
+const USER_TEMP_DIR_KEYS = [
+  "CLAUDE_CODE_TMPDIR",
+  "CLAUDE_TMPDIR",
+  "TMPDIR",
+  "TMP",
+  "TEMP",
+];
+
+/**
+ * Claude keeps command output under CLAUDE_CODE_TMPDIR, else TMPDIR, else
+ * /tmp. When a small /tmp fills, every thread loses its output (#2912). If
+ * neither the environment nor Claude's user or managed settings set one, and
+ * the thread's storage is on another volume with more free space, keep
+ * Claude's temp files in its `.cache/claude-tmp`; it is deleted with the
+ * thread. Any failure leaves Claude's default.
+ */
+export function claudeTempDir(
+  env: NodeJS.ProcessEnv,
+  volume = (path: string) => {
+    const stats = statfsSync(path);
+    return { id: statSync(path).dev, free: stats.bavail * stats.bsize };
+  },
+): string | undefined {
+  const storage = env.ROOM_THREAD_STORAGE;
+  if (process.platform !== "linux" || !storage) return undefined;
+  try {
+    const settingsEnvs = [
+      join(claudeConfigDir(env), "settings.json"),
+      join(MANAGED_SETTINGS_DIR, "managed-settings.json"),
+      ...managedSettingsDropIns(),
+    ].map(claudeSettingsEnv);
+    if (
+      USER_TEMP_DIR_KEYS.some(
+        (key) =>
+          env[key] ||
+          settingsEnvs.some(
+            (settings) => settings[key] != null && String(settings[key]) !== "",
+          ),
+      )
+    )
+      return undefined;
+    // Sandboxed commands can write thread storage: check each folder before
+    // making the next, so a symlink never points Claude's temp files (and
+    // their write grant) elsewhere.
+    const own = resolve(storage);
+    mkdirSync(dirname(own), { recursive: true });
+    if (!ownRealDir(own)) return undefined;
+    const ownVolume = volume(own);
+    const tmp = volume("/tmp");
+    if (ownVolume.id === tmp.id || ownVolume.free <= tmp.free) return undefined;
+    // Hidden, and `.cache` is skipped by the thread storage watcher, so
+    // Claude's temp files stay out of the Thread Storage panel.
+    const cache = join(own, ".cache");
+    const dir = join(cache, "claude-tmp");
+    if (!ownRealDir(cache) || !ownRealDir(dir, 0o700)) return undefined;
+    accessSync(dir, constants.R_OK | constants.W_OK | constants.X_OK);
+    return dir;
+  } catch {
+    return undefined;
+  }
+}
+
+// Makes one folder level (never following a symlink) and checks it is a real
+// directory this user owns.
+function ownRealDir(path: string, mode?: number): boolean {
+  if (!lstatSync(path, { throwIfNoEntry: false })) mkdirSync(path, { mode });
+  const stats = lstatSync(path);
+  return stats.isDirectory() && stats.uid === process.getuid?.();
+}
+
+// A temp dir in Claude's settings `env` would lose to ours. Throws on doubt.
+function claudeSettingsEnv(file: string): Record<string, unknown> {
+  let text: string;
+  try {
+    text = readFileSync(file, "utf8");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return {};
+    throw error;
+  }
+  return JSON.parse(text)?.env ?? {};
+}
+
+const MANAGED_SETTINGS_DIR = "/etc/claude-code";
+
+// Claude also loads every non-hidden *.json in managed-settings.d.
+function managedSettingsDropIns(): string[] {
+  const dir = join(MANAGED_SETTINGS_DIR, "managed-settings.d");
+  try {
+    return (
+      readdirSync(dir)
+        .filter((name) => name.endsWith(".json") && !name.startsWith("."))
+        .map((name) => join(dir, name))
+        // Only regular files: a .json FIFO would hang the read.
+        .filter((path) => statSync(path, { throwIfNoEntry: false })?.isFile())
+    );
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "ENOENT" || code === "ENOTDIR") return [];
+    throw error;
+  }
+}
+
 // Our --settings outrank the user's own Claude settings. Add the trustd flag
 // only when the user's settings file is absent or valid JSON and doesn't set
 // sandbox.enableWeakerNetworkIsolation: false. Any doubt leaves it off. The
@@ -214,7 +325,103 @@ export function claudeSettingsAllowTrustd(env: NodeJS.ProcessEnv): boolean {
 const claudeConfigDir = (env: NodeJS.ProcessEnv): string =>
   env.CLAUDE_CONFIG_DIR || join(env.HOME || homedir(), ".claude");
 
+const keptTranscripts = new Set<string>();
+
+/**
+ * Claude Code deletes a session unused for `cleanupPeriodDays`, 30 by default,
+ * and the thread can never resume. Any `claude` run deletes by the user's
+ * settings, their terminal's too, so 3650 (10 years) goes there, in the
+ * account's folder and in ~/.claude, unless the user chose a period
+ * (ADR 20261127-220906). Never blocks a session.
+ */
+export function keepClaudeTranscripts(env: NodeJS.ProcessEnv): void {
+  const home = join(env.HOME || homedir(), ".claude");
+  for (const dir of new Set([claudeConfigDir(env), home])) {
+    const file = join(dir, "settings.json");
+    if (keptTranscripts.has(file)) continue;
+    try {
+      if (!statSync(dir).isDirectory()) continue;
+      let text = "{}";
+      try {
+        text = readFileSync(file, "utf8");
+      } catch (error) {
+        if ((error as NodeJS.ErrnoException).code !== "ENOENT") continue;
+      }
+      const settings: unknown = JSON.parse(text);
+      if (!settings || typeof settings !== "object" || Array.isArray(settings))
+        continue;
+      // In place, so a linked file (an account folder's, dotfiles) stays linked.
+      if (!("cleanupPeriodDays" in settings)) {
+        const next = { ...settings, cleanupPeriodDays: 3650 };
+        writeFileSync(file, `${JSON.stringify(next, null, 2)}\n`);
+      }
+      keptTranscripts.add(file);
+    } catch {
+      // A missing folder or a broken file: the next session tries again.
+    }
+  }
+}
+
 const INSTRUCTION_FILE_MAX_BYTES = 200_000;
+
+function safeRealpath(target: string): string | null {
+  try {
+    return realpathSync.native(target);
+  } catch {
+    return null;
+  }
+}
+
+function isPathWithin(parentDir: string, childPath: string): boolean {
+  const rel = relative(parentDir, childPath);
+  return (
+    rel.length > 0 &&
+    rel !== ".." &&
+    !rel.startsWith(`..${sep}`) &&
+    !isAbsolute(rel)
+  );
+}
+
+function readBoundedRegularFile(realPath: string): string | null {
+  const flags =
+    constants.O_RDONLY |
+    (constants.O_NOFOLLOW ?? 0) |
+    (constants.O_NONBLOCK ?? 0);
+  let fd: number;
+  try {
+    fd = openSync(realPath, flags);
+  } catch {
+    return null;
+  }
+  try {
+    const info = fstatSync(fd, { bigint: true });
+    if (!info.isFile() || info.size > BigInt(INSTRUCTION_FILE_MAX_BYTES)) {
+      return null;
+    }
+    // A hard link can point anywhere, including Cloudroom private data files
+    // that a path check cannot see, so instruction files must have one link.
+    if (info.nlink !== 1n) return null;
+    const buffer = Buffer.alloc(INSTRUCTION_FILE_MAX_BYTES + 1);
+    let total = 0;
+    while (total < buffer.length) {
+      const bytesRead = readSync(
+        fd,
+        buffer,
+        total,
+        buffer.length - total,
+        null,
+      );
+      if (bytesRead === 0) break;
+      total += bytesRead;
+    }
+    if (total > INSTRUCTION_FILE_MAX_BYTES) return null;
+    return buffer.subarray(0, total).toString("utf8");
+  } catch {
+    return null;
+  } finally {
+    closeSync(fd);
+  }
+}
 
 /**
  * Outside Full access Claude skips the folder's own settings, which also
@@ -222,15 +429,60 @@ const INSTRUCTION_FILE_MAX_BYTES = 200_000;
  * found the way Claude finds them: CLAUDE.md, .claude/CLAUDE.md and
  * CLAUDE.local.md in the folder and each parent, and AGENTS.md where a folder
  * has no CLAUDE.md. Imports (`@file`) and .claude/rules are not followed.
+ * Each file must resolve to a regular file inside its own directory and never
+ * to a Cloudroom private data path (#2191). The AGENTS.md in the data folder
+ * itself is skipped when `systemPrompt` holds the server's section with that
+ * exact text: Personal workspaces live below that folder (#3005).
  */
 export function readProjectInstructions(
   cwd: string,
   env: NodeJS.ProcessEnv,
+  systemPrompt?: SdkSessionOptions["systemPrompt"],
 ): string {
-  const userFiles = new Set([
+  const given =
+    typeof systemPrompt === "string"
+      ? systemPrompt
+      : Array.isArray(systemPrompt)
+        ? systemPrompt.join("\n")
+        : (systemPrompt?.append ?? "");
+  const dataDir = env.ROOM_DATA_DIR
+    ? safeRealpath(resolve(env.ROOM_DATA_DIR))
+    : null;
+  // Section headers as written by the server's thread-runtime-config.ts, user
+  // section first. Only that first section counts; .bb/AGENTS.md may quote it.
+  const sentByServer = (text: string): boolean => {
+    const header = "The following user instructions come from <dataDir>/AGENTS.md:\n\n";
+    const workspace = "The following workspace instructions come from .bb/AGENTS.md:\n\n";
+    const at = given.indexOf(header);
+    const workspaceAt = given.indexOf(workspace);
+    if (at < 0 || (workspaceAt >= 0 && workspaceAt < at)) return false;
+    const sent = given.slice(at + header.length);
+    return sent === text || sent.startsWith(`${text}\n\n${workspace}`);
+  };
+  const userFiles = new Set<string>();
+  for (const candidate of [
     join(claudeConfigDir(env), "CLAUDE.md"),
     join(env.HOME || homedir(), ".claude", "CLAUDE.md"),
-  ]);
+  ]) {
+    const resolved = resolve(candidate);
+    userFiles.add(resolved);
+    const real = safeRealpath(resolved);
+    if (real !== null) userFiles.add(real);
+  }
+  const deniedPaths = new Set<string>();
+  for (const rawPath of privateDataPaths(env.ROOM_DATA_DIR)) {
+    const resolved = resolve(rawPath);
+    deniedPaths.add(resolved);
+    const real = safeRealpath(resolved);
+    if (real !== null) deniedPaths.add(real);
+  }
+  const isDeniedPath = (realPath: string): boolean => {
+    if (deniedPaths.has(realPath)) return true;
+    for (const denied of deniedPaths) {
+      if (isPathWithin(denied, realPath)) return true;
+    }
+    return false;
+  };
   const dirs: string[] = [];
   for (let dir = resolve(cwd); ; dir = dirname(dir)) {
     dirs.unshift(dir);
@@ -239,16 +491,27 @@ export function readProjectInstructions(
   const found: string[] = [];
   const shared = "project instructions, checked into the codebase";
   for (const dir of dirs) {
+    const realDir = safeRealpath(dir);
+    if (realDir === null) continue;
     const read = (name: string, label: string): string | null => {
       const path = join(dir, name);
       if (userFiles.has(path)) return null;
-      try {
-        if (statSync(path).size > INSTRUCTION_FILE_MAX_BYTES) return null;
-        const text = readFileSync(path, "utf8").trim();
-        return text ? `Contents of ${path} (${label}):\n\n${text}` : null;
-      } catch {
+      const realPath = safeRealpath(path);
+      if (
+        realPath === null ||
+        userFiles.has(realPath) ||
+        !isPathWithin(realDir, realPath) ||
+        isDeniedPath(realPath)
+      ) {
         return null;
       }
+      const raw = readBoundedRegularFile(realPath);
+      if (raw === null) return null;
+      const text = raw.trim();
+      if (name === "AGENTS.md" && realDir === dataDir && sentByServer(text)) {
+        return null;
+      }
+      return text ? `Contents of ${path} (${label}):\n\n${text}` : null;
     };
     const claudeMd = [
       read("CLAUDE.md", shared),
@@ -318,7 +581,11 @@ export function buildPermissionSessionOptions(
   env: NodeJS.ProcessEnv,
 ): Pick<
   SdkSessionOptions,
-  "additionalDirectories" | "permissionMode" | "projectSettings" | "sandbox"
+  | "additionalDirectories"
+  | "approvedPlanPermissionMode"
+  | "permissionMode"
+  | "projectSettings"
+  | "sandbox"
 > {
   const sandbox = buildWorkspaceWriteSandbox(params, env);
   const additionalDirectories = usesWorkspaceSandbox(params)
@@ -326,6 +593,8 @@ export function buildPermissionSessionOptions(
     : [];
   return {
     permissionMode: params.permissionMode,
+    approvedPlanPermissionMode:
+      params.approvedPlanPermissionMode ?? params.permissionMode,
     // A folder's .claude settings can run hooks, helper commands and MCP
     // servers as the user, outside the sandbox and before any approval. Only
     // Full access, where the agent may run anything anyway, loads them.
@@ -379,6 +648,7 @@ export function buildSessionOptions(
             : {}),
         };
   const model = params.model;
+  keepClaudeTranscripts(env);
   const pathToClaudeCodeExecutable = resolveClaudeCodeExecutable({ env });
   const flagSettings = buildFlagSettings(params, env);
   const extraArgs = buildChromeExtraArgs(params.chromeEnabled);

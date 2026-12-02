@@ -9,6 +9,7 @@ import { CloudroomClient, CloudroomConnectionError, CloudroomError } from "./cli
 import type { CloudChildren } from "./children.js";
 import { appendStartProgress, CLOUD_HARNESSES, HARNESS_NAMES, isCloudProvider, projectInitialPrompt, type CloudProvider } from "./events.js";
 import { cloudForkPoint, FORK_HARNESSES, localForkPoint } from "./fork.js";
+import { hedge } from "./hedge.js";
 import { copyKey, localProjectNote, planProjectCopy, workspaceId, workspaceName } from "./project-copy.js";
 import {
   assertThreadOwner,
@@ -16,6 +17,7 @@ import {
   cloudStep,
   coreModel,
   feature,
+  folderWorkspace,
   harnessProfile,
   promptPayload,
   publicError,
@@ -79,8 +81,7 @@ export class CloudLifecycle {
   }
 
   archive(threadId: string): void {
-    const entry = this.rt.peek(threadId);
-    if (entry) entry.refusedSince = undefined;
+    this.rt.resetStartClocks(threadId);
     const saved = binding(this.rt.host.db, threadId);
     if (!saved) return;
     const sandbox = sandboxThread(saved.coreUrl);
@@ -222,8 +223,7 @@ export class CloudLifecycle {
 
   /** Delete: the website erases the thread's own sandbox, snapshots, saved copy, and chat history. Children share it. */
   remove(threadId: string): void {
-    const entry = this.rt.peek(threadId);
-    if (entry) entry.refusedSince = undefined;
+    this.rt.resetStartClocks(threadId);
     const saved = binding(this.rt.host.db, threadId);
     if (!saved) return;
     this.rt.detach(threadId);
@@ -351,7 +351,7 @@ export class CloudLifecycle {
     const thread = this.rt.host.db.transaction((tx) => {
       const created = this.rt.host.createThread(tx, {
         executionTarget: "cloud", projectId: source.projectId, providerId: source.providerId, status: "pending", originKind: "fork", sourceThreadId: source.id,
-        title: request.title, titleFallback: this.rt.host.deriveTitleFallback(request.input), sectionId: request.sectionId, visibility: request.visibility,
+        title: request.title, titleFallback: this.rt.host.deriveTitleFallback(request.input), pinned: request.pinned, sectionId: request.sectionId, visibility: request.visibility,
       });
       tx.insert(cloudroomThreads).values({ threadId: created.id, coreUrl: SANDBOX_PREFIX + created.id, startRequestId, model, reasoning }).run();
       tx.insert(cloudroomCommands).values({
@@ -378,6 +378,7 @@ export class CloudLifecycle {
       projectInitialPrompt(tx, thread.id);
       appendStartProgress(tx, thread.id, [cloudStep(true)], "active", true);
     });
+    this.rt.sandboxes.firstWakeHints(thread.id, { harness: thread.providerId });
     this.rt.notify(thread.id, ["client/turn/requested", "system/thread-provisioning"]);
     this.hooks.start();
     void this.hooks.deliver(thread.id).catch(() => {});
@@ -471,9 +472,7 @@ export class CloudLifecycle {
       const start = from ? Object.values(from.receipts).find((r) => r.command === "start") : undefined;
       const startInput = start ? z.object({ command_guard_enabled: z.boolean().nullish(), strip_ai_co_authors: z.boolean().nullish(), system_prompt: z.string().nullish() }).passthrough().parse(start.input) : null;
       const project = thread ? this.rt.host.getProject(thread.projectId) : null;
-      const workspace = start?.workspace
-        ? (start.workspace.id !== "legacy" ? { workspace: start.workspace.id } : start.workspace.path === capabilities.repository ? {} : { workspace: ROOT_WORKSPACE })
-        : project?.id === PERSONAL_PROJECT_ID ? { workspace: ROOT_WORKSPACE } : project ? { workspace: workspaceId(project.id), workspace_name: workspaceName(project.name) } : {};
+      const workspace = folderWorkspace(start?.workspace ?? from?.workspace, capabilities) ?? (project?.id === PERSONAL_PROJECT_ID ? { workspace: ROOT_WORKSPACE } : project ? { workspace: workspaceId(project.id), workspace_name: workspaceName(project.name) } : {});
       return client.start(saved.startRequestId, CLOUD_HARNESSES[harness], {
         model, reasoning, ...(provider ? { provider } : {}), ...workspace, ...ids,
         ...(capabilities.command_guard && typeof startInput?.command_guard_enabled === "boolean" ? { command_guard_enabled: startInput.command_guard_enabled } : {}),
@@ -598,10 +597,12 @@ export class CloudLifecycle {
       validateReasoning(target.providerId, model, reasoning, capabilities);
       const before = await this.quietSession(client, saved);
       const start = Object.values(before.receipts).find((receipt) => receipt.command === "start");
-      if (!start?.workspace) throw new ApiError(409, "cloudroom_switch", "This thread's cloud folder is unknown, so it can't switch.");
+      // An older thread's start receipt lacks its folder; Core's startup repair saved it on the session (#2934).
+      const folder = folderWorkspace(start?.workspace ?? before.workspace, capabilities);
+      if (!start || !folder) throw new ApiError(409, "cloudroom_switch", "This thread's cloud folder is unknown, so it can't switch.");
       const startInput = z.object({ parent_session: z.string().nullish(), parent_thread: z.string().nullish(), command_guard_enabled: z.boolean().nullish(), strip_ai_co_authors: z.boolean().nullish(), system_prompt: z.string().nullish() }).passthrough().parse(start.input);
       if (startInput.parent_session) throw new ApiError(409, "cloudroom_switch", target.refusal);
-      const workspace = target.workspace ?? (start.workspace.id !== "legacy" ? { workspace: start.workspace.id } : start.workspace.path === capabilities.repository ? {} : { workspace: ROOT_WORKSPACE });
+      const workspace = target.workspace ?? folder;
       if (target.providerId === "codex" && capabilities.codex_auth_import && !sandboxThread(saved.coreUrl)) await importCodexLogin(this.rt.host.deps);
       if (target.providerId === "pi") await this.hooks.copyPiSetup(client, Boolean(sandboxThread(saved.coreUrl)));
       const sharedSandbox = Boolean(sandboxThread(saved.coreUrl) && sandboxThread(saved.coreUrl) !== thread.id);
@@ -675,7 +676,7 @@ export class CloudLifecycle {
   async startFailure(client: CloudroomClient, sessionId: string, requireReady = false): Promise<string | null> {
     const signal = AbortSignal.timeout(30_000);
     while (!signal.aborted) {
-      const session = await client.session(sessionId, signal).catch(() => null);
+      const session = await hedge((attempt) => client.session(sessionId, attempt), { signal }).catch(() => null);
       if (session?.state === "idle" || (session && Object.values(session.receipts).some((r) => r.command === "start" && r.state === "completed"))) return null;
       if (session && isDead(session.state)) {
         const receipt = Object.values(session.receipts).find((r) => r.command === "start" && r.error);

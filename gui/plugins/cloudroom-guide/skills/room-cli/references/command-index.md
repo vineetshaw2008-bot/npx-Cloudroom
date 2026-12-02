@@ -25,7 +25,7 @@ This index lists every command path that the core CLI registers. Read the task-s
 - `room-cli cloud cursor key`
 - `room-cli cloud pi`
 - `room-cli cloud pi key`
-- `room-cli cloud teleport THREAD [--check|--wait [--timeout SECONDS]|--status|--cancel|--to-local]`
+- `room-cli cloud teleport [THREAD] [--self] [--to local|cloud|--to-local] [--check|--wait [--timeout SECONDS]|--status|--cancel]`
 - `room-cli cloud retry-start`
 - `room-cli cloud clear-disk THREAD`
 - `room-cli cloud thread-workspace`
@@ -33,11 +33,14 @@ This index lists every command path that the core CLI registers. Read the task-s
 - `room-cli cloud env list|set NAME|unset NAME`
 - `room-cli cloud repo add|remove OWNER/NAME`
 - `room-cli cloud setup set`
+- `room-cli cloud commit-email [email|private]`
+- `room-cli cloud commit-signing [on|off|rotate]`
 - `room-cli cloud auto-delete [30|90|180|365|never]`
+- `room-cli cloud thread-access [off|read|full]`
 
 `sign-in --project ID` prints the browser link for connecting the account's existing VM. `--website-url http://127.0.0.1:PORT` is for local website development. All commands accept `--json`. Logout removes this app's VM credentials, not remote jobs or local history. Existing cloud bindings block switching to another account/core. `retry-start` retries a rejected launch with its saved prompt and original request ID; it never reruns an existing cloud session.
 
-`cloud env`, `repo`, and `setup` change Settings → Cloud environment for every new cloud sandbox. `env set NAME` and `setup set` read the value from stdin, never an argument; `env list` shows key names and the last 4 characters of long values, never the values. `auto-delete` shows or sets Settings → Auto-delete; `never` keeps unused cloud threads forever. Before installing a tool with `setup set`, read https://www.cloudroom.dev/docs/cloud-environment.md: tools must land on the agents' PATH, and `setup set` replaces the whole script, so keep its old lines.
+`cloud env`, `repo`, and `setup` change Settings → Cloud environment for every new cloud sandbox. `env set NAME` and `setup set` read the value from stdin, never an argument; `env list` shows key names and the last 4 characters of long values, never the values. `auto-delete` shows or sets Settings → Auto-delete; `never` keeps unused cloud threads forever. `thread-access` shows or sets Settings → Thread access: whether Cloud agents may read (`read`) or also message (`full`) the user's other threads. Before installing a tool with `setup set`, read https://www.cloudroom.dev/docs/cloud-environment.md: tools must land on the agents' PATH, and `setup set` replaces the whole script, so keep its old lines.
 
 `thread-workspace` reads the thread's live cloud directory, branch, and commit. An unavailable core never falls back to the local checkout.
 
@@ -159,6 +162,7 @@ This index lists every command path that the core CLI registers. Read the task-s
 - `room-cli machine resume`
 - `room-cli machine reconcile`
 - `room-cli machine retry-cleanup`
+- `room-cli machine forget`
 - `room-cli machine retry-update`
 - `room-cli machine provider-cli`
 - `room-cli machine provider-cli status`
@@ -228,6 +232,7 @@ configures the machine with optional configured `preset` and `image` names;
 - `room-cli thread tabs set`
 - `room-cli thread update`
 - `room-cli thread move`
+- `room-cli thread teleport [THREAD] [--self] [--to local|cloud]`
 - `room-cli thread archive`
 - `room-cli thread unarchive`
 - `room-cli thread pin`

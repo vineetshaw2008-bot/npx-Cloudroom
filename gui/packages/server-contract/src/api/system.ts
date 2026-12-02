@@ -153,9 +153,17 @@ export interface SystemVoiceTranscriptionForm {
 export { providerInfoSchema as systemProviderInfoSchema } from "@cloudroom/domain";
 export type { ProviderInfo as SystemProviderInfo } from "@cloudroom/domain";
 
-export const systemVoiceTranscriptionResponseSchema = z.object({
+const voiceTranscriptionResultShape = {
   text: z.string(),
-});
+  /** Who wrote the text: the configured model, or the Cloudroom backup. Older servers leave it out. */
+  source: z.enum(["primary", "backup"]).optional(),
+  /** The backup stood in for a main service that is set up but failed, so the text may be wrong. */
+  warn: z.literal(true).optional(),
+};
+
+export const systemVoiceTranscriptionResponseSchema = z.object(
+  voiceTranscriptionResultShape,
+);
 export type SystemVoiceTranscriptionResponse = z.infer<
   typeof systemVoiceTranscriptionResponseSchema
 >;
@@ -183,7 +191,7 @@ export const systemVoiceTranscriptionJobResponseSchema = z.discriminatedUnion(
     z.object({
       id: z.string().min(1),
       status: z.literal("completed"),
-      text: z.string(),
+      ...voiceTranscriptionResultShape,
     }),
     z.object({
       id: z.string().min(1),
@@ -247,7 +255,7 @@ export const serverAccessStatusSchema = z.object({
   ),
   defaultProviderId: z.string(),
   effectiveUrl: z.string().nullable(),
-  urlSource: z.enum(["setting", "BB_EXTERNAL_URL"]).nullable(),
+  urlSource: z.enum(["setting", "ROOM_EXTERNAL_URL"]).nullable(),
 });
 export type ServerAccessStatus = z.infer<typeof serverAccessStatusSchema>;
 
@@ -415,16 +423,51 @@ export const systemUsageAnalyticsResponseSchema = z.object({
   }).optional(),
   /**
    * Tokens by kind. The three daily lists start one range early (`days` × 2 entries), so this range can be
-   * compared with the one before. `models` and `top` cover this range only: models that used the most first with
-   * the rest as "Other", and each day's heaviest threads.
+   * compared with the one before. `models`, `top` and `threads` cover this range only: models that used the most
+   * first with the rest as "Other", each day's heaviest threads, and the threads that wrote the most (a parent with
+   * its children) with the rest in `otherThreads`.
    */
-  tokens: z.object({
-    written: dailySchema,
-    read: dailySchema,
-    cached: dailySchema,
-    models: z.array(z.object({ name: z.string(), written: dailySchema, read: dailySchema, cached: dailySchema })),
-    top: z.array(z.array(z.object({ name: z.string(), written: z.number(), read: z.number(), cached: z.number() }))),
-  }).optional(),
+  tokens: z
+    .object({
+      written: dailySchema,
+      read: dailySchema,
+      cached: dailySchema,
+      models: z.array(
+        z.object({
+          name: z.string(),
+          written: dailySchema,
+          read: dailySchema,
+          cached: dailySchema,
+        }),
+      ),
+      top: z.array(
+        z.array(
+          z.object({
+            name: z.string(),
+            written: z.number(),
+            read: z.number(),
+            cached: z.number(),
+          }),
+        ),
+      ),
+      threads: z
+        .array(
+          z.object({
+            id: z.string(),
+            projectId: z.string(),
+            name: z.string(),
+            agent: z.string(),
+            written: z.number(),
+            children: z.number(),
+          }),
+        )
+        .optional(),
+      otherThreads: z
+        .object({ count: z.number(), written: z.number() })
+        .nullable()
+        .optional(),
+    })
+    .optional(),
   /** Your prompts per day, and per hour of the week (Monday 12 AM first, 168 entries). */
   prompts: z.object({ daily: dailySchema, hours: dailySchema }).optional(),
 });

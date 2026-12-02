@@ -1,19 +1,19 @@
 export const DRIVER = {
-  version: "0.59.5",
-  releaseUrl: "https://github.com/trycua/cua/releases/download/cua-driver-rs-v0.59.5",
+  version: "0.69.2",
+  releaseUrl: "https://github.com/trycua/cua/releases/download/cua-driver-rs-v0.69.2",
   macTeamId: "YCK386LBJ7",
   assets: {
     darwin: {
-      file: "cua-driver-rs-0.59.5-darwin-universal-binary.tar.gz",
-      sha256: "e2d2f673d39785a9df7c68cc7463f9b2f59fa8a05b688956eb06142b2d9e03d1",
+      file: "cua-driver-rs-0.69.2-darwin-universal-binary.tar.gz",
+      sha256: "51f29ce2f0e8364f5e3fcf1fe5c5c50e63b8d8c20e49597313b09c76d13b3e0b",
     },
     "linux-x64": {
-      file: "cua-driver-rs-0.59.5-linux-x86_64-binary.tar.gz",
-      sha256: "4066a10d380ae8852a2405c41e79569ae756e7eac90154dd891f6712f051c2ec",
+      file: "cua-driver-rs-0.69.2-linux-x86_64-binary.tar.gz",
+      sha256: "a5230c0e2796fe76cc32e039dcf46ddf83f5fc9f3928312a6781a3692db0e7e2",
     },
     "linux-arm64": {
-      file: "cua-driver-rs-0.59.5-linux-arm64-binary.tar.gz",
-      sha256: "40e6ed50359745f0189ac7fd6f36cf09ae87ff02bcb633c6203416e140f7f7e0",
+      file: "cua-driver-rs-0.69.2-linux-arm64-binary.tar.gz",
+      sha256: "aa3c4595db5b4ec218a3e2215e84cabcdd86e75b326579546ae1f5a796a01919",
     },
   },
 } as const;
@@ -34,7 +34,7 @@ export const SESSION_TOOLS = new Set([
   "get_browser_state", "get_cursor_position", "get_desktop_state", "get_guide",
   "get_screen_size", "get_session", "get_window_state", "hotkey", "invoke_menu",
   "kill_app", "launch_app", "move_cursor", "press_key", "right_click", "scroll",
-  "set_agent_cursor_enabled", "set_agent_cursor_motion", "set_agent_cursor_theme",
+  "set_agent_cursor_badge", "set_agent_cursor_enabled", "set_agent_cursor_motion", "set_agent_cursor_theme",
   "set_value", "set_window_frame", "start_recording", "start_session",
   "type_text", "verify_state",
 ]);
@@ -43,6 +43,18 @@ export const PID_REQUIRED_TOOLS = new Set([
   "click", "double_click", "right_click", "drag", "hotkey", "press_key", "scroll", "type_text",
   "set_value", "get_window_state", "invoke_menu", "verify_state", "set_window_frame",
   "bring_to_front", "kill_app",
+]);
+
+export const BROWSER_TOOLS = new Set([
+  "browser_click", "browser_dialog", "browser_download", "browser_motion_policy",
+  "browser_navigate", "browser_pointer", "browser_prepare", "browser_select",
+  "browser_set_input_files", "browser_type", "get_browser_state",
+]);
+
+// Only read-only discovery and own-session cleanup run without thread approval.
+export const FREE_TOOLS = new Set([
+  "list_apps", "list_windows", "get_screen_size", "get_cursor_position",
+  "get_agent_cursor_state", "get_session", "get_guide", "end_session",
 ]);
 
 // run_script and run_steps can target apps by name inside one call, which would skip the per-app approval.
@@ -56,3 +68,12 @@ export const LIME_CURSOR_SUFFIX = "-8";
 
 export const WHOLE_SCREEN = { key: "whole-screen", name: "the whole screen" } as const;
 export const CLIPBOARD = { key: "clipboard", name: "the clipboard" } as const;
+export const ISOLATED_BROWSER = { key: "isolated-browser", name: "a separate browser instance" } as const;
+
+// Cua 0.59.5 calls a filtered diff "no change" when matching rows only shift index, so agents reuse a
+// stale [N] (#910). Read filtered trees in full until the driver counts index-only shifts.
+export function withoutFilteredSince(tool: string, args: Record<string, unknown>) {
+  if (tool !== "get_window_state" || typeof args.query !== "string" || !args.query) return args;
+  const { since: _since, ...rest } = args;
+  return rest;
+}

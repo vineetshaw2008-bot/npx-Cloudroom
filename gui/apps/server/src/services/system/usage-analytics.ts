@@ -5,6 +5,7 @@ import type {
 } from "@cloudroom/server-contract";
 import { sql } from "drizzle-orm";
 import type { AppDeps } from "../../types.js";
+import { byTopParent } from "../cloudroom/loop-usage.js";
 import { timeInApp } from "../cloudroom/time-in-app.js";
 import { rangeStart } from "./skill-usage.js";
 
@@ -149,8 +150,40 @@ interface TokenRow {
 const TOKEN_KINDS = ["written", "read", "cached"] as const;
 type TokenUse = Record<(typeof TOKEN_KINDS)[number], number>;
 const TOKEN_MODELS_SHOWN = 4;
+const TOKEN_THREADS_SHOWN = 8;
 const noTokens = (): TokenUse => ({ written: 0, read: 0, cached: 0 });
 const allTokens = (use: TokenUse) => use.written + use.read + use.cached;
+
+/** Month-level token totals from each thread's running totals. Returns null when no tokens were reported. */
+export function tokenTotals(db: DbQueryConnection, range: Range): TokenUse | null {
+  const rows = db.all<Pick<TokenRow, "thread" | "at" | "provider" | "output" | "input" | "cacheRead" | "cacheWrite">>(sql`
+    SELECT e.thread_id AS thread, e.created_at AS at, t.provider_id AS provider,
+      json_extract(e.data, '$.tokenUsage.total.outputTokens') AS output,
+      json_extract(e.data, '$.tokenUsage.total.inputTokens') AS input,
+      coalesce(json_extract(e.data, '$.tokenUsage.total.cacheReadInputTokens'),
+        json_extract(e.data, '$.tokenUsage.total.cachedInputTokens')) AS cacheRead,
+      json_extract(e.data, '$.tokenUsage.total.cacheWriteInputTokens') AS cacheWrite
+    FROM threads AS t
+      CROSS JOIN events AS e ON e.thread_id = t.id AND e.type = 'thread/tokenUsage/updated'
+    WHERE t.updated_at >= ${range.start}
+    ORDER BY e.thread_id, e.sequence
+  `);
+  const sum = noTokens();
+  let thread = "", last = noTokens();
+  for (const row of rows) {
+    if (row.thread !== thread) { thread = row.thread; last = noTokens(); }
+    const cacheRead = row.cacheRead ?? 0, input = row.input ?? 0;
+    // Codex counts cache reads inside its input; Claude Code counts them apart, and cache writes too.
+    const total = { written: row.output ?? 0, read: row.provider === "codex" ? input - cacheRead : input + (row.cacheWrite ?? 0), cached: cacheRead };
+    const base = total.written >= last.written ? last : noTokens();
+    last = total;
+    if (dayOf(range, row.at) < 0) continue;
+    sum.written += Math.max(0, total.written - base.written);
+    sum.read += Math.max(0, total.read - base.read);
+    sum.cached += Math.max(0, total.cached - base.cached);
+  }
+  return allTokens(sum) > 0 ? sum : null;
+}
 
 /**
  * Tokens per day, from each thread's running totals. Old token events are pruned (event-pruning.ts), so per-turn
@@ -158,7 +191,11 @@ const allTokens = (use: TokenUse) => use.written + use.read + use.cached;
  * later one. A drop means the provider restarted its count. Rough: a restart inside a pruned gap loses tokens.
  * Each difference counts for the model of the prompt before it, so a thread that switched models is split right.
  */
-function tokens(db: DbQueryConnection, range: Range) {
+function tokens(
+  db: DbQueryConnection,
+  range: Range,
+  agentName: (providerId: string) => string,
+) {
   // One range early, so this range can be compared with the one before.
   const from = range.start - range.days * DAY_MS, span = range.days * 2;
   const rows = db.all<TokenRow>(sql`
@@ -179,6 +216,7 @@ function tokens(db: DbQueryConnection, range: Range) {
   const daily = { written: zeros(span), read: zeros(span), cached: zeros(span) };
   const models = new Map<string, ReturnType<typeof lists>>();
   const threads = zeros(range.days).map(() => new Map<string, TokenUse & { name: string }>());
+  const written = new Map<string, number>();
   let thread = "", last = noTokens(), model = modelName(null);
   for (const row of rows) {
     if (row.thread !== thread) { thread = row.thread; last = noTokens(); model = modelName(null); }
@@ -201,6 +239,7 @@ function tokens(db: DbQueryConnection, range: Range) {
     for (const kind of TOKEN_KINDS) { byModel[kind][day]! += use[kind]; byThread[kind] += use[kind]; }
     models.set(model, byModel);
     threads[day]!.set(thread, byThread);
+    written.set(thread, (written.get(thread) ?? 0) + use.written);
   }
   const sum = (values: number[]) => values.reduce((total, value) => total + value, 0);
   const list = [...models].map(([name, use]) => ({ name, ...use, total: sum(use.written) + sum(use.read) + sum(use.cached) }))
@@ -221,11 +260,34 @@ function tokens(db: DbQueryConnection, range: Range) {
     }
     return [...keep];
   });
-  return { ...daily, models: list.map(({ total: _total, ...one }) => one), top };
+  // Every thread ranked by tokens written in the range, a parent with its children; the rest share one "Other" row.
+  const ranked = byTopParent(db, written).map(
+    ({ id, projectId, title, providerId, tokens, children }) => ({
+      id,
+      projectId,
+      name: title,
+      agent: agentName(providerId),
+      written: tokens,
+      children,
+    }),
+  );
+  const others = ranked.splice(TOKEN_THREADS_SHOWN);
+  return {
+    ...daily,
+    models: list.map(({ total: _total, ...one }) => one),
+    top,
+    threads: ranked,
+    otherThreads: others.length
+      ? {
+          count: others.length,
+          written: others.reduce((total, one) => total + one.written, 0),
+        }
+      : null,
+  };
 }
 
 export async function readUsageAnalytics(
-  deps: Pick<AppDeps, "config" | "db">,
+  deps: Pick<AppDeps, "config" | "db" | "providerRegistry">,
   query: SystemUsageAnalyticsQuery,
   now = Date.now(),
 ): Promise<SystemUsageAnalyticsResponse> {
@@ -235,9 +297,20 @@ export async function readUsageAnalytics(
   if (query.metric === "agentHours") {
     // Time in the app is saved per server-local day, in minutes.
     const active = (await timeInApp(deps)).days;
-    response.agentHours = { ...agentHours(deps.db, range), you: round(zeros(days).map((_, day) => (active[dateOf(range, day)] ?? 0) / 60)) };
-  } else if (query.metric === "models") response.models = models(readPrompts(deps.db, range), range);
-  else if (query.metric === "tokens") response.tokens = tokens(deps.db, range);
+    response.agentHours = {
+      ...agentHours(deps.db, range),
+      you: round(
+        zeros(days).map((_, day) => (active[dateOf(range, day)] ?? 0) / 60),
+      ),
+    };
+  } else if (query.metric === "models")
+    response.models = models(readPrompts(deps.db, range), range);
+  else if (query.metric === "tokens")
+    response.tokens = tokens(
+      deps.db,
+      range,
+      (id) => deps.providerRegistry.get(id)?.info.displayName ?? id,
+    );
   else response.prompts = prompts(readPrompts(deps.db, range), range);
   return response;
 }

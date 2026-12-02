@@ -4,19 +4,20 @@ import { cloudroomCommands, cloudroomThreads } from "@cloudroom/db";
 import { PERSONAL_PROJECT_ID } from "@cloudroom/domain";
 import { ApiError } from "../../errors.js";
 import { CloudroomClient, CloudroomError } from "./client.js";
-import { checkPreviewsNow, helperRunning, macAccess, previewStatus, previewsSetUp, setupPreviews } from "./previews.js";
+import { checkPreviewsNow, helperRunning, helperThreads, macAccess, previewStatus, previewsSetUp, setupPreviews } from "./previews.js";
 import { movedRepos, refreshProjectRemote } from "./project-copy.js";
 import { HOSTED_WEBSITE, publicError, type Capabilities, type CloudroomAccount, type Storage } from "./protocol.js";
 import type { CloudRuntime } from "./runtime.js";
-import { sandboxThread, type SandboxTrigger } from "./sandboxes.js";
+import { type SandboxTrigger } from "./sandboxes.js";
 import { reportMacHelperDown, reportMacHelperProblem } from "./setup-telemetry.js";
-import { bindings } from "./store.js";
+import { bindings, recentSandboxProject } from "./store.js";
 import { syncStatus } from "./sync.js";
 import { clearUnsentMinutes, markMinutesSent, unsentMinutes } from "./time-in-app.js";
 
 export interface StatusPreviewHooks {
   syncLogins: () => Promise<void>;
   uploadMacConfig: () => Promise<void>;
+  devProdSyncBlocked: () => Promise<boolean>;
 }
 
 /** Manages Cloud status snapshots, sandbox warming, onboarding milestones, Mac access reporting, and previews. */
@@ -49,12 +50,7 @@ export class CloudStatusPreviews {
 
   /** The project of the newest cloud thread from the last 7 days, if any. */
   private recentCloudProject(): string | undefined {
-    const recent = bindings(this.rt.host.db)
-      .filter((saved) => sandboxThread(saved.coreUrl))
-      .map((saved) => this.rt.host.getThread(saved.threadId))
-      .filter((thread) => thread && !thread.archivedAt && !thread.deletedAt)
-      .sort((a, b) => b!.createdAt - a!.createdAt)[0];
-    return recent && Date.now() - recent.createdAt < 7 * 86_400_000 ? recent.projectId : undefined;
+    return recentSandboxProject(this.rt.host.db, Date.now() - 7 * 86_400_000);
   }
 
   async warmRecentProject(): Promise<void> {
@@ -163,7 +159,10 @@ export class CloudStatusPreviews {
         });
       });
     } catch {
-    } finally { this.reportingOnboarding = false; }
+    } finally {
+      this.reportingOnboarding = false;
+      if (!this.rt.stopped && this.onboardingDue === 0) void this.reportOnboarding();
+    }
   }
 
   private async previews() {
@@ -175,7 +174,10 @@ export class CloudStatusPreviews {
   async reportMacAccess(): Promise<void> {
     if (Date.now() < this.macReportDue) return;
     this.macReportDue = Date.now() + 15_000;
-    const sandboxes = this.rt.sandboxes.awakeSandboxes().filter(({ thread }) => this.rt.host.getThread(thread));
+    // Only sandboxes this Mac's helper pairs with: Dev's skips threads it didn't wake, so "access on" there would keep
+    // agents waiting for a Mac that never connects (#2927).
+    const served = await helperThreads(this.rt.host.deps);
+    const sandboxes = this.rt.sandboxes.awakeSandboxes().filter(({ thread }) => this.rt.host.getThread(thread) && (!served || served.has(thread)));
     if (!sandboxes.length) return this.macReports.clear();
     const status = await previewStatus(this.rt.host.deps, 60_000);
     const problem = status.state === "offline" && status.detail ? status.message : null;
@@ -254,6 +256,9 @@ export class CloudStatusPreviews {
         const capabilities = await this.rt.savedCapabilities();
         // The preview helper reaches every awake sandbox through the website (docs/scopes/sandboxes.md).
         if (capabilities) void this.ensurePreviews(capabilities);
+        const owner = this.rt.sandboxes.configOwner;
+        const me = owner ? await this.rt.sandboxes.computerIdentity() : null;
+        const skillsOwnedBy = owner && me && owner.id !== me.id && !(await this.hooks.devProdSyncBlocked()) ? owner : null;
         return {
           ready: true, account: saved.account, projectId, storage: null, harnesses: capabilities?.harnesses ?? null, sync: null,
           previews: capabilities?.previews ? await this.previews() : null,
@@ -261,8 +266,8 @@ export class CloudStatusPreviews {
           model: capabilities?.harnesses.find((h) => h.id === "codex")?.model ?? null,
           steer: capabilities?.steer ?? false, rewind: capabilities?.rewind ?? false, attachments: capabilities?.attachments ?? false,
           compact: capabilities?.compact ?? false, queue_edit: capabilities?.queue_edit ?? false, queue_cancel: capabilities?.queue_cancel ?? false,
-          queue_reorder: capabilities?.queue_reorder ?? false, error: null, cloudQueue: this.rt.sandboxes.cloudQueue(), cloudCapacity: this.rt.sandboxes.cloudCapacity(), cloudPaused: this.rt.sandboxes.cloudPaused(), usedCloud: lastCloudAt !== null, lastCloudAt, recentThreads,
-          plan: this.rt.sandboxes.currentPlan(), planUsage: this.rt.sandboxes.planUsage(), burning: this.rt.sandboxes.creditBurn(), deepapi: this.rt.sandboxes.deepapiState(),
+          queue_reorder: capabilities?.queue_reorder ?? false, error: null, cloudQueue: this.rt.sandboxes.cloudQueue(), cloudQueueAt: this.rt.sandboxes.cloudQueueAt(), cloudCapacity: this.rt.sandboxes.cloudCapacity(), cloudLimit: this.rt.sandboxes.cloudLimit(), cloudPaused: this.rt.sandboxes.cloudPaused(), usedCloud: lastCloudAt !== null, lastCloudAt, recentThreads,
+          plan: this.rt.sandboxes.currentPlan(), planUsage: this.rt.sandboxes.planUsage(), burning: this.rt.sandboxes.creditBurn(), deepapi: this.rt.sandboxes.deepapiState(), skillsOwnedBy,
         };
       }
       const connection = await this.rt.connection();

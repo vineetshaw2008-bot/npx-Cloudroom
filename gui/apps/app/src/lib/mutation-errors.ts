@@ -1,5 +1,5 @@
 import { extractErrorMessage, toRecord } from "@cloudroom/core-ui";
-import { BbHttpError } from "@cloudroom/sdk/browser";
+import { RoomHttpError } from "@cloudroom/sdk/browser";
 import { appToast } from "@/components/ui/app-toast";
 import { HttpError } from "./api";
 import {
@@ -40,10 +40,22 @@ export function isAbortLikeError(error: unknown): boolean {
   return toRecord(error)?.name === "AbortError";
 }
 
+// Refusals that come before anything is saved. 408, 409 and 429 can follow a save
+// (409 `cloudroom_command_failed`), so they are not here.
+const PRE_SAVE_REJECTION_STATUSES = new Set([400, 401, 403, 404, 413, 415, 422]);
+
+/** The server answered and refused before saving, so the request did not land. */
+export function isDefiniteRejection(error: unknown): boolean {
+  return (
+    (error instanceof HttpError || error instanceof RoomHttpError) &&
+    PRE_SAVE_REJECTION_STATUSES.has(error.status)
+  );
+}
+
 function isNetworkTransportError(error: unknown): boolean {
   if (
     error instanceof HttpError ||
-    error instanceof BbHttpError ||
+    error instanceof RoomHttpError ||
     isAbortLikeError(error)
   ) {
     return false;
@@ -92,7 +104,7 @@ function toLifecycleErrorOperation(
   }
 }
 
-function getHttpErrorMessage(error: HttpError | BbHttpError): string | null {
+function getHttpErrorMessage(error: HttpError | RoomHttpError): string | null {
   const bodyMessage = extractErrorMessage(error.body);
   if (bodyMessage) {
     return normalizeMessage(bodyMessage);
@@ -143,7 +155,7 @@ export function getMutationErrorMessage({
     return formatLifecycleErrorDescription(lifecycleErrorDescription);
   }
 
-  if (error instanceof HttpError || error instanceof BbHttpError) {
+  if (error instanceof HttpError || error instanceof RoomHttpError) {
     return getHttpErrorMessage(error) ?? fallbackMessage;
   }
 

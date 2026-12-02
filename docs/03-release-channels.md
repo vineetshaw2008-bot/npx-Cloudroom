@@ -13,7 +13,7 @@ npx cloudroom-npx@latest
 ```
 
 - Resolves the npm `latest` dist-tag.
-- Starts the same launcher as Cloudroom's `bb-app`.
+- Starts the same launcher as Cloudroom's `room-runtime`.
 - Uses the default data folder and ports unless the user overrides them.
 - Should be the version a normal user runs.
 
@@ -49,7 +49,7 @@ republish the same version.
 The stable version lives in:
 
 ```text
-gui/packages/bb-app/npx/release.json
+gui/packages/room-runtime/npx/release.json
 ```
 
 Initial content:
@@ -140,17 +140,17 @@ run so a mistaken click cannot publish.
    - Set up Node from `gui/.nvmrc` (`22.23.4`).
    - Run Node/pnpm steps in `gui/` (`working-directory: gui`).
    - `pnpm install --frozen-lockfile`.
-   - `pnpm exec turbo run build --filter=bb-app`.
+   - `pnpm exec turbo run build --filter=room-runtime`.
    - Install Rust 1.89+ and build the core from the repository root:
      `cargo build --release --locked --manifest-path core/Cargo.toml`.
      From `gui/`, the manifest path is `../core/Cargo.toml`.
-   - `pnpm --filter bb-app smoke:boot`.
+   - `pnpm --filter room-runtime smoke:boot`.
    - Resolve the version:
      - `latest`: read `npx/release.json`.
      - `nightly`: run `prepare-nightly-version.mjs`.
-   - Stage: `node packages/bb-app/npx/stage-package.mjs --version "$VERSION"`.
-   - Pack: `cd packages/bb-app/dist-publish && npm pack --json`.
-   - Run `node packages/bb-app/npx/smoke-tarball.mjs <tarball>`.
+   - Stage: `node packages/room-runtime/npx/stage-package.mjs --version "$VERSION"`.
+   - Pack: `cd packages/room-runtime/dist-publish && npm pack --json`.
+   - Run `node packages/room-runtime/npx/smoke-tarball.mjs <tarball>`.
    - Upload the `.tgz` as an artifact.
    - Use `timeout-minutes: 60` and cache pnpm/Cargo.
 

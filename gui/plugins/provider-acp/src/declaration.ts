@@ -2,7 +2,7 @@ import type {
   PluginProviderCapabilities,
   PluginProviderDeclaration,
   PluginProviderStrings,
-} from "@get-bb/plugin-sdk";
+} from "@cloudroom/plugin-sdk";
 import { ACP_FAMILY, type AcpAgentDefinition } from "./agents.js";
 
 const ACP_BASE_CAPABILITIES: PluginProviderCapabilities = {
@@ -79,6 +79,7 @@ export function acpProviderDeclaration(
       : { experimental_resolvesNativeRoots: true }),
     experimental_bridgeOptions: {
       ...(agent.dialect === undefined ? {} : { acpDialect: agent.dialect }),
+      acpProviderId: agent.id,
       ...(agent.parameterizedModelPicker === true
         ? { parameterizedModelPicker: true }
         : {}),
@@ -104,6 +105,11 @@ export function acpProviderDeclaration(
                       ? {}
                       : { powershellUrl: agent.installer.powershellUrl }),
                     args: [...(agent.installer.args ?? [])],
+                    ...(agent.installer.powershellArgs === undefined
+                      ? {}
+                      : {
+                          powershellArgs: [...agent.installer.powershellArgs],
+                        }),
                   },
           }),
       ...(agent.minimumVersion === undefined

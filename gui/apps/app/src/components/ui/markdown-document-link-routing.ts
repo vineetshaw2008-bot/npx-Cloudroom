@@ -1,4 +1,4 @@
-import type { ExperimentalFileOpenOptions } from "@get-bb/plugin-sdk";
+import type { ExperimentalFileOpenOptions } from "@cloudroom/plugin-sdk";
 import { normalizeExperimentalLiveFileTarget } from "@/lib/live-file-navigation";
 import {
   buildAbsoluteFilePath,
@@ -58,6 +58,7 @@ export function buildMarkdownDocumentLinkRouting({
       relativeLinks: routing?.localImage?.relativePaths,
       onOpenLink: (link) => {
         if (
+          link.folder === true ||
           !isAbsoluteFilePathWithinRoot({ candidatePath: link.path, rootPath })
         ) {
           return messageRouting.localFile?.onOpenLink(link) ?? false;

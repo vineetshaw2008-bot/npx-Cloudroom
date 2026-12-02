@@ -29,27 +29,28 @@ room-cli thread update --self [--title TITLE] [--reasoning-level LEVEL]
 room-cli thread pin --self|CHILD_ID
 room-cli thread archive --self
 room-cli thread move --self --project PROJECT
+room-cli thread teleport --self [--to local]
 room-cli thread stop --self
 room-cli thread compact --self|CHILD_ID [--then TEXT|--no-then]
 room-cli thread spawn --provider codex|claude-code|cursor|pi|opencode|hermes|devin|droid|kimi|antigravity|fx|openclaw|agent-zero [--model MODEL] [--reasoning-level LEVEL] [--service-tier default|fast] [--title TITLE] [--pin] [--shared-sandbox|--top-level] --prompt TEXT|--prompt-file PATH
 room-cli thread fork [--provider codex|claude-code|cursor|pi|opencode|hermes|devin|droid|kimi|antigravity|fx|openclaw|agent-zero] [--model MODEL] [--reasoning-level LEVEL] [--title TITLE] --prompt TEXT|--prompt-file PATH
 room-cli thread list [--include-archived]
+room-cli thread search WORDS [--include-archived]
 room-cli thread wait --children
-room-cli thread output CHILD_ID [--all | --input TOOL_INPUT_ID [--offset N]]
-room-cli thread log CHILD_ID
-room-cli thread tell THREAD_ID|--parent [--mode queue|steer|auto] TEXT|--message-file PATH
+room-cli thread output THREAD_ID [--all | --input TOOL_INPUT_ID [--offset N]]
+room-cli thread log THREAD_ID
+room-cli thread tell THREAD_ID|--parent [--mode queue|steer|auto] [--request-id ID] TEXT|--message-file PATH
 room-cli thread stop CHILD_ID
 room-cli thread archive CHILD_ID...
 Flags go in any order.";
-const ABOUT: &str = "Shows, renames, pins, archives, moves, compacts or changes the effort of this cloud thread, or starts, checks, pins, compacts, stops and archives its child threads. `compact` waits for a running turn to end, then sends the --then message (by default, keep going). --top-level starts a top-level thread instead of a child, only when the user asks for one.";
+const ABOUT: &str = "Shows, renames, pins, archives, moves, teleports, compacts or changes the effort of this cloud thread, or starts, checks, pins, compacts, stops and archives its child threads. `teleport --self` moves this thread to your computer once your turn ends (scoped loops or lower Mac access ask for one click to approve). `compact` waits for a running turn to end, then sends the --then message (by default, keep going). --top-level starts a top-level thread instead of a child, only when the user asks for one. `search`, `output`, `log` and `tell` also reach the user's other threads, Local and Cloud, when Settings > Cloud > Thread access allows it. `tell` to a child you stopped starts it again; one the user stopped waits for the user. `tell` prints a request_id: to send the same message again after an unclear answer, rerun the exact command with --request-id ID, and it is delivered once.";
 /// `room-cli thread` commands only the app on the user's computer has.
-const LOCAL_ONLY: [&str; 26] = [
+const LOCAL_ONLY: [&str; 25] = [
     "count",
     "context",
     "open",
     "pane",
     "section",
-    "search",
     "history",
     "read",
     "unread",
@@ -75,7 +76,7 @@ const LOCAL_ONLY: [&str; 26] = [
 /// access, so both Mac commands need `--write`, as in helper/jobs.rs.
 fn mark_note(verb: &str) -> String {
     format!(
-        "`room-cli thread {verb}` prints no messages: it only changes a thread's unread dot in the user's app. Run it only when the user asks: room-cli mac run --write '~/.local/bin/room-cli thread {verb} THREAD_ID'. To read a thread's messages: room-cli thread log CHILD_ID for your child threads, room-cli team read THREAD_ID for a teammate's, or room-cli mac run --write '~/.local/bin/room-cli thread log THREAD_ID' for another thread of the user's. With --write, Full Mac access runs it at once and Ask first asks the user; with Read-only, ask the user to run it on their Mac."
+        "`room-cli thread {verb}` prints no messages: it only changes a thread's unread dot in the user's app. Run it only when the user asks: room-cli mac run --write '~/.local/bin/room-cli thread {verb} THREAD_ID'. To read a thread's messages: room-cli thread log THREAD_ID for any of the user's threads (find one with room-cli thread search WORDS), or room-cli team read THREAD_ID for a teammate's. With --write, Full Mac access runs it at once and Ask first asks the user; with Read-only, ask the user to run it on their Mac."
     )
 }
 /// `thread compact`'s follow-up unless `--then` or `--no-then`. The Local CLI sends the same.
@@ -83,7 +84,7 @@ const COMPACT_THEN: &str = "Keep going with your task. If it's done, say what we
 const SPAWN_NOTE: &str = "Started in this sandbox and folder. Keep working: Cloudroom sends you a message each time it finishes a turn.";
 const STARTING_NOTE: &str = "Still starting: Cloudroom keeps starting it, and `thread archive --self` waits up to 75 s for it to start.";
 const CANCELLED_NOTE: &str = "The children in cancelled_starts were still starting after 75 s. This archive stopped waiting, so they may not get their prompt.";
-const OWN_NOTE: &str = "It runs in its own sandbox with a copy of your code (commits and uncommitted changes, without gitignored files or dependencies; nested Git repos arrive empty or without history), on its own branch. It doesn't see your later edits; share work through Git. Use this ID with tell, stop and archive. Keep working: Cloudroom sends you a message each time it finishes a turn.";
+const OWN_NOTE: &str = "It runs in its own sandbox with a copy of your code (commits and uncommitted changes, without dependencies or gitignored files except your allowed `.env` files; nested Git repos arrive empty or without history), on its own branch. It doesn't see your later edits; share work through Git. Use this ID with tell, stop and archive. Keep working: Cloudroom sends you a message each time it finishes a turn.";
 /// What `thread tell` answers once its message is steered, unconfirmed or queued: for a subagent, which reports back,
 /// or for another thread, which doesn't (#177). The website words its own relayed tells the same.
 const CHILD_NOTES: [&str; 3] = [
@@ -96,9 +97,13 @@ const OTHER_NOTES: [&str; 3] = [
     "Could not confirm its running turn got it. It may have, so don't send it again: it could arrive twice.",
     "Queued. It isn't your subagent, so Cloudroom won't tell you when it finishes.",
 ];
+/// A message sent again under its request ID (`tell --request-id`, or the website's own retry). `repeat` marks it,
+/// so the website keeps this note (web/lib/mobile.ts).
+const REPEAT_NOTE: &str =
+    "Not sent again: this request ID's message was already taken. The state is that message's.";
 const PAUSED_NOTE: &str = "Queued, paused by a Stop. It sends when that thread is resumed.";
-const FORK_NOTE: &str = "Forked this thread at its last finished turn: a new thread with this conversation and your code (commits and uncommitted changes, without gitignored files or dependencies; nested Git repos arrive empty or without history), on its own branch where the project uses Git. It runs on its own and doesn't report back to you; it doesn't see your later edits.";
-const TOP_NOTE: &str = "Started as a top-level thread in its own sandbox, from the project's Git repo (push your work first) and .env files. It is not your child: it doesn't report back, and you can't tell, stop or read it. It shows in the user's sidebar within a minute.";
+const FORK_NOTE: &str = "Forked this thread at its last finished turn: a new thread with this conversation and your code (commits and uncommitted changes, without dependencies or gitignored files; allowed `.env` files may come from the user's computer or the source; nested Git repos arrive empty or without history), on its own branch where the project uses Git. It runs on its own and doesn't report back to you; it doesn't see your later edits.";
+const TOP_NOTE: &str = "Started as a top-level thread in its own sandbox, from the project's Git repo (push your work first) and .env files. It is not your child: it doesn't report back, and you can't stop it. Read it with `room-cli thread log ID` and message it with `room-cli thread tell ID TEXT` when the user's Thread access allows. It shows in the user's sidebar within a minute.";
 /// How long `spawn --top-level` keeps retrying a start the website could not finish (say, a slow wake).
 const LAUNCH_RETRY: Duration = Duration::from_secs(240);
 /// How long a spawn waits for the website to name a child it starts in a sandbox of its own. It stays under Claude
@@ -113,6 +118,10 @@ const FORK_WAIT: Duration = Duration::from_secs(90);
 /// How long `thread wait` blocks before the agent must run it again. It stays under Claude Code's 2-minute command
 /// limit, so the agent always sees the outcome instead of a killed command.
 const CHILD_WAIT: Duration = Duration::from_secs(100);
+/// How long a read or message for a Local thread waits for the user's Cloudroom app, which alone holds Local threads
+/// (ADR 0286), and how long `thread search` waits for their titles. Each stays well under Claude Code's 2-minute limit.
+const LOCAL_WAIT: Duration = Duration::from_secs(20);
+const LOCAL_SEARCH_WAIT: Duration = Duration::from_secs(8);
 /// How long a child request's outcome is remembered, so a retried spawn or a repeated app answer gets the same one.
 const OUTCOME_KEPT: Duration = Duration::from_secs(3600);
 /// Each fork request's outcome, by session and request ID. It is decided once, under this lock, so a late answer
@@ -209,6 +218,9 @@ pub struct ForkBody {
 pub struct ChildAnswer {
     thread: Option<String>,
     error: Option<String>,
+    /// A thread request's answer (ADR 0286): a Local thread's chat, a message's receipt, or matching titles.
+    #[serde(default)]
+    output: Option<Value>,
 }
 
 #[derive(Deserialize)]
@@ -238,6 +250,9 @@ pub struct Tell {
     /// `--mode queue`: wait for a running turn to end instead of joining it.
     #[serde(default)]
     mode: Option<String>,
+    /// `--request-id`: the ID an earlier tell printed, so the same message sent again is delivered once.
+    #[serde(default)]
+    request_id: Option<String>,
 }
 
 fn valid(title: &str) -> bool {
@@ -256,10 +271,12 @@ pub(crate) fn agent_routes() -> Router<Arc<Manager>> {
         .route("/pin", post(pin_self))
         .route("/archive", post(archive))
         .route("/move", post(move_project))
+        .route("/teleport", post(teleport_local))
         .route("/children", get(list).post(spawn))
         .route("/working", get(working))
         .route("/fork", post(fork))
         .route("/children/{id}", get(output))
+        .route("/threads", get(search))
         .route("/children/{id}/messages", post(tell))
         .route("/children/{id}/stop", post(stop_child))
         .route("/children/{id}/pin", post(pin_child))
@@ -433,6 +450,35 @@ async fn move_project(
     Ok(Json(json!({
         "project": project,
         "note": "Cloudroom moves this thread when this turn ends. End your turn now; the next one runs in that project's folder.",
+    })))
+}
+
+/// The app teleports this cloud thread to the user's computer once its turn ends. Scoped loops or lower Mac access
+/// ask the user for one click in the desktop app first.
+async fn teleport_local(
+    State(m): State<Arc<Manager>>,
+    ConnectInfo(peer): ConnectInfo<Peer>,
+) -> Result<Json<Value>, Failure> {
+    let session = caller(&m, peer, "thread teleport")?;
+    let is_child = m
+        .local
+        .lock()
+        .unwrap()
+        .sessions
+        .get(&session)
+        .is_some_and(|s| s.parent_session.is_some() || s.parent_thread().is_some());
+    if is_child {
+        return Err(fail(
+            StatusCode::CONFLICT,
+            "Teleport to Local only works on a top-level Cloud thread, not a subagent.",
+        ));
+    }
+    let id = random_key().map_err(|e| fail(StatusCode::SERVICE_UNAVAILABLE, &e.to_string()))?;
+    let _ = record(&m, &session, "teleport_local", json!({"id": id}))?;
+    Ok(Json(json!({
+        "requested": true,
+        "target": "local",
+        "note": "Asked your open Cloudroom app to move this thread to Local once your turn ends (scoped loops or lower Mac access ask for one click to approve). End your turn now; if the app is offline, older, or declined, the thread stays in Cloud.",
     })))
 }
 
@@ -913,7 +959,8 @@ async fn answer_child(
             "Unknown or expired child request",
         )),
         Some(Outcome::Waiting(reply)) => {
-            let result = match input.thread {
+            let output = input.output.map(|output| output.to_string());
+            let result = match output.or(input.thread) {
                 Some(thread) => {
                     children.insert(slot, Outcome::Started(thread.clone(), Instant::now()));
                     Ok(thread)
@@ -943,6 +990,8 @@ async fn answer_child(
 struct ListQuery {
     #[serde(default)]
     include_archived: bool,
+    #[serde(default)]
+    include_self: bool,
 }
 
 async fn list(
@@ -951,11 +1000,24 @@ async fn list(
     Query(query): Query<ListQuery>,
 ) -> Result<Json<Value>, Failure> {
     let parent = caller(&m, peer, "thread list")?;
-    let mut answer = m.children(&parent, None, query.include_archived).await;
     // The list is for these children: it waits for the website's own 30-second limit.
-    let wait = Duration::MAX;
-    relay::own_children(&m, &parent, query.include_archived, &mut answer, wait).await;
+    let mut answer = listed(&m, &parent, query.include_archived, Duration::MAX).await;
+    // `thread show <own-id>` reads this thread from the same answer as the list (#2785).
+    if !query.include_self {
+        answer.as_object_mut().map(|a| a.remove("thread"));
+    }
     Ok(Json(answer))
+}
+
+/// The caller's children, with the website's in sandboxes of their own, and as `thread` the caller as `status` shows
+/// it, from the same website answer, so it names the parent the list does (#2785).
+pub(super) async fn listed(m: &Manager, caller: &str, archived: bool, wait: Duration) -> Value {
+    let mut answer = m.children(caller, None, archived).await;
+    let parent = relay::own_children(m, caller, archived, &mut answer, wait).await;
+    // Without the website's answer, its children are missing, and so is the parent it saves.
+    let missing = answer["note"].is_string();
+    answer["thread"] = json!(m.thread(caller, parent, missing));
+    answer
 }
 
 /// `thread wait`: the caller's open children still at work, from what this Core already knows, so each check costs
@@ -972,11 +1034,14 @@ async fn working(
         .filter_map(|child| Some(child["id"].as_str()?.to_owned()))
         .collect();
     let local = m.local.lock().unwrap();
-    let own = local.sessions.get(&parent).map(|s| s.child_states.iter());
+    let session = local.sessions.get(&parent);
+    // Its own parent is never its child: older Cores noted it as one after `tell --parent`.
+    let up = session.and_then(|s| s.parent_thread());
     working.extend(
-        own.into_iter()
-            .flatten()
-            .filter(|(_, state)| matches!(state.as_str(), "starting" | "running"))
+        (session.into_iter().flat_map(|s| &s.child_states))
+            .filter(|(child, state)| {
+                matches!(state.as_str(), "starting" | "running") && up != Some(child.as_str())
+            })
             .map(|(child, _)| child.clone()),
     );
     Ok(Json(json!({"working":working})))
@@ -1029,7 +1094,17 @@ async fn output(
         }
         let all = if query.all { "1" } else { "0" };
         let failed = start_error(&m, &parent, &id);
-        return match api.get("chat", &[("thread", &id), ("all", all)]).await {
+        let read = api.get("chat", &[("thread", &id), ("all", all)]).await;
+        // Not a Cloud thread the website knows: it may be one of the user's Local threads (ADR 0286).
+        if matches!(read, Err(super::history::ApiError::Status(404, _)))
+            && failed.is_none()
+            && !known_child(&m, &parent, &id)
+            && !starting(&m, &parent, true).contains(&id)
+        {
+            let read = json!({"action":"read","thread":id,"all":query.all});
+            return ask_local(&m, &parent, read, LOCAL_WAIT).await;
+        }
+        return match read {
             // The website may not know a child that just started yet, or has no chat of it yet (#317).
             Err(super::history::ApiError::Status(404, _))
                 if starting(&m, &parent, true).contains(&id) =>
@@ -1086,8 +1161,22 @@ async fn tell(
             "Use a message of 1-262144 bytes",
         ));
     }
-    let to_parent = id == "parent";
+    let key = tell_key(input.request_id)?;
     let queue = input.mode.as_deref() == Some("queue");
+    send_tell(&m, sender, id, input.text, key, queue).await
+}
+
+/// A `tell` from session `sender` to thread `id` (`parent`: its parent, wherever it runs), as `thread tell` sends it.
+/// Core's own notices to a parent use it too (ADR 20261128-121637).
+pub(super) async fn send_tell(
+    m: &Arc<Manager>,
+    sender: String,
+    id: String,
+    text: String,
+    key: String,
+    queue: bool,
+) -> Result<Json<Value>, Failure> {
+    let to_parent = id == "parent";
     let id = if to_parent {
         // `thread tell --parent`: the thread that started this one, in this sandbox or another. A sandbox's thread
         // that started without one (the user moved it, or its start left it out) asks the website for its saved
@@ -1108,32 +1197,171 @@ async fn tell(
         super::children::local_parent(&m.local.lock().unwrap(), &sender, &id).unwrap_or(id)
     };
     if relay::thread_id(&id) || id == "parent" {
-        let text = Some(input.text.as_str());
-        return relay::command(&m, &sender, &id, "tell", text, to_parent, queue).await;
+        let text = Some(text.as_str());
+        let relayed = format!("{key}{}", if queue { relay::QUEUE } else { "" });
+        return match relay::command(m, &sender, &id, "tell", text, to_parent, Some(&relayed)).await
+        {
+            // Not a Cloud thread the website knows: it may be one of the user's Local threads (ADR 0286).
+            Err((StatusCode::NOT_FOUND, _))
+                if !to_parent && id != "parent" && !known_child(m, &sender, &id) =>
+            {
+                let tell = json!({"action":"tell","thread":id,"text":text,"key":key});
+                ask_local(m, &sender, tell, LOCAL_WAIT).await
+            }
+            answer => answer.map_err(|failure| resend(failure, &key)),
+        };
     }
     let under = m.tell_target(&sender, &id).map_err(session_failure)?;
     let text = if under {
-        input.text
+        text
     } else {
-        from_thread(&sender, &input.text)
+        from_thread(&sender, &text)
     };
     let mut prompt = json!({"text":text});
     // A message from a thread above it always gets the child's report, even one that repeats its last (#1395).
     if under {
         prompt["from_parent"] = json!(true);
     }
-    let request =
-        random_key().map_err(|e| fail(StatusCode::SERVICE_UNAVAILABLE, &e.to_string()))?;
+    let request = format!("tell_{key}");
     if under {
-        revive(&m, &id, &request, Some(&sender));
+        revive(m, &id, &request, Some(&sender), true);
     }
     let told = if to_parent {
         "your parent thread"
     } else {
         "that thread"
     };
-    (deliver(&m, &id, &request, prompt, under, Some(&sender), queue).await)
-        .map_err(|failure| not_running(failure, told))
+    let mut answer = (deliver(m, &id, &request, prompt, under, Some(&sender), queue).await)
+        .map_err(|failure| resend(not_running(failure, told), &key))?;
+    answer["request_id"] = json!(key);
+    Ok(answer)
+}
+
+#[derive(Deserialize)]
+struct SearchQuery {
+    search: String,
+    #[serde(default)]
+    include_archived: bool,
+}
+
+/// `thread search WORDS` (ADR 0286): the user's Cloud threads whose title matches, from the website, then their Local
+/// ones from the app on their computer, when it answers in time.
+async fn search(
+    State(m): State<Arc<Manager>>,
+    ConnectInfo(peer): ConnectInfo<Peer>,
+    Query(query): Query<SearchQuery>,
+) -> Result<Json<Value>, Failure> {
+    let caller = caller(&m, peer, "thread search")?;
+    let Some(api) = &m.history.api else {
+        return Err(fail(
+            StatusCode::CONFLICT,
+            "Other threads are found through Cloudroom's website, which this Cloudroom doesn't use.",
+        ));
+    };
+    // The website and the app take up to 200 characters of it.
+    let words: String = query.search.trim().chars().take(200).collect();
+    let archived = if query.include_archived { "1" } else { "0" };
+    let ask = [("search", words.as_str()), ("archived", archived)];
+    let mut answer = match api.get("threads", &ask).await {
+        Err(super::history::ApiError::Status(404, _)) => {
+            return Err(fail(
+                StatusCode::BAD_GATEWAY,
+                "Cloudroom's website can't search threads yet. Try again after it updates.",
+            ));
+        }
+        answer => answer.map_err(|error| website_failure(error, "search the user's threads"))?,
+    };
+    let local = json!({"action":"search","search":words,"archived":query.include_archived});
+    match ask_local(&m, &caller, local, LOCAL_SEARCH_WAIT).await {
+        Ok(Json(local)) => {
+            let found = local["threads"].as_array().cloned().unwrap_or_default();
+            if let Some(threads) = answer["threads"].as_array_mut() {
+                threads.extend(found);
+            }
+            if local["more"] == true {
+                answer["more"] = json!(true);
+            }
+        }
+        Err((status, Json(error))) => {
+            let why = if status == StatusCode::SERVICE_UNAVAILABLE {
+                "the user's computer is off or its Cloudroom app didn't answer"
+            } else {
+                error["error"].as_str().unwrap_or("unknown error")
+            };
+            answer["note"] = json!(format!("Cloud threads only, no Local ones: {why}."));
+        }
+    }
+    Ok(Json(answer))
+}
+
+/// A child this thread started in a sandbox of its own: the website's 404 for it (say, no session yet) is about the
+/// child, never a sign it is a Local thread.
+fn known_child(m: &Manager, caller: &str, id: &str) -> bool {
+    let local = m.local.lock().unwrap();
+    local
+        .sessions
+        .get(caller)
+        .is_some_and(|s| s.child_states.contains_key(id))
+}
+
+/// A thread the website doesn't know may be one of the user's Local threads, or a subagent sharing its parent's
+/// sandbox. Only the Cloudroom app on their computer reaches those, and it checks Thread access first (ADR 0286).
+async fn ask_local(
+    m: &Manager,
+    caller: &str,
+    mut data: Value,
+    wait: Duration,
+) -> Result<Json<Value>, Failure> {
+    let key = random_key().map_err(|e| fail(StatusCode::SERVICE_UNAVAILABLE, &e.to_string()))?;
+    let id = format!("thread_{key}");
+    data["id"] = json!(id);
+    let asked = ask_app(m, caller, "thread_request", data, wait).await;
+    // Nothing retries a thread request, so its answer (a whole chat, say) isn't kept like a child's start.
+    CHILDREN.lock().unwrap().remove(&format!("{caller}/{id}"));
+    match asked? {
+        Asked::Started(output) => serde_json::from_str(&output).map(Json).map_err(|_| {
+            fail(
+                StatusCode::BAD_GATEWAY,
+                "The Cloudroom app sent an unreadable answer.",
+            )
+        }),
+        Asked::Refused(error) => Err(fail(StatusCode::CONFLICT, &error)),
+        Asked::Missed => Err(fail(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Cloudroom's website doesn't have this thread, so it is a Local thread, a subagent sharing its parent's sandbox, or not one of the user's. Those are reachable only while the user's computer is on with an up-to-date Cloudroom app open, and it didn't answer.",
+        )),
+    }
+}
+
+/// A tell's request ID: the sender's (`--request-id`, one an earlier tell printed) or a new one. Short and without
+/// underscores: the relay adds its own `relay_`, `_queue` and `_steer` to it, within the 58 bytes a Core takes.
+fn tell_key(key: Option<String>) -> Result<String, Failure> {
+    let key = match key {
+        Some(key) => key,
+        None => random_key().map_err(|e| fail(StatusCode::SERVICE_UNAVAILABLE, &e.to_string()))?,
+    };
+    if key.is_empty()
+        || key.len() > 40
+        || !key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+    {
+        return Err(fail(
+            StatusCode::CONFLICT,
+            "--request-id takes the request_id an earlier tell printed: 1-40 letters, digits or hyphens",
+        ));
+    }
+    Ok(key)
+}
+
+/// A tell that failed where it may still arrive, or may go through later (a 429 or 5xx), says how to send it again
+/// without a second copy (F#6799, F#5502). A refusal stays as it is, so nobody retries it in vain.
+fn resend((status, Json(mut body)): Failure, key: &str) -> Failure {
+    let unsure = status.is_server_error() || status == StatusCode::TOO_MANY_REQUESTS;
+    if let Some(error) = body["error"].as_str().filter(|_| unsure) {
+        body["error"] = json!(format!(
+            "{error} To send it again safely, rerun this exact command with --request-id {key}: a message with the same ID is delivered once."
+        ));
+    }
+    (status, Json(body))
 }
 
 /// A tell to a thread here whose agent isn't running (lost, say, in a Core restart, and not started again) says so,
@@ -1151,15 +1379,22 @@ fn not_running(failure: Failure, told: &str) -> Failure {
 
 /// A tell from a thread that started this one first restarts its lost agent (a crash after its one automatic
 /// recovery) from its saved chat, as the app's message does (#154, #1629), or starts again one whose start failed
-/// before it existed (#2036). Never one stopped (its queue paused) or archived, and never for a tell already steered
+/// before it existed (#2036). With `unpause` (a tell, not a report), it also resumes one a thread above stopped
+/// (`agent_paused`), so the tell runs. Never one the user stopped or archived, and never for a tell already steered
 /// or queued. `resume` checks that no agent runs, the chat is intact or none was started, and, with `sender`, the
 /// tell's own ancestry, in the step that accepts it; a refusal leaves the tell refused as before.
-pub(super) fn revive(m: &Arc<Manager>, id: &str, request: &str, sender: Option<&str>) {
+pub(super) fn revive(
+    m: &Arc<Manager>,
+    id: &str,
+    request: &str,
+    sender: Option<&str>,
+    unpause: bool,
+) {
     let local = m.local.lock().unwrap();
     let lost = (local.sessions.get(id)).is_some_and(|s| {
-        (s.state == SessionState::ProcessLost || s.failed_start().is_some())
-            && !s.archived
-            && !s.queue_paused
+        let lost = s.state == SessionState::ProcessLost || s.failed_start().is_some();
+        let parent_stop = unpause && s.queue_paused && s.agent_paused;
+        !s.archived && ((lost && !s.queue_paused) || parent_stop)
     });
     drop(local);
     let sent = [request.to_owned(), format!("{request}_steer")]
@@ -1169,6 +1404,15 @@ pub(super) fn revive(m: &Arc<Manager>, id: &str, request: &str, sender: Option<&
         let wake = format!("{request}_wake");
         let _ = m.command_from(id, wake, "resume", json!({}), false, sender);
     }
+}
+
+/// A `thread stop` from the thread above, in this sandbox; one relayed from another sandbox has `relay_`. The user's
+/// stops (the app, the phone) have UUIDs.
+const PARENT_STOP: &str = "parent_stop_";
+
+/// Whether a stop came from a thread above, not the user.
+pub(super) fn agent_stop(request: &str) -> bool {
+    request.starts_with(PARENT_STOP) || request.starts_with("relay_")
 }
 
 pub(super) const NO_PARENT: &str = "This thread has no parent that `thread tell --parent` can reach. If another thread started it, Cloudroom passes it your reply when this turn ends.";
@@ -1185,7 +1429,7 @@ pub(super) async fn deliver(
     m: &Arc<Manager>,
     id: &str,
     request: &str,
-    input: Value,
+    mut input: Value,
     child: bool,
     sender: Option<&str>,
     queue: bool,
@@ -1193,11 +1437,17 @@ pub(super) async fn deliver(
     let notes = if child { CHILD_NOTES } else { OTHER_NOTES };
     let steer_id = format!("{request}_steer");
     if let Some(done) = m.receipt(id, request) {
-        return Ok(Json(json!({"id":id,"state":done.state})));
+        return Ok(Json(
+            json!({"id":id,"state":done.state,"note":REPEAT_NOTE,"repeat":true}),
+        ));
     }
-    // A steer that failed falls back to the queue, even on a retry.
+    // A steer that failed falls back to the queue, even on a retry; `queue` queues it whatever its steer did.
     let steered = match m.receipt(id, &steer_id) {
-        Some(s) if s.state != "failed" => return Ok(Json(json!({"id":id,"state":s.state}))),
+        Some(s) if s.state != "failed" && !queue => {
+            return Ok(Json(
+                json!({"id":id,"state":s.state,"note":REPEAT_NOTE,"repeat":true}),
+            ));
+        }
         Some(_) => None,
         None if queue => None,
         None => steer(m, id, &steer_id, input.clone(), sender).await,
@@ -1211,6 +1461,8 @@ pub(super) async fn deliver(
         }
         None => {}
     }
+    // When it was sent, so a turn it waits long for says so (prompt::with_sent_time).
+    input["sent"] = json!(crate::observability::now_ms());
     let receipt = m
         .command_from(id, request.to_owned(), "prompt", input, true, sender)
         .map_err(|error| never_started(m, id, error))?;
@@ -1296,12 +1548,12 @@ async fn stop_child(
 ) -> Result<Json<Value>, Failure> {
     let parent = caller(&m, peer, "thread stop")?;
     if relay::thread_id(&id) {
-        return relay::command(&m, &parent, &id, "stop", None, false, false).await;
+        return relay::command(&m, &parent, &id, "stop", None, false, None).await;
     }
     m.own_child(&parent, &id).map_err(session_failure)?;
     let key = || random_key().map_err(|e| fail(StatusCode::SERVICE_UNAVAILABLE, &e.to_string()));
     let receipt = m
-        .command(&id, key()?, "stop", json!({}))
+        .command(&id, format!("{PARENT_STOP}{}", key()?), "stop", json!({}))
         .map_err(session_failure)?;
     if m.stop_sleeps(&id) {
         let _ = m.command(&id, key()?, "sleep", json!({"end_jobs":true}));
@@ -1317,7 +1569,7 @@ async fn archive_child(
 ) -> Result<Json<Value>, Failure> {
     let parent = caller(&m, peer, "thread archive")?;
     if relay::thread_id(&id) {
-        return relay::command(&m, &parent, &id, "archive", None, false, false).await;
+        return relay::command(&m, &parent, &id, "archive", None, false, None).await;
     }
     m.own_child(&parent, &id).map_err(session_failure)?;
     // A child that already ended has nothing to stop. Stop it first, so it starts no new children.
@@ -1430,7 +1682,7 @@ fn missing_value<'a>(words: &[&'a str]) -> Option<&'a str> {
         SPAWN_VALUES.contains(&word)
             || matches!(
                 word,
-                "--message-file" | "--mode" | "--then" | "--input" | "--offset"
+                "--message-file" | "--mode" | "--then" | "--input" | "--offset" | "--to"
             )
     };
     (0..words.len())
@@ -1655,6 +1907,45 @@ fn plain<'a>(
     Ok(plain)
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum TeleportArgError {
+    Usage,
+    Message(String),
+}
+
+/// Validates `room-cli thread teleport` arguments inside a Cloud thread.
+fn parse_teleport(rest: &[&str], own_thread_id: Option<&str>) -> Result<(), TeleportArgError> {
+    let ids = plain(rest, &["--to"], &["--self"]).map_err(|word| {
+        TeleportArgError::Message(format!(
+            "Unknown option {word}. Cloud threads take only the options in `room-cli thread --help`."
+        ))
+    })?;
+    if let Some(target) = flag(rest, "--to") {
+        match target.trim().to_ascii_lowercase().as_str() {
+            "local" => {}
+            "cloud" => {
+                return Err(TeleportArgError::Message(
+                    "This thread is already in Cloud. Omit --to or use --to local to move it to your computer.".into(),
+                ));
+            }
+            _ => {
+                return Err(TeleportArgError::Message(
+                    "Use --to local or --to cloud.".into(),
+                ));
+            }
+        }
+    }
+    let has_self = rest.contains(&"--self");
+    match (has_self, ids.as_slice()) {
+        (true, []) => Ok(()),
+        (false, [id]) if own_thread_id.is_some_and(|own| !own.is_empty() && own == *id) => Ok(()),
+        (_, [id, ..]) => Err(TeleportArgError::Message(format!(
+            "A Cloud thread can teleport only itself; {id} can't be moved from here. Use --self, or run `room-cli thread teleport {id}` on your computer."
+        ))),
+        (false, []) => Err(TeleportArgError::Usage),
+    }
+}
+
 async fn call(method: &str, path: &str, body: Option<Value>) -> io::Result<Value> {
     // Reads never hang on a stalled Core (#1977); changes keep waiting for Core's own limits.
     let limit = match (method, path) {
@@ -1707,7 +1998,7 @@ pub async fn cli(args: &[String]) -> io::Result<i32> {
             // empty list read as "the project has no open threads".
             if let Some(word) = unknown_word(rest, &[], &["--include-archived"]) {
                 eprintln!(
-                    "Unknown option {word}. Cloud `thread list` shows only this thread's subagents, not the project's threads, and takes only --include-archived. In a loop, past runs are in the Loop notes in your prompt."
+                    "Unknown option {word}. Cloud `thread list` shows only this thread's subagents, not the project's threads, and takes only --include-archived. In a loop, past runs are in the Loop notes in your prompt and `room-cli loop runs ID`."
                 );
                 return Ok(2);
             }
@@ -1809,15 +2100,21 @@ pub async fn cli(args: &[String]) -> io::Result<i32> {
         "show" => match own(&[], &["--self", "--no-pr"]) {
             Ok(ids) if ids.is_empty() => call("GET", "/thread", None).await?["thread"].take(),
             Ok(ids) if ids.len() == 1 && !rest.contains(&"--self") => {
-                let mut list = call("GET", "/children?include_archived=true", None).await?;
+                let path = "/children?include_archived=true&include_self=true";
+                let mut list = call("GET", path, None).await?;
+                // This thread's own ID, as `status` prints it (#1803), from the same answer as the list (#2785). A Core
+                // that doesn't add it yet gets its own read.
+                let thread = list.as_object_mut().and_then(|l| l.remove("thread"));
                 let children = list["children"].as_array_mut();
                 let child = children
                     .into_iter()
                     .flatten()
                     .find(|child| child["id"] == ids[0]);
                 let Some(child) = child else {
-                    // This thread's own ID, as `status` prints it (#1803).
-                    let thread = call("GET", "/thread", None).await?["thread"].take();
+                    let thread = match thread {
+                        Some(thread) => thread,
+                        None => call("GET", "/thread", None).await?["thread"].take(),
+                    };
                     if thread["id"] == ids[0] {
                         println!("{thread}");
                         return Ok(0);
@@ -1840,7 +2137,7 @@ pub async fn cli(args: &[String]) -> io::Result<i32> {
                         return Ok(1);
                     }
                     eprintln!(
-                        "{} is not a child thread of this thread. See room-cli thread list.",
+                        "{} is not a child thread of this thread. See room-cli thread list; to read another of the user's threads: room-cli thread log THREAD_ID.",
                         ids[0]
                     );
                     return Ok(1);
@@ -1893,14 +2190,15 @@ pub async fn cli(args: &[String]) -> io::Result<i32> {
             }
             Ok(_) => {
                 eprintln!(
-                    "Name a child: room-cli thread {command} CHILD_ID. Your own chat is already in your context."
+                    "Name a thread: room-cli thread {command} THREAD_ID. Your own chat is already in your context."
                 );
                 return Ok(2);
             }
             Err(code) => return Ok(code),
         },
         "tell" => {
-            let Ok(ids) = own(&["--prompt", "--message-file", "--mode"], &["--parent"]) else {
+            let values = ["--prompt", "--message-file", "--mode", "--request-id"];
+            let Ok(ids) = own(&values, &["--parent"]) else {
                 return Ok(2);
             };
             // The Local CLI's modes and their long names (#1517). Steer and auto are what Core always did, so only
@@ -1931,11 +2229,15 @@ pub async fn cli(args: &[String]) -> io::Result<i32> {
                 _ => return usage(),
             };
             let path = format!("/children/{id}/messages");
-            let body = if queue {
+            let mut body = if queue {
                 json!({"text":text,"mode":"queue"})
             } else {
                 json!({"text":text})
             };
+            // The ID an earlier tell printed: the same message sent again is delivered once.
+            if let Some(key) = flag(rest, "--request-id") {
+                body["request_id"] = json!(key);
+            }
             call("POST", &path, Some(body)).await?
         }
         "update" => {
@@ -2001,6 +2303,17 @@ pub async fn cli(args: &[String]) -> io::Result<i32> {
             }
             _ => return usage(),
         },
+        "teleport" => {
+            let own_id = std::env::var("ROOM_THREAD_ID").ok();
+            match parse_teleport(rest, own_id.as_deref()) {
+                Ok(()) => call("POST", "/teleport", None).await?,
+                Err(TeleportArgError::Usage) => return usage(),
+                Err(TeleportArgError::Message(msg)) => {
+                    eprintln!("{msg}");
+                    return Ok(2);
+                }
+            }
+        }
         "compact" => {
             let ids = match own(&["--then"], &["--self", "--no-then"]) {
                 Ok(ids) => ids,
@@ -2033,6 +2346,31 @@ pub async fn cli(args: &[String]) -> io::Result<i32> {
             eprintln!("{}", mark_note(command));
             return Ok(2);
         }
+        "search" => {
+            let words = match own(&[], &["--include-archived"]) {
+                Ok(words) if !words.is_empty() => words.join(" "),
+                Ok(_) => {
+                    eprintln!("Name what to search for: room-cli thread search WORDS");
+                    return Ok(2);
+                }
+                Err(code) => return Ok(code),
+            };
+            let archived = rest.contains(&"--include-archived");
+            let words: String = (words.bytes())
+                .map(|b| match b {
+                    b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                        (b as char).to_string()
+                    }
+                    _ => format!("%{b:02X}"),
+                })
+                .collect();
+            call(
+                "GET",
+                &format!("/threads?search={words}&include_archived={archived}"),
+                None,
+            )
+            .await?
+        }
         other if LOCAL_ONLY.contains(&other) => {
             eprintln!("{}", super::info::on_computer(&format!("thread {other}")));
             return Ok(2);
@@ -2046,8 +2384,8 @@ pub async fn cli(args: &[String]) -> io::Result<i32> {
 #[cfg(test)]
 mod tests {
     use super::{
-        first_key, mark_note, mark_waited, mention, missing_value, not_running, plain, resumed,
-        session_id,
+        TeleportArgError, first_key, mark_note, mark_waited, mention, missing_value, not_running,
+        parse_teleport, plain, resumed, session_id,
     };
     use serde_json::json;
 
@@ -2199,5 +2537,31 @@ mod tests {
             let shown: Vec<bool> = children.iter().map(|c| c["waited"] == true).collect();
             assert_eq!((children.len(), &shown[..]), (3, marked));
         }
+    }
+
+    #[test]
+    fn thread_teleport_validates_target_and_direction() {
+        assert_eq!(parse_teleport(&["--self"], None), Ok(()));
+        assert_eq!(parse_teleport(&["--self", "--to", "local"], None), Ok(()));
+        assert_eq!(parse_teleport(&["--to", "LOCAL", "--self"], None), Ok(()));
+        assert_eq!(parse_teleport(&["thr_me"], Some("thr_me")), Ok(()));
+        assert_eq!(
+            parse_teleport(&["thr_me", "--to", "local"], Some("thr_me")),
+            Ok(())
+        );
+        assert_eq!(parse_teleport(&[], None), Err(TeleportArgError::Usage));
+        assert!(matches!(
+            parse_teleport(&["--self", "--to", "cloud"], None),
+            Err(TeleportArgError::Message(m)) if m.contains("already in Cloud")
+        ));
+        assert!(matches!(
+            parse_teleport(&["--self", "--to", "mars"], None),
+            Err(TeleportArgError::Message(m)) if m.contains("Use --to local or --to cloud")
+        ));
+        assert!(matches!(
+            parse_teleport(&["thr_other"], Some("thr_me")),
+            Err(TeleportArgError::Message(m)) if m.contains("teleport only itself")
+        ));
+        assert_eq!(missing_value(&["teleport", "--self", "--to"]), Some("--to"));
     }
 }

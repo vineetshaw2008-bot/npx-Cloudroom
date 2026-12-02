@@ -2,7 +2,7 @@ import type {
   ComposerCustomization,
   ComposerPlusMenuItem,
   PluginComposerScope,
-} from "@get-bb/plugin-sdk";
+} from "@cloudroom/plugin-sdk";
 import type {
   PluginComposerCustomizationSlot,
   PluginFileOpenerSlot,
@@ -333,8 +333,16 @@ export function resolveFileOpenerReplacement(args: {
   );
 }
 
-/** Plugins whose requests show as a card at the end of the chat instead of in place of the composer: paid GPU
- *  sessions (docs/scopes/gpus.md). The chat box stays where it is. */
+/** Plugins and renderers whose requests show as a card at the end of the chat instead of in place of the composer:
+ *  paid GPU sessions (docs/scopes/gpus.md), browser control setup (docs/scopes/computer-use.md), and which computer runs
+ *  a Cloud agent's Mac command (docs/scopes/local-access.md). The chat box stays where it is. */
 const CHAT_CARD_PLUGINS = new Set(["gpu"]);
-export const isChatCardPluginInteraction = (pluginId: string | undefined) =>
-  pluginId !== undefined && CHAT_CARD_PLUGINS.has(pluginId);
+const CHAT_CARD_RENDERERS = new Set(["computer-use:computer-use-browser-setup", "connect:computer-pick"]);
+export const isChatCardPluginInteraction = (
+  pluginId: string | undefined,
+  rendererId?: string,
+) =>
+  pluginId !== undefined &&
+  (CHAT_CARD_PLUGINS.has(pluginId) ||
+    (rendererId !== undefined &&
+      CHAT_CARD_RENDERERS.has(`${pluginId}:${rendererId}`)));

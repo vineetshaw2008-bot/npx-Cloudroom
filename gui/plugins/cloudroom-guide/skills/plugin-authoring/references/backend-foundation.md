@@ -119,7 +119,7 @@ effective values.
 
 ### bb.storage
 
-- `bb.storage.kv` — namespaced JSON key-value rows in bb.db:
+- `bb.storage.kv` — namespaced JSON key-value rows in cloudroom.db:
   `get<T>(key)`, `set(key, value)`, `delete(key)`, `list(prefix?)`. Values
   are capped at **256KB each** — kv is for cursors, links, and small state;
   caches and datasets go in the plugin database.
@@ -146,7 +146,7 @@ the server itself (the builtin connect plugin's tunnel is the canonical
 user). **Bind-gated** like `bb.sdk`: reading it before the server is
 listening throws, so prefer reading it from handlers, services, and timers.
 `bb.server.experimental_appUrl` gives the operator-configured public app URL,
-or `null` when `BB_APP_URL` is empty. It is not bind-gated.
+or `null` when `ROOM_APP_URL` is empty. It is not bind-gated.
 `bb.server.experimental_dataDir` gives the exact server data directory for a
 migration from BB-managed files. Do not write plugin state there. Use
 `bb.storage` for plugin-owned state.

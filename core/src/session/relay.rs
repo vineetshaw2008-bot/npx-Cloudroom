@@ -4,7 +4,9 @@
 //! takes it, and stays awake for it.
 use super::{
     Local, Manager, Session, SessionState,
-    children::{NOTICE_REPLY_CHARS, changed_or_due, notice, notice_ids, untold},
+    children::{
+        NOTICE_REPLY_CHARS, changed_or_due, notice, notice_ids, steered, taken_before, untold,
+    },
     history::ApiError,
     thread::{
         Failure, NO_PARENT, archive_under, compact_note, deliver, fail, random_key, record, retire,
@@ -49,16 +51,17 @@ const PARENT_BUSY: &str = "The other thread's Cloudroom is busy or updating. Try
 const DISK_FULL: &str = "Not delivered: the other thread's cloud disk is full or can't be measured, so its work is paused. The user can free space there with Clear caches & builds.";
 fn unconfirmed(why: &str) -> String {
     format!(
-        "Could not confirm your parent got it ({why}). It may have, so sending it again may deliver it twice."
+        "Could not confirm your parent got it ({why}). It may have, so sending it again without its request ID may deliver it twice."
     )
 }
-/// The website's answer for a thread that moved to the Mac (web/lib/mobile.ts, `threadCore`).
-const MOVED: &str = "This thread moved to the Mac.";
-const PARENT_MOVED: &str = "Not delivered: your parent moved to the user's Mac, and Cloud children can't message a Local parent yet. The app can still forward your completed-turn reply to your current Local parent while it is open.";
+/// The website's answer to a tell for this thread's parent when it runs on the user's computer: moved there, or never
+/// in Cloud (web/lib/mobile.ts, `subagent`).
+const PARENT_ON_COMPUTER: &str = "Not delivered: your parent runs on the user's computer, which this message can't reach. It still gets your reply when this turn ends.";
+const FOR_APP_NOTE: &str = "Queued: your parent runs on the user's computer, so the user's Cloudroom app delivers this while it is open, or when it next opens. Don't send it again. An app that hasn't updated yet never delivers it; your parent still gets your reply when this turn ends.";
 const STARTING: &str = "This child is still starting in its own sandbox.";
 /// A relayed `tell --mode queue` ends its request ID with this: the website passes on only the ID and text, and an
 /// older Core ignores it and steers, as before (#1517).
-const QUEUE: &str = "_queue";
+pub(super) const QUEUE: &str = "_queue";
 /// `thread archive` when the website only queued it (web/lib/mobile.ts `relayKept`), which tries for about two minutes
 /// and then tries to tell this thread if it failed. A parent that moved to the Mac meanwhile never hears.
 fn archive_queued(id: &str) -> String {
@@ -202,7 +205,7 @@ pub(super) async fn command(
     action: &str,
     text: Option<&str>,
     to_parent: bool,
-    queue: bool,
+    key: Option<&str>,
 ) -> Result<Json<Value>, Failure> {
     // A caller sharing another thread's sandbox has no link of its own on the website: its children in sandboxes of
     // their own are linked to this sandbox's thread (ADR 20261104-015709), so commands for them go through the
@@ -210,15 +213,20 @@ pub(super) async fn command(
     // website name that thread as the sender, since this caller's session ID means nothing in another sandbox
     // (#177). The app passes on its other commands, and what the website doesn't link, as before: it knows a child
     // the user moved under this caller, or one an older Core had the app start.
-    let (shared, mine, up) = {
+    let (shared, mine, up, own) = {
         let local = m.local.lock().unwrap();
         let session = local.sessions.get(caller);
         let mine = session.is_some_and(|s| s.child_states.contains_key(id));
         let up = to_parent || session.and_then(|s| s.parent_thread()) == Some(id);
+        // The sandbox's own thread: not a child started in it (still one once detached) or a side chat, for which
+        // the website answers as that thread.
+        let own =
+            session.is_some_and(|s| !s.shared_child() && super::children::fork_of(s).is_none());
         (
             session.is_some_and(|s| s.parent_session.is_some()),
             mine,
             up,
+            own,
         )
     };
     let other = shared && !mine;
@@ -237,8 +245,15 @@ pub(super) async fn command(
             if other { MAYBE_NOTE } else { APP_NOTE },
         );
     };
-    let key = random_key().map_err(|e| fail(StatusCode::SERVICE_UNAVAILABLE, &e.to_string()))?;
-    let request = format!("relay_{key}{}", if queue { QUEUE } else { "" });
+    // A tell's own ID (`tell --request-id`), with `QUEUE` at its end for `--mode queue`: the same one again is the
+    // same request, which its Core takes once.
+    let request = match key {
+        Some(key) => format!("relay_{key}"),
+        None => format!(
+            "relay_{}",
+            random_key().map_err(|e| fail(StatusCode::SERVICE_UNAVAILABLE, &e.to_string()))?
+        ),
+    };
     let body = json!({"action":action,"thread":id,"text":text,"request_id":request,"label":other,"parent":to_parent});
     let failed = start_error(m, caller, id).filter(|_| action != "archive");
     let mut answer = match api.post_waking("relay", &body).await {
@@ -278,31 +293,34 @@ pub(super) async fn command(
         Err(ApiError::Status(404, _)) if id == "parent" => {
             return Err(fail(StatusCode::CONFLICT, NO_PARENT));
         }
-        Err(ApiError::Status(503, ref message)) if id == "parent" && message == DISK_FULL => {
+        Err(ApiError::Status(503, ref message)) if up && message == DISK_FULL => {
             return Err(fail(
                 StatusCode::CONFLICT,
                 "Not delivered: your parent's cloud disk is full or can't be measured, so its work is paused. The user can free space in your parent's thread with Clear caches & builds; send it again after that.",
             ));
         }
-        // The parent may have it already, and a resend gets a new request ID, so never ask for one. Only the
-        // website's own "parent busy" 503 means the parent refused it.
+        // The parent may have it already: only a resend under this request ID is safe (thread.rs `resend`). Only
+        // the website's own "parent busy" 503 means the parent refused it.
         Err(ApiError::Status(status, ref message))
-            if id == "parent" && status >= 500 && !(status == 503 && message == PARENT_BUSY) =>
+            if up && status >= 500 && !(status == 503 && message == PARENT_BUSY) =>
         {
             return Err(fail(
                 StatusCode::BAD_GATEWAY,
                 &unconfirmed(&format!("HTTP {status}")),
             ));
         }
-        Err(ApiError::Network(_)) if id == "parent" => {
+        Err(ApiError::Network(_)) if up => {
             return Err(fail(StatusCode::BAD_GATEWAY, &unconfirmed("network error")));
         }
-        // Its parent moved to the Mac (#1015): the website refuses that closed Cloud session and never wakes it, and
-        // nothing here reaches a Local parent yet. The same 410, in words the agent can act on.
+        // Its parent runs on the user's computer (#247, #1015), which nothing in Cloud reaches: the message waits in
+        // this thread's own records, which the app follows, and the app sends it to the parent it knows. Only for the
+        // sandbox's own thread: the website answered for it, and another session's parent isn't its parent.
         Err(ApiError::Status(410, message))
-            if action == "tell" && up && !other && message == MOVED =>
+            if action == "tell" && own && message == PARENT_ON_COMPUTER =>
         {
-            return Err(fail(StatusCode::GONE, PARENT_MOVED));
+            let data = json!({"text":text,"queue":request.ends_with(QUEUE)});
+            let _ = record(m, caller, "parent_tell", data)?;
+            return Ok(Json(json!({"id":id,"state":"queued","note":FOR_APP_NOTE})));
         }
         answer => answer.map_err(|error| website_failure(error, "reach the child"))?,
     };
@@ -311,7 +329,10 @@ pub(super) async fn command(
         "stop" => "stopped",
         _ => "archived",
     };
-    if !other && id != "parent" {
+    // Only its own subagent reports back, so only that counts as a child at work: never its parent, nor another
+    // thread the website says isn't under it (`own`).
+    let own = answer.as_object_mut().and_then(|a| a.remove("own")) != Some(json!(false));
+    if !other && !up && own {
         // An archive its child's Core took names the reports it may still send (#1000); a queued one names none.
         let late = answer["late"].take();
         note_child(m, caller, id, state, &late);
@@ -321,6 +342,9 @@ pub(super) async fn command(
         answer["note"] = json!(archive_queued(id));
     }
     answer["id"] = json!(id);
+    if let Some(key) = key {
+        answer["request_id"] = json!(key.strip_suffix(QUEUE).unwrap_or(key));
+    }
     Ok(Json(answer))
 }
 
@@ -448,8 +472,15 @@ async fn receive(
     };
     let owner = from.as_deref().and_then(|child| starter(&m, child));
     // A report from a child no session here has named yet, while a start is still unnamed, may be that start's:
-    // it waits, so it can't land on the wrong session.
-    if input.action == "report" && owner.is_none() && unnamed_start(&m.local.lock().unwrap()) {
+    // it waits, so it can't land on the wrong session. One a session here already knows never waits.
+    let unnamed = |local: &Local| {
+        let knows = |s: &Session| {
+            let known = |c: &String| s.started.contains(c) || s.child_states.contains_key(c);
+            from.as_ref().is_some_and(known)
+        };
+        unnamed_start(local) && !local.sessions.values().any(knows)
+    };
+    if input.action == "report" && owner.is_none() && unnamed(&m.local.lock().unwrap()) {
         return Err(fail(
             StatusCode::SERVICE_UNAVAILABLE,
             "This child's start isn't recorded yet. Retry shortly.",
@@ -459,6 +490,9 @@ async fn receive(
     if !m.local.lock().unwrap().sessions.contains_key(&id) {
         return Err(fail(StatusCode::NOT_FOUND, "Unknown session"));
     }
+    let report = input.action == "report";
+    // A retry an earlier session of this thread already took, before a switch or project move (answered below).
+    let earlier = taken_before(&m.local.lock().unwrap(), &id, &request, report);
     let text = match input.action.as_str() {
         "tell" => input
             .text
@@ -474,9 +508,17 @@ async fn receive(
                 _ => "error",
             };
             let now = crate::observability::now_ms();
-            note_unless(&m, &id, &child, known, |s| {
-                holds_archive(s, &child, &request, now)
-            });
+            // A retry this thread already took leaves what the parent heard of the child since, say the newer turn its
+            // tell started, so `thread wait --children` still waits for that one (#1579).
+            let took = |s: &Session| {
+                s.receipts.contains_key(&request)
+                    || s.receipts.contains_key(&format!("{request}_steer"))
+            };
+            if earlier.is_none() {
+                note_unless(&m, &id, &child, known, |s| {
+                    holds_archive(s, &child, &request, now) || took(s)
+                });
+            }
             notice(&child, input.title, state, input.error, input.reply)
         }
         // Then its agent exits with everything it started, like `thread stop` in one sandbox (#607), Codex aside.
@@ -541,6 +583,24 @@ async fn receive(
         prompt["sender_thread_id"] = json!(sender);
     }
     let queue = input.action == "tell" && request.ends_with(QUEUE);
+    // Its thread, kept with it: a newer message from that thread never passes it while it waits (#3074). A tell's is
+    // the website's header, else its tag. A tell sent with `--mode queue` holds nothing back.
+    let named = prompt["sender_thread_id"].as_str().map(str::to_owned);
+    if let Some(thread) = named.or(from.clone()).filter(|t| thread_id(t) && !queue) {
+        prompt["relay_from"] = json!(thread);
+    }
+    // A retry an earlier session of this thread already took isn't sent again; one still being steered there is
+    // retried, as below.
+    match earlier {
+        Some((_, true)) => {
+            return Err(fail(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Not confirmed yet. Retry.",
+            ));
+        }
+        Some((state, false)) => return Ok(Json(json!({"id":id,"state":state,"repeat":true}))),
+        None => {}
+    }
     // A full or unmeasured disk refuses a tell, also where the user's own message would wait (#606), so its sender
     // hears why (web/lib/mobile.ts, #309) instead of waiting on a paused agent. A retry of one already accepted
     // gets its receipt from `deliver`, so its sender never sends it twice.
@@ -552,12 +612,22 @@ async fn receive(
         let refused = super::Error::Conflict("storage unsafe; new execution is blocked");
         return Err(session_failure(refused));
     }
-    if input.action == "tell" && from.is_none() {
-        revive(&m, &id, &request, None);
+    // Its own child's report restarts a lost agent too, as its parent's tell does: it waits for that child.
+    if report || from.is_none() {
+        revive(&m, &id, &request, None, !report);
     }
-    let answer = deliver(&m, &id, &request, prompt, true, None, queue).await?;
-    // A steer not yet confirmed may still fail; the sender retries, and a failed steer is then queued instead.
+    let answer = deliver(&m, &id, &request, prompt.clone(), true, None, queue).await?;
     let steering = m.receipt(&id, &format!("{request}_steer"));
+    // A report follows the rule for a child in this sandbox (children.rs `steered`): a steer that did not reach the
+    // agent and no longer can falls back to the queue, so the parent always hears of the turn.
+    let lost = |s: &super::Receipt| {
+        let local = m.local.lock().unwrap();
+        local.sessions.get(&id).is_some_and(|p| !steered(p, s))
+    };
+    if report && m.receipt(&id, &request).is_none() && steering.as_ref().is_some_and(lost) {
+        return deliver(&m, &id, &request, prompt, true, None, true).await;
+    }
+    // A steer not yet confirmed may still fail; the sender retries, and a failed steer is then queued instead.
     if m.receipt(&id, &request).is_none() && steering.is_some_and(|s| s.state == "accepted") {
         return Err(fail(
             StatusCode::SERVICE_UNAVAILABLE,
@@ -642,16 +712,18 @@ fn next_due(local: &Local) -> Option<u64> {
 /// `thread list` also shows children in sandboxes of their own, at any depth, from the website's links (ADR 0256):
 /// what this thread last heard of each, or else its sandbox's state. Ones started in the last few minutes show as
 /// `starting` until their sandbox wakes, linked or not. `wait` caps the website's answer: `status` must not hang on it.
+/// Returns the parent the website saves now for this sandbox's thread (null: top-level), when it names one and the
+/// caller is that thread: the user may have moved it since its start (#2785). A side chat has another thread ID.
 pub(super) async fn own_children(
     m: &Manager,
     caller: &str,
     archived: bool,
     answer: &mut Value,
     wait: Duration,
-) {
+) -> Option<Value> {
     // The website links every child started here to this sandbox's thread: each session lists the ones it started,
     // and the sandbox's thread also those an older app started.
-    let (shared, known, mine, others, archiving) = {
+    let (shared, known, mine, others, archiving, thread) = {
         let local = m.local.lock().unwrap();
         let session = local.sessions.get(caller);
         let since = crate::observability::now_ms().saturating_sub(ARCHIVING_MS);
@@ -672,16 +744,10 @@ pub(super) async fn own_children(
             session.map(|s| s.started.clone()).unwrap_or_default(),
             others,
             archiving,
+            session.and_then(|s| s.thread_id()).map(str::to_owned),
         )
     };
-    let Some(api) = m
-        .history
-        .api
-        .as_ref()
-        .filter(|_| !shared || !mine.is_empty())
-    else {
-        return;
-    };
+    let api = (m.history.api.as_ref()).filter(|_| !shared || !mine.is_empty())?;
     let flag = if archived { "1" } else { "0" };
     // Without the website's list, the children started in the last few minutes still show.
     let asked = tokio::time::timeout(wait, api.get("children", &[("archived", flag)])).await;
@@ -695,8 +761,12 @@ pub(super) async fn own_children(
             Value::Null
         }
     };
+    let parent = found.get("parent").filter(|p| p.is_string() || p.is_null());
+    let parent =
+        parent.filter(|_| thread.is_some() && found["thread"].as_str() == thread.as_deref());
+    let parent = parent.cloned();
     let Some(list) = answer["children"].as_array_mut() else {
-        return;
+        return parent;
     };
     let recent = starting(m, caller, false);
     for child in found["children"].as_array().into_iter().flatten() {
@@ -747,6 +817,7 @@ pub(super) async fn own_children(
             list.push(item);
         }
     }
+    parent
 }
 
 /// A child's state in `thread list`: its sandbox's, or what this thread last heard of it. `archiving`: this thread
@@ -818,6 +889,34 @@ fn next_thread_report(local: &Local) -> Option<(String, Value)> {
         };
         (!waiting && s.parent_session.is_none() && !(archive && (s.busy() || others())))
             .then(|| (s.session_id.clone(), report.clone()))
+    })
+}
+
+/// Next live turn state (`working`, `waiting`, `error`, `idle`) to report to the website for the primary session.
+/// Only reports real transitions and skips initial `idle` before any prompt has run so new sandboxes stay silent.
+fn next_turn_state(
+    local: &Local,
+    secrets: &crate::secrets::Secrets,
+) -> Option<(String, &'static str)> {
+    local.sessions.values().find_map(|s| {
+        if s.archived || s.parent_session.is_some() || s.close_request.is_some() {
+            return None;
+        }
+        let waiting_continue = local
+            .sessions
+            .values()
+            .any(|o| o.continuing.as_deref() == Some(&s.session_id));
+        if waiting_continue {
+            return None;
+        }
+        let state = s.live_turn_state(secrets.has_pending(&s.session_id));
+        if s.reported_turn_state == Some(state) {
+            return None;
+        }
+        if s.reported_turn_state.is_none() && state == "idle" && !s.has_dispatched {
+            return None;
+        }
+        Some((s.session_id.clone(), state))
     })
 }
 
@@ -923,6 +1022,9 @@ async fn drive_start(
         }
         match answer {
             Ok(answer) => {
+                // The website answered, so an earlier failure is no longer why it waits (ADR 20261128-121637).
+                let key = format!("{session}/{request}");
+                LAST_TRY.lock().unwrap().retain(|(k, _)| *k != key);
                 let Some(child) = answer["id"].as_str().filter(|c| thread_id(c)) else {
                     break Some("the website gave no thread ID".to_owned());
                 };
@@ -956,6 +1058,7 @@ async fn drive_start(
             Err(ApiError::Status(status, error)) if status < 500 => break Some(error),
             Err(error) => note_try(&m, &session, &request, try_failure(&error)),
         }
+        tell_slow_starts(&m, &session).await;
         tokio::time::sleep(wait).await;
         wait = (wait * 2).min(Duration::from_secs(300));
     };
@@ -1001,6 +1104,80 @@ async fn drive_start(
         .lock()
         .unwrap()
         .remove(&format!("{session}/{request}"));
+}
+
+/// How long a child may take to start before its parent hears (ADR 20261128-121637).
+const SLOW_START_MS: u64 = 10 * 60 * 1000;
+/// Starts this close to that join the same notice, so a burst of spawns sends one.
+const SLOW_START_SLACK_MS: u64 = 2 * 60 * 1000;
+
+/// The pending starts of `session` its parent hears of now, by request ID, with the child's ID once known: none until
+/// one waited 10 minutes, then each one that waited 8, so a burst of spawns shares one notice.
+fn slow_starts(local: &Local, session: &str, now: u64) -> Vec<(String, Option<String>)> {
+    let Some(s) = local.sessions.get(session).filter(|s| !s.archived) else {
+        return Vec::new();
+    };
+    let waiting = |c: &super::ChildStart, after: u64| {
+        !c.done
+            && c.error.is_none()
+            && !c.slow
+            && c.at_ms > 0
+            && now.saturating_sub(c.at_ms) >= after
+    };
+    if !s.child_starts.values().any(|c| waiting(c, SLOW_START_MS)) {
+        return Vec::new();
+    }
+    (s.child_starts.iter())
+        .filter(|(_, c)| waiting(c, SLOW_START_MS - SLOW_START_SLACK_MS))
+        .map(|(request, c)| (request.clone(), c.child.clone()))
+        .collect()
+}
+
+/// Ten minutes into a child's start, its parent hears once which of its children haven't started yet, and why. They
+/// keep starting: an outage never ends a start (ADR 20261104-015709, 20261128-121637). An archived parent never hears.
+async fn tell_slow_starts(m: &Arc<Manager>, session: &str) {
+    static TELLING: Mutex<()> = Mutex::new(());
+    let late = {
+        let _telling = TELLING.lock().unwrap();
+        let late = slow_starts(
+            &m.local.lock().unwrap(),
+            session,
+            crate::observability::now_ms(),
+        );
+        for (request, _) in &late {
+            let _ = m.note(
+                session,
+                "child_start_state",
+                json!({"request_id":request,"slow":true}),
+            );
+        }
+        late
+    };
+    if late.is_empty() {
+        return;
+    }
+    let lines: Vec<String> = (late.iter())
+        .map(|(request, child)| {
+            let who = match child {
+                Some(child) => format!("Child thread {child}"),
+                None => format!("The child you spawned with request ID {request}"),
+            };
+            let why = last_try(&format!("{session}/{request}"))
+                .unwrap_or_else(|| "its sandbox is still being set up".to_owned());
+            format!("- {who}: {}.", why.trim().trim_end_matches('.'))
+        })
+        .collect();
+    let what = if late.len() == 1 {
+        "A child thread you spawned has"
+    } else {
+        "These child threads you spawned have"
+    };
+    let text = format!(
+        "[Cloudroom] {what} not started after 10 minutes:\n{}\n\nCloudroom keeps trying, and each starts by itself once that clears, so don't spawn duplicates. If the work can't wait, tell the user.",
+        lines.join("\n")
+    );
+    let id = format!("slow_{}", late[0].0.chars().take(40).collect::<String>());
+    let _ = deliver(m, session, &id, json!({"text":text}), true, None, false).await;
 }
 
 impl super::Session {
@@ -1074,7 +1251,44 @@ impl Manager {
         tokio::spawn(async move {
             let mut wait = Duration::from_secs(5);
             while !manager.is_stopping() {
-                let due = next_thread_report(&manager.local.lock().unwrap());
+                let (due, turn_due) = {
+                    let local = manager.local.lock().unwrap();
+                    let due = next_thread_report(&local);
+                    let turn = if due.is_none() {
+                        next_turn_state(&local, &manager.secrets)
+                    } else {
+                        None
+                    };
+                    (due, turn)
+                };
+                if let Some((session, turn_state)) = turn_due {
+                    let now = crate::observability::now_ms();
+                    let body = json!({
+                        "request_id": format!("turn_{now}_{turn_state}"),
+                        "session": session,
+                        "wake": manager.wake_id(),
+                        "turn_state": turn_state,
+                        "at": now,
+                    });
+                    let done = match api.post("thread", &body).await {
+                        Ok(_) | Err(ApiError::Status(400 | 403 | 404 | 409 | 410, _)) => {
+                            if let Some(s) =
+                                manager.local.lock().unwrap().sessions.get_mut(&session)
+                            {
+                                s.reported_turn_state = Some(turn_state);
+                            }
+                            true
+                        }
+                        Err(_) => false,
+                    };
+                    if done {
+                        wait = Duration::from_secs(5);
+                        continue;
+                    }
+                    tokio::time::sleep(wait).await;
+                    wait = (wait * 2).min(Duration::from_secs(300));
+                    continue;
+                }
                 let Some((session, report)) = due else {
                     if changed.changed().await.is_err() {
                         return;
@@ -1178,6 +1392,43 @@ impl Manager {
 mod tests {
     use super::*;
 
+    /// ADR 20261128-121637: ten minutes into a start, its parent hears once of every start that waited 8 minutes or
+    /// more, so a burst shares one notice. A started child, and a start already told, are left out.
+    #[test]
+    fn a_parent_hears_once_of_children_still_not_started() {
+        let dir =
+            std::env::temp_dir().join(format!("cloudroom-slow-starts-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut local = Local::open(&dir).unwrap();
+        for request in ["old", "burst", "started"] {
+            let start = json!({"request_id":request,"body":{"prompt":"go"}});
+            local.append("a", "child_start", start, None).unwrap();
+        }
+        let started = json!({"request_id":"started","child":"thr_done","done":true});
+        local
+            .append("a", "child_start_state", started, None)
+            .unwrap();
+        let old = local.sessions["a"].child_starts["old"].at_ms;
+        local
+            .sessions
+            .get_mut("a")
+            .unwrap()
+            .child_starts
+            .get_mut("burst")
+            .unwrap()
+            .at_ms = old + 90_000;
+        assert!(slow_starts(&local, "a", old + SLOW_START_MS - 1).is_empty());
+        let mut late = slow_starts(&local, "a", old + SLOW_START_MS);
+        late.sort();
+        assert_eq!(late, [("burst".to_owned(), None), ("old".to_owned(), None)]);
+        for request in ["old", "burst"] {
+            let slow = json!({"request_id":request,"slow":true});
+            local.append("a", "child_start_state", slow, None).unwrap();
+        }
+        assert!(slow_starts(&local, "a", old + 3 * SLOW_START_MS).is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// A thread's own archive waits for the children it still starts (#2562): one whose first prompt goes in meanwhile
     /// is kept, one still starting when the wait ends is named, and the wait ends as soon as the last one starts.
     #[tokio::test]
@@ -1218,6 +1469,113 @@ mod tests {
             settle_starts(&local, "a", Duration::from_secs(60)),
         );
         assert!(quick.await.unwrap().is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A tell for a parent on the user's computer (#247, #1015) waits in the sandbox thread's own records for the app.
+    /// A child started in that sandbox and a side chat hear the website's refusal: their parent isn't the thread's.
+    #[tokio::test]
+    async fn a_tell_for_a_parent_on_the_users_computer_waits_for_the_app() {
+        let site = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", site.local_addr().unwrap());
+        let gone = || async { (StatusCode::GONE, Json(json!({"error":PARENT_ON_COMPUTER}))) };
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let seen = hits.clone();
+        let top = move || {
+            seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            async { Json(json!({"thread":"thr_own","parent":null,"children":[]})) }
+        };
+        let routes = Router::new().route("/relay", post(gone));
+        let routes = routes.route("/children", axum::routing::get(top));
+        tokio::spawn(async move { axum::serve(site, routes).await });
+        let dir =
+            std::env::temp_dir().join(format!("cloudroom-parent-tell-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = crate::config::Config {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            token: String::new(),
+            state_dir: dir.clone(),
+            repository: dir.clone(),
+            api_url: Some(url),
+            store: "test".into(),
+            instance: None,
+            account_home: dir.clone(),
+            default_harness: crate::runtime::Kind::Codex,
+            harnesses: Default::default(),
+            storage: None,
+            rpc_timeout: Duration::from_secs(30),
+            diagnostic_upload: Duration::from_secs(1),
+            previous_exit_wait: Duration::ZERO,
+        };
+        let m = Manager::open(config).unwrap();
+        for (id, input) in [
+            (
+                "own",
+                json!({"thread_id":"thr_own","parent_thread":"thr_boss"}),
+            ),
+            ("kid", json!({"parent_session":"own"})),
+            ("side", json!({"fork":{"session":"own"}})),
+            (
+                "plain",
+                json!({"thread_id":"thr_side","parent_thread":"thr_boss"}),
+            ),
+        ] {
+            let start =
+                json!({"request_id":"s","command":"start","state":"completed","input":input});
+            m.local
+                .lock()
+                .unwrap()
+                .append(id, "receipt", start, None)
+                .unwrap();
+        }
+        let told = |id: &'static str| {
+            let m = m.clone();
+            async move {
+                let records = m.records(id, 0).await.unwrap().into_iter();
+                records
+                    .filter(|r| r.kind == "parent_tell")
+                    .map(|r| r.data)
+                    .collect::<Vec<_>>()
+            }
+        };
+        let answer = command(
+            &m,
+            "own",
+            "parent",
+            "tell",
+            Some("halfway"),
+            true,
+            Some("t1_queue"),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            (answer.0["state"].as_str(), answer.0["note"].as_str()),
+            (Some("queued"), Some(FOR_APP_NOTE))
+        );
+        assert_eq!(told("own").await, [json!({"text":"halfway","queue":true})]);
+        for id in ["kid", "side"] {
+            let refused = command(&m, id, "parent", "tell", Some("halfway"), true, None)
+                .await
+                .unwrap_err();
+            assert_eq!(
+                (refused.0, refused.1.0["error"].as_str()),
+                (StatusCode::GONE, Some(PARENT_ON_COMPUTER)),
+                "{id}"
+            );
+            assert!(told(id).await.is_empty(), "{id}");
+        }
+        // #2785: the sandbox's thread comes with the list, from one website answer, under the parent saved there now
+        // (null: top-level). Another thread ID, like a side chat restarted from a plain start, keeps its start's.
+        let shown = |id| super::super::thread::listed(&m, id, true, Duration::from_secs(5));
+        let own = shown("own").await["thread"].take();
+        assert_eq!(
+            (&own["id"], &own["parent"]),
+            (&json!("thr_own"), &json!(null))
+        );
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+        assert_eq!(shown("plain").await["thread"]["parent"], "thr_boss");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1469,9 +1827,9 @@ mod tests {
         local.finish_receipt("kid", "p2", "completed").unwrap();
         send(&mut local, u64::MAX);
         let sent: Vec<_> = sent.iter().map(|(t, r)| (t.as_str(), r.as_str())).collect();
+        // `auto_failed` never reports: later turns completed before it went (F#6649).
         let expected = [
             ("p1", ""),
-            ("auto_failed", ""),
             ("auto_final", "Final report"),
             ("auto_later", ""),
             ("p2", ""),
@@ -1482,7 +1840,8 @@ mod tests {
 
     /// #1395: a reply that repeats the one the parent last got is marked reported, unsent, for good: not after more
     /// replies than the cache keeps, a restart, or an archive. A parent's message, a new reply, and the reply after a
-    /// failure always report; so does a new result the child repeats in its own turns.
+    /// failure always report; so does a new result the child repeats in its own turns. A failure with the same cause
+    /// as the last one reported doesn't, unless the parent sent it after that crash (#700).
     #[test]
     fn a_child_repeating_its_last_reply_reports_once() {
         let dir = std::env::temp_dir().join(format!("cloudroom-repeats-{}", std::process::id()));
@@ -1541,14 +1900,21 @@ mod tests {
             ("p_told", json!({"from_parent":true}), "No change."),
             ("p_sent", json!({"sender_thread_id":"thr_p"}), "No change."),
             ("p_other", json!({"sender_thread_id":"thr_x"}), "No change."),
-            ("p_fail", json!({}), ""),
+            ("p_fail", json!({"ended":1000}), ""),
+            // The same crash ended the parent's queued prompt too: it reports once (#700).
+            ("p_crash", json!({"from_parent":true,"ended":1500}), ""),
+            // A prompt the parent sent later that fails alike still reports.
+            ("p_resend", json!({"from_parent":true,"ended":9000}), ""),
             ("p_back", json!({}), "No change."),
             ("p_new", json!({}), "Shipped."),
         ] {
             turn(&mut local, id, input, text);
             sent.extend(send(&mut local));
         }
-        assert_eq!(sent, ["p_told", "p_sent", "p_fail", "p_back", "p_new"]);
+        assert_eq!(
+            sent,
+            ["p_told", "p_sent", "p_fail", "p_resend", "p_back", "p_new"]
+        );
         // Its own turns repeating a new result: the newest reports it once the child is quiet.
         turn(
             &mut local,

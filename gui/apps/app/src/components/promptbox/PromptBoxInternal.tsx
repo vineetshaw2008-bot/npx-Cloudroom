@@ -6,7 +6,7 @@ import {
   blurActiveKeyboardInputWithin,
   OverlayCloseFocusContext,
 } from "@cloudroom/shared-ui/overlay-trigger";
-import type { ComposerView } from "@get-bb/plugin-sdk";
+import type { ComposerView } from "@cloudroom/plugin-sdk";
 import {
   useCallback,
   useEffect,
@@ -40,13 +40,15 @@ import type {
   PromptDecorationSource,
   PromptDraftObserver,
 } from "./editor/prompt-decoration-extension";
-import { MentionMenu } from "./mentions/MentionMenu";
+import { ComposerTypeaheadIsland } from "./ComposerTypeaheadIsland";
 import {
   DEFAULT_COMPOSER_SCOPE,
+  resolveTypeaheadMentionLink,
   type PromptBoxProps,
 } from "./prompt-box-types";
 import { handlePromptKey } from "./prompt-keys";
 import { ComposerPlusMenuSlot } from "./PromptBoxActionsMenu";
+import { canReadClipboardImages, readClipboardImages } from "./prompt-paste";
 import {
   PromptActionRow,
   PromptAttachmentFailures,
@@ -55,7 +57,6 @@ import {
   usePromptFileDrop,
   usePromptHeightAnimation,
   usePromptVoiceAction,
-  useReportTypeaheadLayout,
   type PromptSubmitState,
 } from "./PromptBoxView";
 import {
@@ -65,7 +66,10 @@ import {
   usePromptEditor,
 } from "./usePromptEditor";
 import { usePromptHistory } from "./usePromptHistory";
-import { usePromptTypeahead } from "./usePromptTypeahead";
+import { createTypeaheadBridge } from "./usePromptTypeahead";
+import { openComposerControl } from "./app-slash-commands";
+import { promptActionCommand, promptActionCommandMention } from "./prompt-actions";
+import { appSlashCommandFor } from "@cloudroom/server-contract";
 
 export * from "./prompt-box-types";
 export { suppressPromptEditorAnchorActivation } from "./usePromptEditor";
@@ -154,6 +158,7 @@ export function PromptBoxInternal({
   fastMode,
   modelShortcuts,
   locationCommands,
+  appCommands,
   mentionMenuPlacement,
   attachments: attachmentConfig = {},
   promptActions,
@@ -185,7 +190,6 @@ export function PromptBoxInternal({
   const focusShortcut = useAppCommandShortcut("composer.focus");
   const runAppShortcut = useAppCommandKeyDispatch();
   const formRef = useRef<HTMLFormElement>(null);
-  const menuRef = useRef<HTMLDivElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const [expandedImageIndex, setExpandedImageIndex] = useState<number | null>(
     null,
@@ -257,6 +261,26 @@ export function PromptBoxInternal({
     const blur = blurAfterSubmit.current;
     blurAfterSubmit.current = false;
     if (typeahead.guardSubmit(submitAfterRender) || !canSubmit) return;
+    // A typed "/loop" or "/status" whose menu was closed still runs here: Cloudroom's rows never reach the agent.
+    // Skip when mentionRanges is non-empty so a selected skill pill (e.g. a user skill named /status) isn't hijacked.
+    const name = attachments.length === 0 && mentionRanges.length === 0 ? /^\/([a-z-]+)$/u.exec(value.trim())?.[1] : undefined;
+    const own = name ? appCommands?.find((command) => command.name === (appSlashCommandFor(name) ?? name)) : undefined;
+    const editor = doc.ref.current?.view.dom;
+    if (own?.action) {
+      const actionCommand = promptActionCommand(own.action);
+      if (actionCommand) {
+        onChange(`${actionCommand.serializedText}${actionCommand.trailingText}`, [
+          promptActionCommandMention(actionCommand, 0),
+        ]);
+        return;
+      }
+    }
+    if (own?.onSelect || (own?.opens && editor)) {
+      onChange("", []);
+      if (own.onSelect) own.onSelect();
+      else if (own.opens && editor) openComposerControl(editor, own.opens);
+      return;
+    }
     onSubmit();
     if (isPointerCoarse) popSentControl(formRef.current);
     if (blur) blurPromptEditor(doc.ref.current);
@@ -274,18 +298,10 @@ export function PromptBoxInternal({
     latestSubmit.current();
   }, [latestSubmit, submitRequested]);
 
-  // The editor's features.
-  const typeahead = usePromptTypeahead({
-    editor: doc,
-    scopeKey: composerScopeIdentity(composerView.scope),
-    typeahead: typeaheadConfig,
-    promptActions,
-    hidden: isVoiceActive,
-    reasoning,
-    fastMode,
-    modelShortcuts,
-    locationCommands,
-  });
+  // The editor's features. Typeahead state lives in `<ComposerTypeaheadIsland />`
+  // behind this stable bridge so typing `/` or `@` and arrow keys never re-render PromptBoxInternal.
+  const [typeahead] = useState(createTypeaheadBridge);
+  const composerScopeKey = composerScopeIdentity(composerView.scope);
   const history = usePromptHistory(historyConfig, (draft) => {
     historyConfig?.onSelectEntry(draft);
     requestAnimationFrame(() => {
@@ -319,11 +335,11 @@ export function PromptBoxInternal({
       minHeight,
       promptActions,
       decorations,
-      decorationScopeKey: composerScopeIdentity(composerView.scope),
+      decorationScopeKey: composerScopeKey,
       onPasteFiles: onAttachFiles
         ? (files) => trackUpload(files, onAttachFiles(files))
         : undefined,
-      onFocus: typeaheadConfig.command.onEditorFocus,
+      onFocus: typeahead.onEditorFocus,
       onBlur: typeahead.closeOnBlur,
       onCaretMove: typeahead.sync,
       onEdit: typeahead.trackEdit,
@@ -352,7 +368,6 @@ export function PromptBoxInternal({
             : undefined,
         }),
     });
-  useReportTypeaheadLayout(menuRef, typeahead.isOpen);
   useAppCommandHandler(
     "composer.hardQueue",
     ({ target }) => {
@@ -375,6 +390,35 @@ export function PromptBoxInternal({
     [focusEnd, onAttachFiles, trackUpload],
   );
   const fileDrop = usePromptFileDrop(onAttachFiles ? attachFiles : undefined);
+
+  // Phones: the keyboard cannot paste an image into a web page, so the plus menu reads it.
+  // The error is kept with the draft it was shown for, so the next edit hides it.
+  const draftKey = `${attachments.length}:${value}`;
+  const [pasteImageError, setPasteImageError] = useState<{
+    draftKey: string;
+    text: string;
+  } | null>(null);
+  const pasteImage = async () => {
+    setPasteImageError(null);
+    try {
+      const images = await readClipboardImages();
+      if (images.length > 0) return attachFiles(images);
+      setPasteImageError({
+        draftKey,
+        text: "No image on the clipboard. Copy a screenshot, then tap Paste image.",
+      });
+    } catch {
+      setPasteImageError({
+        draftKey,
+        text: "Cloudroom cannot read the clipboard. Allow clipboard access for this site, then tap Paste image again.",
+      });
+    }
+  };
+  const attachmentError =
+    attachmentConfig.error ??
+    (pasteImageError?.draftKey === draftKey ? pasteImageError.text : null);
+  const canPasteImage =
+    onAttachFiles !== undefined && isPointerCoarse && canReadClipboardImages();
 
   const playVoiceCompletionTransition = voiceAction.playCompletion;
   useImperativeHandle(
@@ -604,30 +648,25 @@ export function PromptBoxInternal({
                 }
                 minHeight={minHeight}
                 layout={editorLayout}
-                resolveMentionLink={typeaheadConfig.mention.resolveLink}
+                resolveMentionLink={resolveTypeaheadMentionLink(typeaheadConfig)}
               />
             </div>
 
-            {typeahead.isOpen ? (
-              <div
-                ref={menuRef}
-                data-promptbox-typeahead-menu=""
-                className={cn(
-                  "absolute -left-px -right-px z-20",
-                  mentionMenuPlacement === "top"
-                    ? "bottom-full mb-2"
-                    : "top-full mt-2",
-                )}
-              >
-                <MentionMenu
-                  state={typeahead.menuState}
-                  selectedIndex={typeahead.selectedIndex}
-                  onApply={typeahead.apply}
-                  onDismiss={isPointerCoarse ? typeahead.dismiss : undefined}
-                  onCommandLoadMore={typeahead.loadMore}
-                />
-              </div>
-            ) : null}
+            <ComposerTypeaheadIsland
+              bridge={typeahead}
+              editor={doc}
+              scopeKey={composerScopeKey}
+              typeahead={typeaheadConfig}
+              promptActions={promptActions}
+              hidden={isVoiceActive}
+              mentionMenuPlacement={mentionMenuPlacement}
+              isPointerCoarse={isPointerCoarse}
+              reasoning={reasoning}
+              fastMode={fastMode}
+              modelShortcuts={modelShortcuts}
+              locationCommands={locationCommands}
+              appCommands={appCommands}
+            />
 
             {isCompact ? null : (
               <div data-promptbox-expanded-only="" inert={coveredByVoice}>
@@ -639,9 +678,9 @@ export function PromptBoxInternal({
                   failures={attachmentConfig.failures ?? []}
                   onDismiss={attachmentConfig.onDismissFailure}
                 />
-                {attachmentConfig.error ? (
+                {attachmentError ? (
                   <div className="mx-3 mb-1 mt-1 text-xs text-destructive">
-                    {attachmentConfig.error}
+                    {attachmentError}
                   </div>
                 ) : null}
               </div>
@@ -662,6 +701,9 @@ export function PromptBoxInternal({
                         onAttachFiles
                           ? () => fileInputRef.current?.click()
                           : undefined
+                      }
+                      onPasteImage={
+                        canPasteImage ? () => void pasteImage() : undefined
                       }
                       onAction={typeahead.insertAction}
                       includePluginContributions={

@@ -92,7 +92,6 @@ describe("SettingsSidebarContent navigation", () => {
       "Appearance",
       "Keyboard",
       "Plugins",
-      "Updates",
     ]);
     expect(
       screen.getByRole("link", { name: "Prompts" }).getAttribute("href"),
@@ -119,14 +118,6 @@ describe("SettingsSidebarContent navigation", () => {
     cleanup();
     renderSidebar({ activeSection: "command-guard" });
     expect(currentRow()).toEqual(["Agents"]);
-    cleanup();
-    renderSidebar({ activeSection: "experiments" });
-    expect(currentRow()).toEqual(["Updates"]);
-  });
-
-  it("files plugins without a group under Plugins", () => {
-    renderSidebar({ activeSection: null, activePluginId: "linear" });
-    expect(currentRow()).toEqual(["Plugins"]);
   });
 
   it("links a row to its first available page", () => {

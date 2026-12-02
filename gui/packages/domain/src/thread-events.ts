@@ -238,6 +238,8 @@ export type OwnershipChangeOperationMetadata = z.infer<
 >;
 
 export const THREAD_CONTEXT_CLEAR_OPERATION = "context_clear";
+/** A sent message edit rewound history into a fresh or forked session. Hidden in the timeline. */
+export const THREAD_EDIT_MESSAGE_OPERATION = "edit_message";
 /** A saved Local model pick supersedes the last provider fallback. */
 export const THREAD_MODEL_SELECTION_OPERATION = "model_selection";
 /** The thread moved to another harness or model (ADR 0211): the next turn starts a fresh native session. Hidden in the timeline. */
@@ -245,6 +247,8 @@ export const THREAD_HARNESS_SWITCH_OPERATION = "harness_switch";
 /** Another account of the same agent continued a turn its plan limit stopped (ADR 20261107-082836). Hidden; the limit row shows it. */
 export const THREAD_ACCOUNT_SWITCH_OPERATION = "account_switch";
 export const THREAD_IMPORT_OPERATION = "import";
+/** Exit plan mode on a Codex thread: only this ends its Plan mode, not a Stop (#3077). Hidden. */
+export const THREAD_PLAN_EXIT_OPERATION = "plan_exit";
 /** Teleport moved the thread from Cloud to this computer. Hidden; its seed tells the next turn what moved (#1818). */
 export const THREAD_TELEPORT_LOCAL_OPERATION = "teleport_local";
 
@@ -304,6 +308,8 @@ export const systemThreadInterruptedEventDataSchema = z.object({
   memory: z
     .object({ usedBytes: z.number(), totalBytes: z.number() })
     .optional(),
+  /** Archiving the thread stopped it, not a Stop (#2880). */
+  archived: z.literal(true).optional(),
 });
 export type SystemThreadInterruptedEventData = z.infer<
   typeof systemThreadInterruptedEventDataSchema
@@ -313,11 +319,20 @@ export type SystemThreadInterruptedEventData = z.infer<
 export const UNDELIVERED_MESSAGE_WARNING =
   "May not have been delivered: the agent stopped before reading it";
 
+export const formatGb = (
+  bytes: number,
+  round: (n: number) => number = Math.round,
+) => `${round((bytes / 2 ** 30) * 10) / 10} GB`;
+
 /** Plain words for a recorded stop, for parent notices and `thread show` (#1159). */
 export function describeThreadInterruption(
   stop: SystemThreadInterruptedEventData,
 ): string {
   if (stop.cause === "host-connection-lost") return "host connection lost";
+  // The whole thread's footprint, so it can't name which process used it (#2659).
+  if (stop.reason === "memory-limit" && stop.memory) {
+    return `memory protection: its processes used ${formatGb(stop.memory.usedBytes, Math.ceil)} of the computer's ${formatGb(stop.memory.totalBytes)}`;
+  }
   return {
     "manual-stop": "stopped by the user or an agent",
     "host-daemon-restarted": "host restarted",

@@ -59,7 +59,7 @@ Settings → Defaults → Remove AI co-authors is on by default. Set
 `room-cli settings general stripAiCoAuthorsEnabled <true|false|on|off>`.
 New Local and Cloud sessions drop agent `Co-authored-by` lines from commits and
 keep human ones, and print one stderr line when they remove something. Cloud
-touches only real repositories (the session's own, `/repos/<name>`, and
+touches only real repositories (the session's own, `/repos/<owner>/<name>`, and
 `/code/<name>` in Personal threads), never test fixtures; Local touches every
 repository. Cloud OpenClaw always strips, even with the setting off.
 It needs Git 2.54 or newer. While it is on, pull requests Claude Code opens end
@@ -194,7 +194,7 @@ This blocks common catastrophic shell commands; it is not a sandbox.
   than five machines.
 
 Machine access: `room-cli settings general machineServerUrl https://cloudroom.example.com`
-sets the server URL reachable by machines. Set `null` to use BB_EXTERNAL_URL.
+sets the server URL reachable by machines. Set `null` to use ROOM_EXTERNAL_URL.
 `room-cli settings general defaultMachineAccess direct` selects direct access;
 `connect` selects bb Cloud; `null` selects the first registered access provider,
 or direct when none is registered. An unpaired provider remains selected and
@@ -221,4 +221,4 @@ Use `room-cli settings ui reset sidebar.hiddenFooterItems` to show everything ag
 
 Disable usage telemetry with `room-cli settings general telemetryEnabled false`
 or Settings → General → Privacy & diagnostics → Share usage data and setup errors. This server-wide preference
-applies immediately and persists across restarts. `CLOUDROOM_TELEMETRY=false`, `BB_TELEMETRY=false`, or `DO_NOT_TRACK=1` overrides it. Details: https://cloudroom.dev/privacy.
+applies immediately and persists across restarts. `CLOUDROOM_TELEMETRY=false`, `ROOM_TELEMETRY=false`, or `DO_NOT_TRACK=1` overrides it. Details: https://cloudroom.dev/privacy.

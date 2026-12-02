@@ -14,6 +14,7 @@ export {
   type FileChangeAction,
 } from "./utils.js";
 export {
+  ANTIGRAVITY_QUOTA_USED_UP,
   MAX_ERROR_TITLE_LENGTH,
   PROVIDER_AUTH_FAILED_TITLE,
 } from "./messages.js";
@@ -59,6 +60,21 @@ export type {
   ThreadEventWithMeta,
 } from "./events.js";
 export {
+  analyzeComputerUseChapter,
+  extractFirstThoughtLine,
+  extractToolSummary,
+  findActiveComputerUseChapterId,
+  isComputerUseHelperNoiseRow,
+  isComputerUseRow,
+  isMacRemoteCommandRow,
+  parseComputerUseRow,
+  type AnalyzeComputerUseChapterOptions,
+  type ComputerUseAction,
+  type ComputerUseChapter,
+  type ComputerUseChapterItem,
+  type ComputerUseGlyph,
+} from "./computer-use.js";
+export {
   buildTimelineViewRows,
   createTimelineViewRowsCache,
 } from "./view.js";
@@ -70,4 +86,5 @@ export type {
   TimelineViewWorkflowWorkRow,
   TimelineViewWorkRow,
   TimelineWorkSummaryChild,
+  TimelineWorkSummaryRow,
 } from "./view.js";

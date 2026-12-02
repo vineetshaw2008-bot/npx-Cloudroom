@@ -39,6 +39,13 @@ export async function noteWake(deps: Deps, thread: string): Promise<void> {
   await checkPreviewsNow(deps);
 }
 
+/** The threads whose sandboxes this app's helper pairs with: Dev's `own-threads`, which its helper rereads each check,
+ *  or null for all of them. */
+export async function helperThreads(deps: Deps): Promise<Set<string> | null> {
+  if (!devBuild(deps)) return null;
+  return new Set((await readFile(join(folder(deps), "own-threads"), "utf8").catch(() => "")).split(/\s+/).filter(Boolean));
+}
+
 /** This Mac's helper device, the one that takes Mac jobs from cloud sandboxes, or null before setup. */
 export async function helperDevice(deps: Deps): Promise<string | null> {
   const config = await readFile(join(folder(deps), "config.json"), "utf8").then(text => JSON.parse(text), () => null);
@@ -114,8 +121,8 @@ const roomCliFolder = () => (process.platform === "win32" && process.env.ROOM_CL
 // The server's own credentials never reach the preview helper (which stays resident on Windows).
 function helperEnv(deps: Deps): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { ...process.env, CLOUDROOM_SERVER_URL: `http://127.0.0.1:${deps.config.serverPort}`, ...roomCliFolder() };
-  delete env.BB_SERVER_HEADERS;
-  delete env.BB_CONNECT_MACHINE_CREDENTIAL;
+  delete env.ROOM_SERVER_HEADERS;
+  delete env.ROOM_CONNECT_MACHINE_CREDENTIAL;
   return env;
 }
 

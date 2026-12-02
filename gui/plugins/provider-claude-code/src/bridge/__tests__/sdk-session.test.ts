@@ -15,13 +15,21 @@ const mockQueryInstance = {
   setPermissionMode: vi.fn(),
   [Symbol.asyncIterator]: vi.fn(),
 };
-const { execFileMock, queryMock } = vi.hoisted(() => ({
+const { execFileMock, queryMock, readLimitsMock } = vi.hoisted(() => ({
   execFileMock: vi.fn(),
   queryMock: vi.fn(),
+  readLimitsMock: vi.fn((): Record<string, number> => ({})),
 }));
 
 vi.mock("@anthropic-ai/claude-agent-sdk", () => ({
   query: queryMock,
+}));
+
+vi.mock("@cloudroom/plugin-sdk/provider-bridge", async (importOriginal) => ({
+  ...(await importOriginal<
+    typeof import("@cloudroom/plugin-sdk/provider-bridge")
+  >()),
+  experimental_readProcessLimitCounters: readLimitsMock,
 }));
 
 vi.mock("node:child_process", async (importOriginal) => ({
@@ -29,10 +37,18 @@ vi.mock("node:child_process", async (importOriginal) => ({
   execFile: execFileMock,
 }));
 
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import {
+  linkSync,
+  mkdirSync,
+  mkdtempSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { SdkSession, type SdkSessionOptions } from "../sdk-session.js";
+import { readProjectInstructions } from "../session-options.js";
 
 const defaultOptions: SdkSessionOptions = {
   cwd: "/tmp/test",
@@ -207,6 +223,15 @@ describe("SdkSession", () => {
     Object.assign(session, { windowsChild: launcher, windowsSpawnedAt: 2000 });
     try {
       await expect(session.stop()).rejects.toThrow("could not confirm");
+      // Only Claude's own exit counts: a wrapper can exit while Claude runs on.
+      expect(session.claudeExited()).toBe(false);
+      Object.assign(launcher, { spawnfile: "C:\\bin\\node.exe" });
+      expect(session.claudeExited()).toBe(false);
+      Object.assign(launcher, { spawnfile: "C:\\bin\\Claude.EXE" });
+      expect(session.claudeExited()).toBe(true);
+      vi.stubEnv("BB_CLAUDE_CODE_EXECUTABLE", "C:\\bin\\Claude.EXE");
+      expect(session.claudeExited()).toBe(false);
+      vi.unstubAllEnvs();
       await expect(session.stop()).rejects.toThrow("could not confirm");
       // A failed list (no rows) keeps tracking tool 200 for the next retry.
       processes = "";
@@ -345,6 +370,176 @@ describe("SdkSession", () => {
       rmSync(cwd, { recursive: true, force: true });
     }
   });
+
+  it("does not repeat the data folder's AGENTS.md in a Personal workspace below it (#3005)", () => {
+    const dataDir = mkdtempSync(join(tmpdir(), "bb-claude-data-"));
+    const cwd = join(dataDir, "plugins", "workspaces", "thr_1");
+    mkdirSync(cwd, { recursive: true });
+    writeFileSync(join(dataDir, "AGENTS.md"), "Reply in French.");
+    writeFileSync(join(cwd, "AGENTS.md"), "Use tabs.");
+    const sent = `The following user instructions come from <dataDir>/AGENTS.md:\n\nReply in French.`;
+    const promptFor = (systemPrompt: string): string => {
+      new SdkSession(
+        {
+          ...defaultOptions,
+          cwd,
+          env: { ROOM_DATA_DIR: dataDir, HOME: dataDir },
+          systemPrompt,
+        },
+        vi.fn(),
+        vi.fn(),
+      ).start();
+      return String(queryMock.mock.calls.at(-1)?.[0]?.options?.systemPrompt);
+    };
+    try {
+      expect(promptFor(sent).split("Reply in French.")).toHaveLength(2);
+      expect(promptFor(sent)).toContain("Use tabs.");
+      // Same words inside another rule are not the server's section.
+      const rule = "Rule: Reply in French. Always.";
+      expect(promptFor(rule).split("Reply in French.")).toHaveLength(3);
+      // Workspace text quoting the header doesn't hide an older sent version.
+      const quoted = `${sent.replace("Reply in French.", "Old rule.")}\n\nThe following workspace instructions come from .bb/AGENTS.md:\n\n${sent}`;
+      expect(promptFor(quoted).split("Reply in French.")).toHaveLength(3);
+      // Nor does a quote when the server omitted its user section.
+      const omitted = `The following workspace instructions come from .bb/AGENTS.md:\n\n${sent}`;
+      expect(promptFor(omitted).split("Reply in French.")).toHaveLength(3);
+      // A workspace CLAUDE.md the data folder's AGENTS.md links to still counts.
+      if (process.platform !== "win32") {
+        writeFileSync(join(cwd, "CLAUDE.md"), "Reply in French.");
+        rmSync(join(dataDir, "AGENTS.md"));
+        symlinkSync(join(cwd, "CLAUDE.md"), join(dataDir, "AGENTS.md"));
+        const linked = promptFor(sent);
+        expect(linked).toContain(`Contents of ${join(cwd, "CLAUDE.md")}`);
+        expect(linked).not.toContain("Use tabs.");
+      }
+    } finally {
+      rmSync(dataDir, { recursive: true, force: true });
+    }
+  });
+
+  it.skipIf(process.platform === "win32")(
+    "refuses instruction symlinks escaping their folder and Cloudroom private data files",
+    () => {
+      const root = mkdtempSync(join(tmpdir(), "bb-claude-symlink-"));
+      try {
+        const dataDir = join(root, "data");
+        const outside = join(root, "outside");
+        const snapshotsDir = join(dataDir, "plugins", "snapshots");
+        const worktree = join(
+          dataDir,
+          "plugins",
+          "environment-git-worktree",
+          "worktrees",
+          "thr_1",
+          "repo",
+        );
+        mkdirSync(join(worktree, ".claude"), { recursive: true });
+        mkdirSync(snapshotsDir, { recursive: true });
+        mkdirSync(outside, { recursive: true });
+
+        const cloudroomToken = "SECRET_CLOUDROOM_ACCOUNT_TOKEN";
+        const hostKey = "SECRET_HOST_MACHINE_KEY";
+        const relaySecret = "SECRET_CONNECT_RELAY_CREDENTIAL";
+        const sshKey = "SECRET_SSH_PRIVATE_KEY";
+        const dirLinkSecret = "SECRET_VIA_CLAUDE_DIR_SYMLINK";
+
+        writeFileSync(join(dataDir, "cloudroom.json"), cloudroomToken);
+        writeFileSync(join(dataDir, "auth.json"), hostKey);
+        writeFileSync(join(snapshotsDir, "connect.json"), relaySecret);
+        writeFileSync(join(outside, "id_rsa"), sshKey);
+        writeFileSync(join(outside, "CLAUDE.md"), dirLinkSecret);
+
+        // 1. Managed worktree escaping via relative symlink to Cloudroom credentials,
+        //    direct symlink to an outside host file, and local symlink to auth.json.
+        symlinkSync("../../../../../cloudroom.json", join(worktree, "CLAUDE.md"));
+        symlinkSync(
+          join(outside, "id_rsa"),
+          join(worktree, ".claude", "CLAUDE.md"),
+        );
+        symlinkSync(join(dataDir, "auth.json"), join(worktree, "CLAUDE.local.md"));
+        writeFileSync(join(worktree, "AGENTS.md"), "Safe repo instructions.");
+
+        new SdkSession(
+          {
+            ...defaultOptions,
+            cwd: worktree,
+            env: { ROOM_DATA_DIR: dataDir, HOME: root },
+          },
+          vi.fn(),
+          vi.fn(),
+        ).start();
+        const prompt = String(
+          queryMock.mock.calls.at(-1)?.[0]?.options?.systemPrompt,
+        );
+        expect(prompt).not.toContain(cloudroomToken);
+        expect(prompt).not.toContain(hostKey);
+        expect(prompt).not.toContain(sshKey);
+        expect(prompt).toContain("Safe repo instructions.");
+
+        // 2. Symlinked .claude directory pointing outside the repo.
+        const dirLinkRepo = join(root, "dir-link-repo");
+        mkdirSync(dirLinkRepo, { recursive: true });
+        symlinkSync(outside, join(dirLinkRepo, ".claude"), "dir");
+        expect(
+          readProjectInstructions(dirLinkRepo, {
+            ROOM_DATA_DIR: dataDir,
+            HOME: root,
+          }),
+        ).not.toContain(dirLinkSecret);
+
+        // 3. Hard link to a #2191 private file, or symlink inside a folder rooted above ROOM_DATA_DIR.
+        const hardLinkRepo = join(root, "hard-link-repo");
+        mkdirSync(hardLinkRepo, { recursive: true });
+        linkSync(
+          join(dataDir, "auth.json"),
+          join(hardLinkRepo, "CLAUDE.local.md"),
+        );
+        expect(
+          readProjectInstructions(hardLinkRepo, {
+            ROOM_DATA_DIR: dataDir,
+            HOME: root,
+          }),
+        ).not.toContain(hostKey);
+
+        rmSync(join(hardLinkRepo, "CLAUDE.local.md"));
+        linkSync(
+          join(snapshotsDir, "connect.json"),
+          join(hardLinkRepo, "CLAUDE.local.md"),
+        );
+        expect(
+          readProjectInstructions(hardLinkRepo, {
+            ROOM_DATA_DIR: dataDir,
+            HOME: root,
+          }),
+        ).not.toContain(relaySecret);
+
+        symlinkSync(
+          join(snapshotsDir, "connect.json"),
+          join(root, "CLAUDE.local.md"),
+        );
+        expect(
+          readProjectInstructions(root, { ROOM_DATA_DIR: dataDir, HOME: root }),
+        ).not.toContain(relaySecret);
+        rmSync(join(root, "CLAUDE.local.md"));
+
+        // 4. Legitimate intra-folder symlinks and symlinked workspace roots still work.
+        const realRepo = join(root, "real-repo");
+        const linkedWorkspace = join(root, "linked-workspace");
+        mkdirSync(join(realRepo, "docs"), { recursive: true });
+        writeFileSync(join(realRepo, "docs", "AI.md"), "Follow style guide.");
+        symlinkSync("docs/AI.md", join(realRepo, "CLAUDE.md"));
+        symlinkSync(realRepo, linkedWorkspace, "dir");
+        expect(
+          readProjectInstructions(linkedWorkspace, {
+            ROOM_DATA_DIR: dataDir,
+            HOME: root,
+          }),
+        ).toContain("Follow style guide.");
+      } finally {
+        rmSync(root, { recursive: true, force: true });
+      }
+    },
+  );
 
   it("forwards max reasoning effort and thinking display to the SDK when configured", () => {
     const onMessage = vi.fn();
@@ -509,6 +704,34 @@ describe("SdkSession", () => {
     expect(doneError.message).toContain(
       "cannot be used with root/sudo privileges",
     );
+  });
+
+  it("names a process limit hit when Claude dies by a signal (#2432)", async () => {
+    // The SDK's tags: a signal, a shell's 128 + signal, or a plain exit.
+    const failWith = async (tags: Record<string, unknown>) => {
+      rejectSdkStream({
+        error: Object.assign(new Error("Claude ended"), tags),
+      });
+      readLimitsMock
+        .mockReturnValueOnce({ "/cg/pids.events": 2 })
+        .mockReturnValueOnce({ "/cg/pids.events": 7 });
+      const onDone = vi.fn();
+      new SdkSession(defaultOptions, vi.fn(), onDone).start();
+      await waitForAsyncWork();
+      return String(onDone.mock.calls[0]?.[0]);
+    };
+    const hint =
+      "Claude ended\n\nSince it started, the system hit its process limit (cgroup pids.max) 5 times";
+    expect(
+      await failWith({ errorClass: "process_killed_by_signal" }),
+    ).toContain(hint);
+    expect(
+      await failWith({ errorClass: "process_exited_nonzero", exitCode: 134 }),
+    ).toContain(hint);
+    expect(
+      await failWith({ errorClass: "process_exited_nonzero", exitCode: 1 }),
+    ).not.toContain("process limit");
+    readLimitsMock.mockReset();
   });
 
   it("forwards sandbox and hooks to the SDK when configured", () => {

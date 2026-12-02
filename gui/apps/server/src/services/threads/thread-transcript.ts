@@ -18,8 +18,12 @@ import {
 import {
   THREAD_HARNESS_SWITCH_OPERATION,
   THREAD_IMPORT_OPERATION,
+  THREAD_TELEPORT_LOCAL_OPERATION,
   promptInputSchema,
+  reasoningLevelSchema,
   type PromptInput,
+  type ReasoningLevel,
+  type Thread,
 } from "@cloudroom/domain";
 import { z } from "zod";
 
@@ -31,7 +35,16 @@ export function threadMessages(
   threadId: string,
   range: { after?: number; before?: number } = {},
 ): ThreadMessage[] {
-  const rows = db
+  return messagesFromRows(threadMessageRows(db, threadId, range));
+}
+
+/** The event rows `threadMessages` reads. */
+export function threadMessageRows(
+  db: DbQueryConnection,
+  threadId: string,
+  range: { after?: number; before?: number; newest?: number } = {},
+): { type: string; data: string }[] {
+  const query = db
     .select({ type: events.type, data: events.data })
     .from(events)
     .where(
@@ -53,9 +66,26 @@ export function threadMessages(
         ),
       ),
     )
-    .orderBy(asc(events.sequence))
-    .all();
-  return messagesFromRows(rows);
+    .orderBy(range.newest ? desc(events.sequence) : asc(events.sequence));
+  return range.newest ? query.limit(range.newest).all().reverse() : query.all();
+}
+
+/** The latest turn's effort in `threadMessageRows`, so a harness switch needs no second read (#2692). */
+export function lastTurnReasoningLevel(
+  rows: readonly { type: string; data: string }[],
+): ReasoningLevel | null {
+  for (let index = rows.length - 1; index >= 0; index--) {
+    const row = rows[index]!;
+    if (row.type !== "client/turn/requested") continue;
+    const data = JSON.parse(row.data) as {
+      execution?: { reasoningLevel?: unknown };
+    };
+    return (
+      reasoningLevelSchema.safeParse(data.execution?.reasoningLevel).data ??
+      null
+    );
+  }
+  return null;
 }
 
 export function messagesFromRows(rows: readonly { type: string; data: string }[]): ThreadMessage[] {
@@ -154,4 +184,46 @@ export function latestOperationSeed(
   return parsed.success && parsed.data.seed.length > 0
     ? { input: parsed.data.seed, requestSequence: row.sequence, ...(parsed.data.carried ? { carried: true as const } : {}) }
     : null;
+}
+
+/** Codex's answer to resuming a session it never saved, or whose file is gone (#335). */
+export const MISSING_SESSION_ERROR = /\bno rollout found for thread id\b/i;
+
+/**
+ * Whether a native session may hold history this transcript lacks (tool output, reasoning): it ran a turn, which is
+ * when Codex saves it, or the thread came from a fork, a native import, a native edit fork or a Teleport.
+ */
+export function sessionMayHoldHistory(
+  db: DbQueryConnection,
+  thread: Pick<Thread, "id" | "originKind">,
+  providerThreadId: string,
+): boolean {
+  if (thread.originKind === "fork") return true;
+  const row = db
+    .select({ sequence: events.sequence })
+    .from(events)
+    .where(
+      and(
+        eq(events.threadId, thread.id),
+        // Both types up front, so SQLite seeks events_thread_type_sequence_idx instead of reading the whole thread.
+        inArray(events.type, ["turn/started", "system/operation"]),
+        or(
+          and(
+            eq(events.type, "turn/started"),
+            eq(events.providerThreadId, providerThreadId),
+          ),
+          and(
+            eq(events.type, "system/operation"),
+            or(
+              sql`json_extract(${events.data}, '$.operation') = ${THREAD_TELEPORT_LOCAL_OPERATION}`,
+              sql`json_extract(${events.data}, '$.metadata.sourceProviderThreadId') IS NOT NULL`,
+              sql`json_extract(${events.data}, '$.metadata.replacementProviderThreadId') IS NOT NULL`,
+            ),
+          ),
+        ),
+      ),
+    )
+    .limit(1)
+    .get();
+  return row !== undefined;
 }

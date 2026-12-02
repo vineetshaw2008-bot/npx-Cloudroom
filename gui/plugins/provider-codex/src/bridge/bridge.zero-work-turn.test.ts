@@ -6,8 +6,8 @@ import type { ThreadEvent } from "@cloudroom/domain";
 import {
   experimental_assembleCapturedThreadEvents as assembleCapturedThreadEvents,
   experimental_createBridgeJsonRpcTestHarness as createBridgeJsonRpcTestHarness,
-} from "@get-bb/plugin-sdk/provider-bridge/testing";
-import type { BridgeJsonRpcTestHarness } from "@get-bb/plugin-sdk/provider-bridge/testing";
+} from "@cloudroom/plugin-sdk/provider-bridge/testing";
+import type { BridgeJsonRpcTestHarness } from "@cloudroom/plugin-sdk/provider-bridge/testing";
 
 import { handleLine } from "./bridge.js";
 import {
@@ -107,6 +107,30 @@ it("settles a prompt the app-server accepts without any turn activity", async ()
       scope: { kind: "turn", turnId },
     }),
   ]);
+}, 30_000);
+
+it("shows a /review on one turn, though Codex announces it under another turn ID", async () => {
+  const providerThreadId = await startSession();
+  harness.sendRequest(2, "turn/start", {
+    threadId: THREAD_ID,
+    providerThreadId,
+    input: [{ type: "text", text: "/review README only", mentions: [] }],
+    clientRequestId: "creq_review2345",
+    options: { ...FULL_ACCESS_SESSION_OPTIONS },
+  });
+  await harness.waitForResponse(2);
+
+  const events = await waitForEvents((all) =>
+    all.some((event) => event.type === "turn/completed"),
+  );
+  const turnIds = new Set(
+    events.flatMap((event) => (event.scope.kind === "turn" ? [event.scope.turnId] : [])),
+  );
+  expect(turnIds.size).toBe(1);
+  const texts = events.flatMap((event) =>
+    event.type === "item/completed" && event.item.type === "agentMessage" ? [event.item.text] : [],
+  );
+  expect(texts).toEqual(["Looks fine."]);
 }, 30_000);
 
 it("preserves the native checkpoint when thread/stop interrupts a turn", async () => {

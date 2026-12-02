@@ -1,15 +1,27 @@
+import { mkdirSync, writeFileSync } from "node:fs";
 import { mkdtemp, readdir, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   createConnection,
+  eventIdTime,
+  events,
   migrate,
   getAppSettings,
+  projects,
   setAppSettings,
+  threads,
 } from "@cloudroom/db";
 import { defaultAppSettings } from "@cloudroom/domain";
-import { seedEvent, seedThreadFixture } from "../helpers/seed.js";
-import { withTestHarness } from "../helpers/test-app.js";
+import { HOST_DAEMON_EXIT_FILE } from "@cloudroom/config/child-process-exit";
+import { HOST_DAEMON_PROTOCOL_VERSION } from "@cloudroom/host-daemon-contract";
+import { internalAuthHeaders } from "../helpers/commands.js";
+import {
+  seedEvent,
+  seedThreadFixture,
+  seedThreadRuntimeState,
+} from "../helpers/seed.js";
+import { createTestDb, withTestHarness } from "../helpers/test-app.js";
 import { DEFAULTS } from "@cloudroom/config/defaults";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
@@ -22,6 +34,8 @@ import {
   runWithTelemetryAppSurface,
 } from "../../src/services/system/telemetry.js";
 import { createProviderRegistryService } from "../../src/services/providers/provider-registry.js";
+import { localTokenUse } from "../../src/services/system/token-telemetry.js";
+import { eq } from "drizzle-orm";
 
 function createTestLogger() {
   return {
@@ -183,6 +197,109 @@ describe("telemetry service", () => {
       }
     });
   });
+
+  // The same daemon reconnecting ends nothing. A new one ends the turn, and says how the old one died only from a
+  // note bb-app wrote after the old one's last session opened (#2742).
+  it.each([
+    { label: "its own", stale: false },
+    { label: "an older daemon's", stale: true },
+  ])(
+    "adds how the host daemon died to a host-disconnect failure only from $label exit note",
+    async ({ stale }) => {
+      await withTestHarness(
+        { seedFirstPartyProviders: false },
+        async (harness) => {
+          const { environment, host, session, thread } = seedThreadFixture(
+            harness,
+            { thread: { status: "active" } },
+          );
+          seedThreadRuntimeState(harness.deps, {
+            environmentId: environment.id,
+            providerThreadId: "provider-1",
+            threadId: thread.id,
+          });
+          const telemetry = await createTelemetryService({
+            appSurface: "desktop",
+            appVersion: "1.2.3",
+            dataDir,
+            enabled: true,
+            telemetryEnabled: true,
+            logger: harness.deps.logger,
+          });
+          const stop = installAuthFailureTelemetry({
+            db: harness.db,
+            logger: harness.deps.logger,
+            telemetry,
+          });
+          const openSession = (
+            instanceId: string,
+            activeThreads: { threadId: string }[],
+          ) =>
+            harness.app.request("/internal/session/open", {
+              method: "POST",
+              headers: internalAuthHeaders(harness, { hostId: host.id }),
+              body: JSON.stringify({
+                hostId: host.id,
+                instanceId,
+                hostName: host.name,
+                hasMachineCredential: false,
+                platform: "darwin",
+                dataDir: "/tmp/host-daemon-exit",
+                localApiPort: null,
+                protocolVersion: HOST_DAEMON_PROTOCOL_VERSION,
+                activeThreads,
+              }),
+            });
+          try {
+            expect(
+              (await openSession(session.instanceId, [{ threadId: thread.id }]))
+                .status,
+            ).toBe(201);
+            mkdirSync(join(harness.deps.config.dataDir, "logs"), {
+              recursive: true,
+            });
+            const exit = {
+              hostId: host.id,
+              exitedAt: stale ? session.createdAt - 1 : Date.now(),
+              code: null,
+              signal: "SIGKILL",
+              reason: null,
+              uptimeS: 600,
+              freeMb: 120,
+              totalMb: 16_384,
+            };
+            writeFileSync(
+              join(harness.deps.config.dataDir, "logs", HOST_DAEMON_EXIT_FILE),
+              JSON.stringify(exit),
+            );
+            expect((await openSession("instance-restarted", [])).status).toBe(
+              201,
+            );
+            await new Promise<void>((resolve) => setImmediate(resolve));
+            const [batch] = await batches(telemetry);
+            expect(batch?.events).toHaveLength(1);
+            const properties = batch?.events[0]?.properties;
+            expect(properties).toMatchObject({
+              error_category: "host-disconnected",
+            });
+            expect(properties?.daemon_exit_signal).toBe(
+              stale ? undefined : "SIGKILL",
+            );
+            if (!stale)
+              expect(properties).toMatchObject({
+                daemon_exit_code: null,
+                daemon_exit_reason: null,
+                daemon_uptime_s: 600,
+                free_mem_mb: 120,
+                total_mem_mb: 16_384,
+              });
+          } finally {
+            stop();
+          }
+        },
+      );
+    },
+  );
 
   it.each([
     {
@@ -432,6 +549,25 @@ describe("telemetry service", () => {
         name: "first_response",
         properties: { execution: "local", is_child_thread: false, message_source: "thread_send", ms: 100, provider: "pi", sandbox_woke: null, model: "openrouter/anthropic/claude-opus-5-5[1m]" },
       });
+      // Cloudroom Agent's built-in model stays named (#2841); other names under its prefix don't.
+      for (const model of [
+        "cloudroom/cloudroom-agent",
+        "Cloudroom Agent",
+        "cloudroom/secret-model",
+      ]) {
+        telemetry.capture({
+          name: "first_response",
+          properties: {
+            execution: "local",
+            is_child_thread: false,
+            message_source: "thread_send",
+            ms: 100,
+            provider: "cloudroom-agent",
+            sandbox_woke: null,
+            model,
+          },
+        });
+      }
 
       const [batch] = await batches(telemetry);
       expect(batch!.events.map((event) => ({
@@ -451,9 +587,54 @@ describe("telemetry service", () => {
         { name: "first_response", provider: "pi", model: "custom", from: undefined, to: undefined },
         { name: "token_usage", provider: "claude-code", model: "Opus 5.5", from: undefined, to: undefined },
         { name: "first_response", provider: "pi", model: "openrouter/anthropic/claude-opus-5-5[1m]", from: undefined, to: undefined },
+        {
+          name: "first_response",
+          provider: "cloudroom-agent",
+          model: "cloudroom/cloudroom-agent",
+          from: undefined,
+          to: undefined,
+        },
+        {
+          name: "first_response",
+          provider: "cloudroom-agent",
+          model: "Cloudroom Agent",
+          from: undefined,
+          to: undefined,
+        },
+        {
+          name: "first_response",
+          provider: "cloudroom-agent",
+          model: "custom",
+          from: undefined,
+          to: undefined,
+        },
       ]);
     } finally {
       db.$client.close();
     }
   });
+});
+
+// Hourly token counts (#3252): only threads with token events written since the last send are read; the rest keep
+// their saved state, and their use counts once they write again.
+it("reads only Local threads with token events written since the last send", () => {
+  const db = createTestDb(), hour = 3_600_000, now = Date.UTC(2026, 11, 1, 12);
+  db.insert(projects).values({ id: "proj_1", name: "p", createdAt: 1, updatedAt: 1 } as never).run();
+  for (const id of ["thr_idle", "thr_busy", "thr_gone"])
+    db.insert(threads).values({ id, projectId: "proj_1", providerId: "claude-code", status: "idle", latestAttentionAt: 1, createdAt: 1, updatedAt: 1 } as never).run();
+  // The event ID carries when the row was written; `at` is the event's own time.
+  const reading = (threadId: string, sequence: number, at: number, outputTokens: number, written = at) => db.insert(events).values({ id: `${eventIdTime(written)}${threadId}${sequence}`,
+    threadId, scopeKind: "thread", sequence, type: "thread/tokenUsage/updated", data: JSON.stringify({ tokenUsage: { total: { inputTokens: 0, outputTokens } } }), createdAt: at } as never).run();
+  const output = (use: { output: number }[]) => use.reduce((sum, row) => sum + row.output, 0);
+  for (const id of ["thr_idle", "thr_busy", "thr_gone"]) reading(id, 1, now - 3 * hour, 100);
+  const first = localTokenUse(db, null, now);
+  expect(output(first.use)).toBe(300);
+  reading("thr_busy", 2, now + 10_000, 150, now - 30 * 60_000); // written after the send by a clock 30 minutes behind
+  reading("thr_idle", 2, now + 10_000, 130, now - 2 * hour); // too early for the hourly read to find
+  db.update(threads).set({ deletedAt: now }).where(eq(threads.id, "thr_gone")).run();
+  const second = localTokenUse(db, first.state, now + hour);
+  expect(output(second.use)).toBe(50);
+  expect(second.state.threads).toEqual({ thr_idle: first.state.threads.thr_idle, thr_busy: expect.objectContaining({ seq: 2 }) });
+  reading("thr_idle", 3, now + hour + 10_000, 160);
+  expect(output(localTokenUse(db, second.state, now + 2 * hour).use)).toBe(60);
 });

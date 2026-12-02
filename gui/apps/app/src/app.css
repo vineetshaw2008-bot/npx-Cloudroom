@@ -39,12 +39,12 @@
     --secondary-panel-width-mobile: min(76vw, 320px);
   }
 
-  html.bb-app-shell-root {
+  html.room-app-shell-root {
     height: var(--room-shell-height);
   }
 
-  body.bb-app-shell,
-  body.bb-app-shell #root {
+  body.room-app-shell,
+  body.room-app-shell #root {
     height: 100%;
   }
 
@@ -58,8 +58,8 @@
     --room-shell-height: 100svh;
   }
 
-  html.bb-app-shell-root,
-  body.bb-app-shell {
+  html.room-app-shell-root,
+  body.room-app-shell {
     overflow: hidden;
     /*
      * Suppress vertical rubber-banding without blocking the native horizontal
@@ -663,7 +663,7 @@
    * toast in the stack.
    */
   :where(
-    [data-sonner-toast].bb-app-toast[data-expanded="false"][data-front="false"]
+    [data-sonner-toast].room-app-toast[data-expanded="false"][data-front="false"]
   ) {
     overflow: hidden;
     border-radius: var(--radius-md);
@@ -869,32 +869,7 @@
 
 /* Briefly highlight a conversation message that a thread-search result
  * deep-links to, then fade back to transparent. */
-/* A ```draft field: a blinking caret after the last letter says "you can type here". The real caret takes over on focus. */
-.draft-caret:not(:focus)::after {
-  content: "";
-  display: inline-block;
-  width: 1.5px;
-  height: 1.2em;
-  margin-left: 1px;
-  vertical-align: -0.22em;
-  background: var(--foreground);
-  pointer-events: none;
-  animation: draft-caret-blink 1.06s step-end infinite;
-}
-
-@keyframes draft-caret-blink {
-  50% {
-    opacity: 0;
-  }
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .draft-caret:not(:focus)::after {
-    animation: none;
-  }
-}
-
-@keyframes bb-search-flash {
+@keyframes room-search-flash {
   from {
     background-color: color-mix(in oklch, var(--ring) 22%, transparent);
   }
@@ -908,19 +883,23 @@
     .animate-pulse,
     .motion-safe\:animate-pulse,
     .animate-indeterminate-progress,
-    .bb-teleport-up,
-    .bb-teleport-down,
-    .bb-hero-chip,
+    .room-teleport-up,
+    .room-teleport-down,
+    .room-hero-chip,
     .prompt-ultracode-highlight,
-    [data-scan-wave]
+    [data-scan-wave],
+    .loop-orbit-comet,
+    .loop-orbit-tick
   ),
-[data-window-blurred] :is(.prompt-ultracode-highlight, .bb-beam)::before,
-[data-window-blurred] :is(.prompt-ultracode-highlight, .bb-beam)::after {
+[data-window-blurred] :is(.prompt-ultracode-highlight, .room-beam)::before,
+[data-window-blurred] :is(.prompt-ultracode-highlight, .room-beam)::after {
   animation-play-state: paused !important;
   will-change: auto;
 }
 
-/* A frozen spinner or shimmer looks like a hung agent, and an unfocused window is often
+/* Opt-in unfocused throttling (ADR 20261128-224732): main.tsx only sets
+   [data-window-blurred] when the user enables slow background animations.
+   A frozen spinner or shimmer looks like a hung agent, and an unfocused window is often
    still in plain view on a second monitor (#832). Keep them moving at about 4 frames a
    second: same cycle, fewer steps, so they don't jump when focus changes. */
 [data-window-blurred] .animate-spin {
@@ -932,23 +911,27 @@
 [data-window-blurred] .animate-shine-icon {
   animation-timing-function: steps(10) !important;
 }
+/* 10 steps divide every strip's frame count (60, 80, 100), so each step lands on a whole frame. */
+[data-window-blurred] .harness-spinner {
+  animation-timing-function: steps(10) !important;
+}
 [data-window-blurred] .working-grid i::after,
 [data-window-blurred] .subagent-grid i::after {
   animation-timing-function: steps(2) !important;
 }
 
-.bb-search-flash {
+.room-search-flash {
   border-radius: var(--radius-lg, 0.5rem);
-  animation: bb-search-flash 1.6s ease-out;
+  animation: room-search-flash 1.6s ease-out;
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .bb-search-flash {
+  .room-search-flash {
     animation: none;
   }
 }
 
-@keyframes bb-teleport-up {
+@keyframes room-teleport-up {
   0% {
     transform: translateY(90%) scale(0.7);
     opacity: 0;
@@ -964,18 +947,70 @@
   }
 }
 
-.bb-teleport-up {
-  animation: bb-teleport-up 1.2s ease-in-out infinite;
+.room-teleport-up {
+  animation: room-teleport-up 1.2s ease-in-out infinite;
 }
 
-.bb-teleport-down {
-  animation: bb-teleport-up 1.2s ease-in-out infinite reverse;
+.room-teleport-down {
+  animation: room-teleport-up 1.2s ease-in-out infinite reverse;
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .bb-teleport-up,
-  .bb-teleport-down {
+  .room-teleport-up,
+  .room-teleport-down {
     animation: none;
+  }
+}
+
+/* Loops orbit header: a comet circles the rings every 6s and each tick lights up
+ * as it passes. `--loop-orbit-at` is the tick's place in the lap, 0 to 1. */
+@keyframes loop-orbit-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes loop-orbit-hit {
+  0% {
+    stroke: var(--loop-orbit-lit-stroke);
+    stroke-opacity: var(--loop-orbit-lit);
+    stroke-width: 8.5;
+  }
+  28%,
+  100% {
+    stroke: var(--loop-orbit-rest-stroke);
+    stroke-opacity: var(--loop-orbit-rest);
+    stroke-width: 6;
+  }
+}
+
+/* A tick whose run just finished pops in this colour. */
+.loop-orbit {
+  --loop-orbit-pop: var(--foreground);
+}
+
+.dark .loop-orbit {
+  --loop-orbit-pop: #fff;
+}
+
+.loop-orbit-tail {
+  display: none;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .loop-orbit-comet {
+    animation: loop-orbit-spin 6s linear infinite;
+  }
+  .loop-orbit-tail {
+    display: inline;
+  }
+  .loop-orbit-tick {
+    animation: loop-orbit-hit 6s linear infinite;
+    animation-delay: calc((var(--loop-orbit-at) - 1) * 6s);
+  }
+  /* Scrolled out of view: everything stops together, so the sweep stays in step. */
+  .loop-orbit[data-offscreen] :is(.loop-orbit-comet, .loop-orbit-tick) {
+    animation-play-state: paused;
   }
 }
 
@@ -984,7 +1019,7 @@
  * composer sitting in the middle of it. Duration and delay are per-chip custom
  * properties so each chip drifts out of phase with its neighbours from one
  * shared rule. */
-@keyframes bb-hero-drift {
+@keyframes room-hero-drift {
   0%,
   100% {
     transform: translate3d(0, 0, 0);
@@ -994,8 +1029,8 @@
   }
 }
 
-.bb-hero-chip {
-  animation: bb-hero-drift var(--room-hero-drift-duration, 6s) ease-in-out
+.room-hero-chip {
+  animation: room-hero-drift var(--room-hero-drift-duration, 6s) ease-in-out
     infinite;
   animation-delay: var(--room-hero-drift-delay, 0s);
 }
@@ -1003,7 +1038,7 @@
 /* Autoplay progress for the active slide segment. The element is keyed by slide
  * in React, so a slide change remounts it and restarts the animation from zero
  * rather than needing an imperative reset. */
-@keyframes bb-hero-progress {
+@keyframes room-hero-progress {
   from {
     transform: scaleX(0);
   }
@@ -1012,23 +1047,23 @@
   }
 }
 
-.bb-hero-progress-fill {
+.room-hero-progress-fill {
   transform-origin: left center;
-  animation: bb-hero-progress var(--room-hero-slide-duration, 5s) linear forwards;
+  animation: room-hero-progress var(--room-hero-slide-duration, 5s) linear forwards;
 }
 
-.bb-hero-progress-fill[data-paused="true"] {
+.room-hero-progress-fill[data-paused="true"] {
   animation-play-state: paused;
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .bb-hero-chip {
+  .room-hero-chip {
     animation: none;
   }
 
   /* No autoplay under reduced motion, so the segment shows a resting full
    * state instead of an animation frozen at zero width. */
-  .bb-hero-progress-fill {
+  .room-hero-progress-fill {
     animation: none;
     transform: scaleX(1);
   }
@@ -1123,7 +1158,7 @@
   inherits: false;
 }
 
-@keyframes bb-beam {
+@keyframes room-beam {
   0% {
     --room-beam-angle: 0deg;
     opacity: 0;
@@ -1139,13 +1174,13 @@
   }
 }
 
-.bb-beam {
+.room-beam {
   position: relative;
   isolation: isolate;
 }
 
-.bb-beam::before,
-.bb-beam::after {
+.room-beam::before,
+.room-beam::after {
   content: "";
   position: absolute;
   inset: -4px;
@@ -1159,11 +1194,11 @@
   mask-composite: exclude;
 }
 
-.bb-beam::before {
+.room-beam::before {
   background: color-mix(in oklch, var(--primary) 18%, transparent);
 }
 
-.bb-beam::after {
+.room-beam::after {
   background: conic-gradient(
     from var(--room-beam-angle),
     transparent 0deg 250deg,
@@ -1171,11 +1206,11 @@
     #fff 352deg,
     transparent 360deg
   );
-  animation: bb-beam 5s ease-in-out infinite;
+  animation: room-beam 5s ease-in-out infinite;
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .bb-beam::after {
+  .room-beam::after {
     animation: none;
     opacity: 0;
   }

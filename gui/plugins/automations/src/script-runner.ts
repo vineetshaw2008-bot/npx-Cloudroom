@@ -1,6 +1,6 @@
 import { execFile, spawn, type ChildProcess } from "node:child_process";
-import { constants } from "node:fs";
-import { delimiter, dirname, isAbsolute, join } from "node:path";
+import { constants, statSync } from "node:fs";
+import { delimiter, dirname, isAbsolute, join, win32 } from "node:path";
 import { promisify } from "node:util";
 import { access, mkdir, rm, stat } from "node:fs/promises";
 import {
@@ -48,7 +48,7 @@ export function roomBinaryCandidates(env: NodeJS.ProcessEnv): string[] {
   if (fromCli !== undefined && fromCli.length > 0) {
     pushIfAbsolute(fromCli);
   }
-  const fromCliDir = env.BB_CLI_DIR?.trim();
+  const fromCliDir = env.ROOM_CLI_DIR?.trim();
   if (fromCliDir !== undefined && fromCliDir.length > 0) {
     pushIfAbsolute(join(fromCliDir, "room-cli"));
   }
@@ -103,6 +103,54 @@ export function scriptPathEnv(
   return basePath.length > 0 ? `${roomDir}${delimiter}${basePath}` : roomDir;
 }
 
+/** A loop PATH folder, unquoted, if absolute. On Windows only `C:\…`, `C:/…` or `\\server\share\…`: `\tools` and `C:tools` depend on the drive or folder. */
+export function absoluteLoopFolder(
+  folder: string,
+  platform: NodeJS.Platform = process.platform,
+): string | null {
+  const unquoted = folder.trim().replace(/^"(.*)"$/u, "$1");
+  const directory = platform === "win32" ? win32.normalize(unquoted) : unquoted;
+  const absolute =
+    platform === "win32"
+      ? /^(?:[A-Za-z]:\\|\\\\(?![.?]\\)[^\\]+\\[^\\]+)/u.test(directory)
+      : isAbsolute(directory);
+  return absolute ? directory : null;
+}
+
+/** On Windows, the first bash.exe, or python3.exe / python.exe (a venv has only python.exe), in the loop's own PATH folders. Skips Windows' own folders (WSL's bash.exe) and the Store's WindowsApps aliases. */
+export function loopWindowsInterpreter(
+  interpreter: string,
+  loopPath: string | undefined,
+  isFile = (path: string) => statSync(path).isFile(),
+  systemRoot = process.env.SystemRoot ?? process.env.WINDIR ?? "C:\\Windows",
+): string | null {
+  const windowsDir = `${win32.normalize(systemRoot).replace(/\\+$/u, "").toLowerCase()}\\`;
+  const names =
+    interpreter === "bash"
+      ? ["bash.exe"]
+      : interpreter === "python3"
+        ? ["python3.exe", "python.exe"]
+        : [];
+  for (const folder of (loopPath ?? "").split(";")) {
+    const directory = absoluteLoopFolder(folder, "win32");
+    if (directory === null) continue;
+    const lower = `${directory.replace(/\\+$/u, "").toLowerCase()}\\`;
+    if (
+      lower.startsWith(windowsDir) ||
+      lower.endsWith("\\microsoft\\windowsapps\\")
+    ) {
+      continue;
+    }
+    for (const name of names) {
+      const candidate = win32.join(directory, name);
+      try {
+        if (isFile(candidate)) return candidate;
+      } catch {}
+    }
+  }
+  return null;
+}
+
 export function isWakeAgentSuppressed(output: string): boolean {
   const lines = output
     .split(/\r?\n/u)
@@ -126,9 +174,62 @@ export function isWakeAgentSuppressed(output: string): boolean {
 export interface ScriptRunResult {
   exitCode: number | null;
   output: string;
+  stderr?: string;
   timedOut: boolean;
   /** A room-cli in the script got no answer from Cloudroom (#2656). */
   unavailable?: boolean;
+}
+
+const ANSI_ESCAPE =
+  /\x1b(?:\[[0-9;?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\))/gu;
+const DECORATION_LINE = /^[~^=\-_*│|]+$/u;
+const NODE_VERSION_LINE = /^Node\.js v\d+\.\d+/u;
+const STACK_FRAME_LINE = /^\s+at\s+/u;
+const ERROR_PROP_LINE = /^\s+[A-Za-z_]\w*:/u;
+const ERROR_LINE_MAX = 200;
+const NOISE_LINES = new Set([
+  "[output truncated]",
+  ROOM_NOT_INJECTED_WARNING,
+]);
+
+function lastMeaningfulLine(raw: string | undefined): string | null {
+  if (!raw) return null;
+  const lines = raw
+    .replace(ANSI_ESCAPE, "")
+    .split(/\r?\n/u)
+    .filter((line) => {
+      const trimmed = line.trim();
+      return (
+        trimmed.length > 0 &&
+        !NOISE_LINES.has(trimmed) &&
+        !DECORATION_LINE.test(trimmed)
+      );
+    });
+  if (lines.length === 0) return null;
+  let end = lines.length - 1;
+  while (end > 0 && NODE_VERSION_LINE.test(lines[end]!.trim())) end -= 1;
+  // Node.js prints trailing `{ errno, code, ... }` error properties after stack frames.
+  if (end > 0 && lines[end]!.trim() === "}") {
+    let probe = end - 1;
+    while (probe > 0 && ERROR_PROP_LINE.test(lines[probe]!)) probe -= 1;
+    if (STACK_FRAME_LINE.test(lines[probe]!)) end = probe;
+  }
+  const beforeFrames = end;
+  while (end > 0 && STACK_FRAME_LINE.test(lines[end]!)) end -= 1;
+  if (end === 0 && STACK_FRAME_LINE.test(lines[0]!)) end = beforeFrames;
+  const text = lines[end]!.replace(/\s+/gu, " ").trim();
+  if (!text) return null;
+  return text.length > ERROR_LINE_MAX
+    ? `${text.slice(0, ERROR_LINE_MAX - 1)}…`
+    : text;
+}
+
+/** Last meaningful error line from a failed script: prefers stderr, falls back to combined output. */
+export function scriptErrorLine(
+  stderr: string | undefined,
+  fallbackOutput?: string,
+): string | null {
+  return lastMeaningfulLine(stderr) ?? lastMeaningfulLine(fallbackOutput);
 }
 
 interface ScriptRunOutcome {
@@ -153,11 +254,15 @@ export function mapScriptResultToRun(
     };
   }
   if (result.exitCode !== 0) {
+    const detail = scriptErrorLine(result.stderr, result.output);
+    const error = detail
+      ? `${unavailable}${detail}${result.exitCode !== null ? ` (exit ${result.exitCode})` : ""}`
+      : `${unavailable}Script exited with code ${result.exitCode}`;
     return {
       status: "failed",
       output: result.output.length > 0 ? result.output : null,
       exitCode: result.exitCode,
-      error: `${unavailable}Script exited with code ${result.exitCode}`,
+      error,
       skipReason: null,
     };
   }
@@ -313,11 +418,12 @@ function executeWithProcessGroup(args: {
         signalProcessGroup(child, "SIGKILL");
       }
       const suffix = outputLimitExceeded ? "\n[output truncated]\n" : "";
+      const stdout = Buffer.concat(stdoutChunks).toString("utf8");
+      const stderr = Buffer.concat(stderrChunks).toString("utf8");
       resolve({
         exitCode: timedOut ? null : outputLimitExceeded ? 1 : code,
-        output: `${Buffer.concat(stdoutChunks).toString("utf8")}${Buffer.concat(
-          stderrChunks,
-        ).toString("utf8")}${suffix}`,
+        output: `${stdout}${stderr}${suffix}`,
+        stderr,
         timedOut,
       });
     });
@@ -361,18 +467,34 @@ export async function executeStoredScript(args: {
   const interpreter =
     args.interpreter ?? resolveDefaultInterpreter(args.scriptFile);
   const roomPath = await resolveRoomBinary();
+  // The app's own NODE_ENV is not the loop's: npm would skip dev dependencies under production (#2945).
+  const { NODE_ENV: _appNodeEnv, ...appEnv } = process.env;
   const warning = roomPath === null ? `${ROOM_NOT_INJECTED_WARNING}\n` : "";
   const unavailableDir = join(args.pluginDataDir, "unavailable");
   const unavailableFile = join(unavailableDir, args.runId);
   await mkdir(unavailableDir, { recursive: true });
+  // The loop's own absolute PATH folders (any case on Windows) go first; the app's stay after them, so nothing it found goes missing.
+  const loopPath = Object.entries(args.env ?? {})
+    .find(([key]) =>
+      process.platform === "win32"
+        ? key.toUpperCase() === "PATH"
+        : key === "PATH",
+    )?.[1]
+    ?.split(delimiter)
+    .map((folder) => absoluteLoopFolder(folder))
+    .filter((folder) => folder !== null)
+    .join(delimiter);
   const scriptEnv: NodeJS.ProcessEnv = {
-    ...process.env,
+    ...appEnv,
     ...(args.env ?? {}),
-    PATH: scriptPathEnv(roomPath, process.env.PATH),
+    // room-cli's folder stays ahead of the app's PATH; an older room-cli in the loop's folders re-execs ROOM_CLI.
+    PATH: [loopPath, scriptPathEnv(roomPath, process.env.PATH)]
+      .filter(Boolean)
+      .join(delimiter),
     ROOM_SERVER_URL: args.serverUrl,
     ROOM_PROJECT_ID: args.projectId,
-    BB_AUTOMATION_ID: args.automationId,
-    BB_AUTOMATION_RUN_ID: args.runId,
+    ROOM_AUTOMATION_ID: args.automationId,
+    ROOM_AUTOMATION_RUN_ID: args.runId,
     ROOM_LOOP_UNAVAILABLE_FILE: unavailableFile,
   };
   if (roomPath !== null) {
@@ -380,12 +502,38 @@ export async function executeStoredScript(args: {
   }
   const cwd = scriptsRoot(args.pluginDataDir);
   await mkdir(cwd, { recursive: true });
+  let shellWarning = "";
+  const loopCommand =
+    process.platform === "win32"
+      ? loopWindowsInterpreter(interpreter, loopPath)
+      : null;
   const windowsShell =
     process.platform !== "win32"
       ? null
-      : interpreter === "bash"
-        ? await gitShell(scriptEnv).catch(() => null)
-        : { command: interpreter, env: normalizeWindowsEnv(scriptEnv) };
+      : loopCommand !== null
+        ? { command: loopCommand, env: normalizeWindowsEnv(scriptEnv) }
+        : interpreter === "bash"
+          ? // Find Git with the app's PATH, as before; run it with the loop's PATH after Git's folder.
+            await gitShell({
+              ...scriptEnv,
+              PATH: scriptPathEnv(roomPath, process.env.PATH),
+            }).then(
+              ({ command }) => ({
+                command,
+                env: normalizeWindowsEnv({
+                  ...scriptEnv,
+                  PATH: `${win32.dirname(command)};${scriptEnv.PATH}`,
+                }),
+              }),
+              (error: Error) => {
+                shellWarning = `[Cloudroom] warning: ${error.message} Trying \`bash\` from PATH.\n`;
+                return {
+                  command: interpreter,
+                  env: normalizeWindowsEnv(scriptEnv),
+                };
+              },
+            )
+          : { command: interpreter, env: normalizeWindowsEnv(scriptEnv) };
   const result = await executeWithProcessGroup({
     command: windowsShell?.command ?? interpreter,
     scriptPath,
@@ -397,5 +545,9 @@ export async function executeStoredScript(args: {
     () => true,
     () => false,
   );
-  return { ...result, output: `${warning}${result.output}`, unavailable };
+  return {
+    ...result,
+    output: `${warning}${result.exitCode === 0 ? "" : shellWarning}${result.output}`,
+    unavailable,
+  };
 }

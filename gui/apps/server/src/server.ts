@@ -36,7 +36,11 @@ import {
 } from "./services/plugins/plugin-service.js";
 import { roomCompatAppVersion } from "./services/plugins/sdk-compat.js";
 import { setPluginAgentContributions } from "./services/plugins/plugin-agent-contributions.js";
-import { setPluginThreadEventEmitter } from "./services/plugins/plugin-thread-events.js";
+import {
+  setPluginThreadEventEmitter,
+  setThreadIdleListener,
+} from "./services/plugins/plugin-thread-events.js";
+import { scheduleAutoUpdateShare } from "./services/cloudroom/shares.js";
 import { setPluginHookProvider } from "./services/plugins/plugin-hook-registry.js";
 import {
   setEnvironmentProviderRecheckHandler,
@@ -57,6 +61,9 @@ import { registerInternalInteractiveRequestRoutes } from "./internal/interactive
 import { registerInternalThreadMemoryLimitRoutes } from "./internal/thread-memory-limit.js";
 import { registerInternalPluginHostArtifactRoutes } from "./internal/plugin-host-artifacts.js";
 import { registerInternalVoiceAudioRoutes } from "./services/ai/voice-audio-store.js";
+import { inferenceComplete } from "./services/ai/inference.js";
+import type { TSchema } from "@earendil-works/pi-ai";
+import type { JsonObject } from "@cloudroom/domain";
 import { registerInternalSessionRoutes } from "./internal/session.js";
 import { registerInternalSkillRoutes } from "./internal/skills.js";
 import { registerInternalToolCallRoutes } from "./internal/tool-calls.js";
@@ -165,7 +172,7 @@ function normalizeInternalAuthPath(path: string): string {
 }
 
 interface CreateAppOptions {
-  bbAppArtifactService?: RoomAppArtifactService;
+  roomAppArtifactService?: RoomAppArtifactService;
   slowApiRequestLogThresholdMs?: number;
   staticDir?: string;
 }
@@ -447,7 +454,7 @@ export function createApp(
   const slowApiRequestLogThresholdMs =
     options?.slowApiRequestLogThresholdMs ?? SLOW_API_REQUEST_LOG_THRESHOLD_MS;
   const roomAppArtifactService =
-    options?.bbAppArtifactService ??
+    options?.roomAppArtifactService ??
     createRoomAppArtifactService({
       dataDir: deps.config.dataDir,
       serverEntryUrl: import.meta.url,
@@ -501,7 +508,9 @@ export function createApp(
   );
   app.get("/install.sh", async (context) => {
     const script = await readFile(INSTALL_MACHINE_SCRIPT_PATH, "utf8");
-    const credential = context.req.header("X-BB-Enrollment");
+    const credential =
+      context.req.header("X-Room-Enrollment") ??
+      context.req.header("X-BB-Enrollment");
     const bootstrap =
       credential === undefined
         ? null
@@ -510,7 +519,7 @@ export function createApp(
           );
     if (credential !== undefined && bootstrap === null) {
       return new Response(
-        "Enrollment is expired or unavailable. Generate a new command in bb.\n",
+        "Enrollment is expired or unavailable. Generate a new command in Cloudroom.\n",
         {
           status: 403,
           headers: {
@@ -536,32 +545,38 @@ export function createApp(
       protocolVersion: HOST_DAEMON_PROTOCOL_VERSION,
     });
   });
-  app.get("/install/bb-app.tgz", async (context) => {
-    const artifact = await roomAppArtifactService
-      .getArtifact()
-      .catch((error: unknown) => {
-        deps.logger.error({ err: error }, "Couldn't build the host package");
-        throw new ApiError(
-          503,
-          "host_package_unavailable",
-          "This Cloudroom server couldn't build its host package. Check the server log for the cause.",
-        );
+  const serveHostRuntimeTarball =
+    (variant: "room-runtime" | "bb-app") =>
+    async (context: { req: { header(name: string): string | undefined } }) => {
+      const artifact = await roomAppArtifactService
+        .getArtifact(variant)
+        .catch((error: unknown) => {
+          deps.logger.error({ err: error }, "Couldn't build the host package");
+          throw new ApiError(
+            503,
+            "host_package_unavailable",
+            "This Cloudroom server couldn't build its host package. Check the server log for the cause.",
+          );
+        });
+      const etag = `"sha256-${artifact.digest}"`;
+      const headers = {
+        "cache-control": "public, max-age=300",
+        "content-type": "application/gzip",
+        etag,
+        "x-room-artifact-sha256": artifact.digest,
+        "x-bb-artifact-sha256": artifact.digest,
+      };
+      if (context.req.header("if-none-match") === etag) {
+        return new Response(null, { headers, status: 304 });
+      }
+      const tarball = await readFile(artifact.path);
+      return new Response(tarball, {
+        headers: { ...headers, "content-length": String(artifact.size) },
       });
-    const etag = `"sha256-${artifact.digest}"`;
-    const headers = {
-      "cache-control": "public, max-age=300",
-      "content-type": "application/gzip",
-      etag,
-      "x-bb-artifact-sha256": artifact.digest,
     };
-    if (context.req.header("if-none-match") === etag) {
-      return new Response(null, { headers, status: 304 });
-    }
-    const tarball = await readFile(artifact.path);
-    return new Response(tarball, {
-      headers: { ...headers, "content-length": String(artifact.size) },
-    });
-  });
+  app.get("/install/room-runtime.tgz", serveHostRuntimeTarball("room-runtime"));
+  // Compat alias for previously joined machines fetching the pre-rename tarball URL.
+  app.get("/install/bb-app.tgz", serveHostRuntimeTarball("bb-app"));
   // Outside /api/v1 so the caller gate does not block the one-time exchange,
   // and before the static app routes so the HTML fallback cannot swallow it.
   registerBrowserAuthRoute(app, deps.callerProofs);
@@ -674,6 +689,12 @@ export function createApp(
     ...(process.platform === "win32" && {
       claudeSetupToken: () => startWindowsSetupToken(deps),
     }),
+    // Text-only plugin jobs run here, not in a hidden thread with tools and a saved transcript (#2803).
+    completeInference: async ({ outputSchema, ...args }) => {
+      const value = await inferenceComplete(deps, { ...args, schema: outputSchema as TSchema });
+      if (value === null) throw new Error("The model returned no result.");
+      return value as JsonObject;
+    },
     disposePluginHost: (args) => disposePluginHostWorkers(deps, args),
     onSettingsChanged: (pluginId) => {
       deps.providerNativeRoots.invalidate(pluginId);
@@ -693,7 +714,7 @@ export function createApp(
       requestQueuedMessageDispatch(deps, { kind: "plugin-recheck" });
     },
     watchBuiltinPluginSources:
-      process.env.BB_MANAGED_DEV_BUILTIN_PLUGIN_HOT_RELOAD === "1",
+      process.env.ROOM_MANAGED_DEV_BUILTIN_PLUGIN_HOT_RELOAD === "1",
   });
   // Messages queued while a thread awaited user interaction stop waiting once
   // that interaction settles (#1650); the idle drain then delivers them.
@@ -704,6 +725,7 @@ export function createApp(
     });
   });
   setPluginThreadEventEmitter(pluginService.events);
+  setThreadIdleListener((threadId) => scheduleAutoUpdateShare(deps, threadId));
   // Bridge the dispatch pipeline to this service's hooks. Until this runs
   // there are no hooks, which is exactly the zero-overhead path.
   setPluginHookProvider(pluginService.hooks);

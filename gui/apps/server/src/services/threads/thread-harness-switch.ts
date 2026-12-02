@@ -1,6 +1,7 @@
 import {
   createEventId,
   deleteQueuedThreadMessage,
+  findStoredEventRow,
   getEnvironment,
   getLatestCompletedThreadContextClearSequence,
   getThread,
@@ -16,6 +17,10 @@ import {
   type ReasoningLevel,
   type Thread,
 } from "@cloudroom/domain";
+import type {
+  RetryTurnRequest,
+  RetryTurnResponse,
+} from "@cloudroom/server-contract";
 import { ApiError } from "../../errors.js";
 import type { LoggedPendingInteractionWorkSessionDeps } from "../../types.js";
 import {
@@ -28,13 +33,22 @@ import { emitPluginMessageCancelled } from "../plugins/plugin-thread-events.js";
 import { storeAttachment } from "../projects/attachments.js";
 import { resolveDeferredFirstTurnContext } from "./deferred-first-turn-context.js";
 import { withThreadContextClearGuard } from "./thread-context-mutation-guard.js";
-import { appendThreadEventInTransaction } from "./thread-events.js";
+import {
+  appendThreadEvent,
+  appendThreadEventInTransaction,
+  getLastProviderThreadId,
+} from "./thread-events.js";
 import { resolveHarnessSwitchOverride } from "./thread-execution-override.js";
 import { stopThreadForCurrentState } from "./thread-lifecycle.js";
 import { acceptThreadSendRequest } from "./thread-send-request.js";
-import { cancelRetriesForExplicitStop } from "./turn-retry.js";
+import { cancelRetriesForExplicitStop, retryFailedTurn } from "./turn-retry.js";
+import { loadFailedTurn, type FailedTurnRecord } from "./turn-failed.js";
 import {
-  threadMessages,
+  lastTurnReasoningLevel,
+  MISSING_SESSION_ERROR,
+  messagesFromRows,
+  sessionMayHoldHistory,
+  threadMessageRows,
   transcriptMarkdown,
   type ThreadMessage,
 } from "./thread-transcript.js";
@@ -42,7 +56,7 @@ import {
 export interface HarnessSwitch {
   providerId: string;
   model: string;
-  reasoningLevel: ReasoningLevel | null;
+  reasoningLevel?: ReasoningLevel | null;
 }
 
 /** What `resend` did. `starting`: sent, but the host hasn't confirmed the turn yet. */
@@ -129,12 +143,19 @@ async function switchThenResend(
       thread.originKind === "fork" &&
       !threadHasProviderSession(deps.db, threadId);
     // A Core that switches the conversation itself builds the history (#237): no seed then.
-    const prepare = async (seeded = true) => {
-      const seed = !seeded ? [] : await historySeed(
-        deps,
-        thread,
-        `[Cloudroom] This conversation started with another agent (${thread.providerId}). You are now continuing it as ${target.providerId}.`,
-      );
+    const prepare = async (
+      seeded = true,
+      history?: ReturnType<typeof historyRows>,
+    ) => {
+      const seed = !seeded
+        ? []
+        : await historySeed(
+            deps,
+            thread,
+            `[Cloudroom] This conversation started with another agent (${thread.providerId}). You are now continuing it as ${target.providerId}.`,
+            thread.projectId,
+            history,
+          );
       if (unstartedLocalFork && seed.length === 0) {
         return () => {};
       }
@@ -162,10 +183,18 @@ async function switchThenResend(
       };
     };
     if (run.cloud) {
-      await cloudroom(deps).switchHarness(thread, target, prepare);
+      await cloudroom(deps).switchHarness(
+        thread,
+        { ...target, reasoningLevel: target.reasoningLevel ?? null },
+        prepare,
+      );
       return thread;
     }
-    const override = await resolveHarnessSwitchOverride(deps, thread, target);
+    const resolveOverride = await resolveHarnessSwitchOverride(
+      deps,
+      thread,
+      target,
+    );
     if (run.late) throw switchTimeout();
     requireReady(deps, thread, target);
     const environment = thread.environmentId
@@ -185,7 +214,10 @@ async function switchThenResend(
         );
       });
     }
-    const record = await prepare();
+    // Read once the stop has saved the old agent's last reply: one read for the seed and the inherited effort (#2692).
+    const history = historyRows(deps, thread);
+    const override = resolveOverride(lastTurnReasoningLevel(history));
+    const record = await prepare(true, history);
     if (run.late) throw switchTimeout();
     deps.db.transaction((tx) => {
       updateThread(tx, deps.hub, threadId, { providerId: target.providerId });
@@ -197,7 +229,7 @@ async function switchThenResend(
   });
   // A queued retry replays the old harness's model, so it can only fail now.
   cancelRetriesForExplicitStop(deps, threadId, { chosen: false });
-  deps.hub.notifyThread(threadId, ["execution-options-changed"], {
+  deps.hub.notifyThread(threadId, ["events-appended", "execution-options-changed"], {
     projectId: from.projectId,
   });
   deps.telemetry.capture({
@@ -292,10 +324,112 @@ async function resendAfterSwitch(
     : { delivery: "started" };
 }
 
+/**
+ * Codex saves a session only once a turn starts, so it can't resume one whose first turn never started: "no rollout
+ * found" (#335). The thread then moves to a fresh session that gets the conversation so far, as a switch does, and
+ * its failed turn runs again there. `automatic` does this only when nothing is lost; a session that may hold history
+ * the transcript lacks waits for the user's "Start fresh with the history". Nothing is written until the failed turn
+ * is the latest, failed for this reason on `session`, and its retry is reserved.
+ */
+export async function continueInFreshSession(
+  deps: LoggedPendingInteractionWorkSessionDeps,
+  threadId: string,
+  session: string | null,
+  request: RetryTurnRequest,
+  automatic = false,
+): Promise<RetryTurnResponse> {
+  const thread = getThread(deps.db, threadId);
+  if (!thread) throw new ApiError(404, "thread_not_found", "Thread not found");
+  if (isCloudThread(thread)) {
+    throw new ApiError(
+      409,
+      "invalid_request",
+      "Cloud threads can't start fresh this way.",
+    );
+  }
+  const refuse = (message: string) =>
+    new ApiError(409, "no_failed_turn", message);
+  // A newer send or recovery may move on while the history file is written; it wins.
+  const unchanged = (failed: FailedTurnRecord) => {
+    const current = getThread(deps.db, threadId);
+    const rejection = findStoredEventRow(deps.db, {
+      threadId,
+      type: "client/turn/rejected",
+      afterSequence: failed.requestSequence,
+    });
+    if (
+      session === null ||
+      current?.status !== "error" ||
+      current.providerId !== "codex" ||
+      current.archivedAt !== null ||
+      current.deletedAt !== null ||
+      teleportBlocked(deps.db, threadId) ||
+      loadFailedTurn(deps.db, threadId)?.requestSequence !==
+        failed.requestSequence ||
+      getLastProviderThreadId(deps, threadId) !== session
+    ) {
+      throw refuse(
+        "This thread has moved on, so there's nothing to start fresh.",
+      );
+    }
+    const reason = rejection
+      ? (JSON.parse(rejection.data) as { message?: unknown }).message
+      : null;
+    if (typeof reason !== "string" || !MISSING_SESSION_ERROR.test(reason)) {
+      throw refuse("This thread's last failure wasn't a lost session.");
+    }
+    return current;
+  };
+  return retryFailedTurn(deps, {
+    thread,
+    request,
+    prepare: (failed) =>
+      withThreadContextClearGuard(
+        threadId,
+        async () => {
+          const before = unchanged(failed);
+          if (
+            automatic &&
+            session !== null &&
+            sessionMayHoldHistory(deps.db, before, session)
+          ) {
+            throw refuse(
+              "This session may hold history, so it waits for Start fresh.",
+            );
+          }
+          const seed = await historySeed(
+            deps,
+            before,
+            `[Cloudroom] ${before.providerId} couldn't reopen this conversation's session, so you continue it in a new one.`,
+          );
+          const current = unchanged(failed);
+          appendThreadEvent(deps, {
+            threadId,
+            environmentId: current.environmentId,
+            type: "system/operation",
+            scope: threadScope(),
+            data: {
+              operation: THREAD_HARNESS_SWITCH_OPERATION,
+              operationId: createEventId(),
+              status: "completed",
+              message: `Continued in a new ${current.providerId} session.`,
+              metadata: {
+                from: current.providerId,
+                to: current.providerId,
+                seed,
+              },
+            },
+          });
+        },
+        "This thread is starting a new session. Try again in a moment.",
+      ),
+  });
+}
+
 export function requireSwitchableThread(
   deps: LoggedPendingInteractionWorkSessionDeps,
   threadId: string,
-): Thread {
+): NonNullable<ReturnType<typeof getThread>> {
   const thread = getThread(deps.db, threadId);
   if (!thread) throw new ApiError(404, "thread_not_found", "Thread not found");
   if (thread.archivedAt !== null || thread.deletedAt !== null) {
@@ -334,17 +468,26 @@ export async function historySeed(
   thread: Thread,
   intro: string,
   projectId = thread.projectId,
+  rows = historyRows(deps, thread),
 ): Promise<PromptInput[]> {
+  return messagesSeed(
+    deps.config.dataDir,
+    projectId,
+    messagesFromRows(rows),
+    intro,
+  );
+}
+
+/** The thread's message events since its last context clear. */
+function historyRows(
+  deps: Pick<LoggedPendingInteractionWorkSessionDeps, "db">,
+  thread: Thread,
+): ReturnType<typeof threadMessageRows> {
   const after =
     getLatestCompletedThreadContextClearSequence(deps.db, {
       threadId: thread.id,
     }) ?? undefined;
-  return messagesSeed(
-    deps.config.dataDir,
-    projectId,
-    threadMessages(deps.db, thread.id, { after }),
-    intro,
-  );
+  return threadMessageRows(deps.db, thread.id, { after });
 }
 
 /** The conversation so far, as hidden input for a fresh session: a short note with the latest messages, plus the full history as a file. */

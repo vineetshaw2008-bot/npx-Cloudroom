@@ -14,11 +14,13 @@ import {
   type SpawnOptions,
 } from "@anthropic-ai/claude-agent-sdk";
 import {
+  experimental_describeProcessLimitHits,
   experimental_isProviderBridgeRecording,
   experimental_killPortableProcess,
+  experimental_readProcessLimitCounters,
   experimental_recordProviderChildIo,
   experimental_spawnPortableProcess,
-} from "@get-bb/plugin-sdk/provider-bridge";
+} from "@cloudroom/plugin-sdk/provider-bridge";
 import type { ClaudePermissionMode } from "../interactive-contract.js";
 import {
   claudeCliGuidance,
@@ -37,11 +39,14 @@ export interface SdkSessionOptions {
   effort?: Options["effort"];
   sessionId?: string;
   permissionMode?: ClaudePermissionMode;
+  /** The mode Plan mode returns to; Full access needs bypass allowed at launch. */
+  approvedPlanPermissionMode?: ClaudePermissionMode;
   /** Load the folder's own Claude settings (.claude/settings*.json, its hooks and MCP servers). Off: the user's only. */
   projectSettings?: boolean;
   sandbox?: Options["sandbox"];
   hooks?: Options["hooks"];
-  mcpServers?: Record<string, McpSdkServerConfigWithInstance>;
+  /** Builds each Claude its own in-process MCP servers: one serves a single Claude, and a replaced Claude can still hold its own while it stops (#2597). */
+  mcpServers?: () => Record<string, McpSdkServerConfigWithInstance>;
   allowedTools?: string[];
   disallowedTools?: string[];
   canUseTool?: CanUseTool;
@@ -85,6 +90,7 @@ interface SdkPermissionOptions {
 
 interface BuildSdkPermissionOptionsArgs {
   permissionMode: ClaudePermissionMode | undefined;
+  approvedPlanPermissionMode: ClaudePermissionMode | undefined;
 }
 
 interface AppendBoundedTextArgs {
@@ -94,11 +100,19 @@ interface AppendBoundedTextArgs {
 
 interface BuildSdkDoneErrorMessageArgs {
   error: unknown;
+  limitHits: string | null;
   stderrTail: string;
 }
 
 const SDK_STDERR_TAIL_MAX_CHARS = 4_000;
 const MCP_RECONNECT_MIN_COOLDOWN_MS = 60_000;
+const MCP_NEEDS_AUTH_COOLDOWNS_MS = [
+  60_000,
+  5 * 60_000,
+  15 * 60_000,
+  30 * 60_000,
+] as const;
+const MCP_RECONNECT_MAX_COOLDOWN_MS = 30 * 60_000;
 const MCP_RECONNECT_COOLDOWN_ATTEMPT_MULTIPLIER = 10;
 
 function isCurrentProcessRoot(): boolean {
@@ -118,8 +132,22 @@ function getErrorMessage(error: unknown): string {
   return claudeCliGuidance(message) ?? message;
 }
 
+/** The SDK's tags for a Claude killed by a signal, directly or behind a shell (128 + n). */
+function diedBySignal(error: unknown): boolean {
+  if (typeof error !== "object" || error === null) return false;
+  const { errorClass, exitCode } = error as Record<string, unknown>;
+  return (
+    errorClass === "process_killed_by_signal" ||
+    (errorClass === "process_exited_nonzero" &&
+      typeof exitCode === "number" &&
+      exitCode > 128)
+  );
+}
+
 function buildSdkDoneErrorMessage(args: BuildSdkDoneErrorMessageArgs): string {
-  const errorMessage = getErrorMessage(args.error);
+  const errorMessage = args.limitHits
+    ? `${getErrorMessage(args.error)}\n\n${args.limitHits}`
+    : getErrorMessage(args.error);
   const stderrTail = args.stderrTail.trim();
   if (stderrTail.length === 0 || errorMessage.includes(stderrTail)) {
     return errorMessage;
@@ -288,16 +316,24 @@ export function claudeSpawnOptions(args: {
   };
 }
 
-function buildSdkPermissionOptions(
+export function buildSdkPermissionOptions(
   args: BuildSdkPermissionOptionsArgs,
 ): SdkPermissionOptions {
   const permissionMode = args.permissionMode ?? "default";
-  if (permissionMode !== "bypassPermissions") {
+  // Claude refuses a later switch to bypass unless the session launched with
+  // it allowed, so Plan mode in Full access allows it from the start.
+  if (
+    permissionMode !== "bypassPermissions" &&
+    args.approvedPlanPermissionMode !== "bypassPermissions"
+  ) {
     return { permissionMode };
   }
 
   if (isCurrentProcessRoot()) {
-    return { permissionMode: "default" };
+    return {
+      permissionMode:
+        permissionMode === "bypassPermissions" ? "default" : permissionMode,
+    };
   }
 
   return {
@@ -318,6 +354,8 @@ export class SdkSession {
   private readonly completion: Promise<void>;
   private complete: (() => void) | null = null;
   private stderrTail = "";
+  /** Process limit and OOM counters when Claude started, to name one a signal exit hit (#2432). */
+  private limitsAtStart: Readonly<Record<string, number>> = {};
   /** Windows only: Claude's launcher, whose tree a stop ends first. */
   private windowsChild: ChildProcess | null = null;
   private windowsSpawnedAt = 0;
@@ -326,6 +364,7 @@ export class SdkSession {
   private stopping = false;
   private mcpReconnecting = false;
   private readonly mcpRetryAt = new Map<string, number>();
+  private readonly mcpFailureCount = new Map<string, number>();
 
   constructor(
     private readonly options: SdkSessionOptions,
@@ -351,6 +390,25 @@ export class SdkSession {
     );
   }
 
+  /**
+   * Windows only: Claude's own process is seen to have exited. Only when the
+   * file launched was Claude itself: a wrapper, or a configured
+   * ROOM_CLAUDE_CODE_EXECUTABLE that may be one, can exit while Claude lives on
+   * (#3108).
+   */
+  claudeExited(): boolean {
+    const child = this.windowsChild;
+    if (child === null) return true;
+    return (
+      !this.isRunning() &&
+      ![process.env, this.options.env].some((env) =>
+        env?.ROOM_CLAUDE_CODE_EXECUTABLE?.trim() ||
+        env?.BB_CLAUDE_CODE_EXECUTABLE?.trim(),
+      ) &&
+      /(?:^|[\\/])claude\.exe$/iu.test(child.spawnfile ?? "")
+    );
+  }
+
   canPushInput(): boolean {
     return !this.inputDone && !this.stopping;
   }
@@ -372,18 +430,28 @@ export class SdkSession {
   /** Retries `failed` and `needs-auth` servers, so a sign-in made after the thread started connects (#661). */
   async reconnectMcpServers(): Promise<void> {
     const q = this.query;
-    if (!q || this.mcpReconnecting) return;
+    if (!q || this.mcpReconnecting || this.stopping || this.inputDone) return;
     this.mcpReconnecting = true;
     let reconnects: Promise<void>[] = [];
     try {
       const now = Date.now();
-      reconnects = (await q.mcpServerStatus())
+      const servers = await q.mcpServerStatus();
+      if (!Array.isArray(servers)) return;
+      for (const server of servers) {
+        if (server.status === "connected") {
+          this.mcpRetryAt.delete(server.name);
+          this.mcpFailureCount.delete(server.name);
+        }
+      }
+      reconnects = servers
         .filter(
           (server) =>
             (server.status === "failed" || server.status === "needs-auth") &&
             now >= (this.mcpRetryAt.get(server.name) ?? 0),
         )
-        .map((server) => this.reconnectMcpServer(q, server.name));
+        .map((server) =>
+          this.reconnectMcpServer(q, server.name, server.status),
+        );
     } finally {
       void Promise.all(reconnects).then(() => {
         this.mcpReconnecting = false;
@@ -391,21 +459,37 @@ export class SdkSession {
     }
   }
 
-  private async reconnectMcpServer(q: Query, name: string): Promise<void> {
+  private async reconnectMcpServer(
+    q: Query,
+    name: string,
+    status: string,
+  ): Promise<void> {
     const startedAt = Date.now();
     try {
       await q.reconnectMcpServer(name);
       this.mcpRetryAt.delete(name);
+      this.mcpFailureCount.delete(name);
     } catch {
       const failedAt = Date.now();
-      this.mcpRetryAt.set(
-        name,
-        failedAt +
-          Math.max(
-            MCP_RECONNECT_MIN_COOLDOWN_MS,
-            MCP_RECONNECT_COOLDOWN_ATTEMPT_MULTIPLIER * (failedAt - startedAt),
-          ),
+      const failures = (this.mcpFailureCount.get(name) ?? 0) + 1;
+      this.mcpFailureCount.set(name, failures);
+      const baseCooldown =
+        status === "needs-auth"
+          ? MCP_NEEDS_AUTH_COOLDOWNS_MS[
+              Math.min(failures - 1, MCP_NEEDS_AUTH_COOLDOWNS_MS.length - 1)
+            ]!
+          : Math.min(
+              MCP_RECONNECT_MAX_COOLDOWN_MS,
+              MCP_RECONNECT_MIN_COOLDOWN_MS * 2 ** (failures - 1),
+            );
+      const cooldown = Math.min(
+        MCP_RECONNECT_MAX_COOLDOWN_MS,
+        Math.max(
+          baseCooldown,
+          MCP_RECONNECT_COOLDOWN_ATTEMPT_MULTIPLIER * (failedAt - startedAt),
+        ),
       );
+      this.mcpRetryAt.set(name, failedAt + cooldown);
     }
   }
 
@@ -432,8 +516,10 @@ export class SdkSession {
     }
 
     this.stderrTail = "";
+    this.limitsAtStart = experimental_readProcessLimitCounters();
     const permissionOptions = buildSdkPermissionOptions({
       permissionMode: this.options.permissionMode,
+      approvedPlanPermissionMode: this.options.approvedPlanPermissionMode,
     });
     const onStderr = (data: string): void => {
       this.stderrTail = appendBoundedText({
@@ -452,7 +538,11 @@ export class SdkSession {
         ? this.options.systemPrompt
         : withProjectInstructions(
             this.options.systemPrompt,
-            readProjectInstructions(this.options.cwd, env),
+            readProjectInstructions(
+              this.options.cwd,
+              env,
+              this.options.systemPrompt,
+            ),
           ),
       ...permissionOptions,
       ...claudeSpawnOptions({
@@ -470,7 +560,7 @@ export class SdkSession {
       env,
       stderr: onStderr,
       ...(this.options.mcpServers
-        ? { mcpServers: this.options.mcpServers }
+        ? { mcpServers: this.options.mcpServers() }
         : {}),
       ...(this.options.allowedTools
         ? { allowedTools: this.options.allowedTools }
@@ -778,6 +868,12 @@ export class SdkSession {
         new Error(
           buildSdkDoneErrorMessage({
             error,
+            limitHits: diedBySignal(error)
+              ? experimental_describeProcessLimitHits(
+                  this.limitsAtStart,
+                  experimental_readProcessLimitCounters(),
+                )
+              : null,
             stderrTail: this.stderrTail,
           }),
         ),

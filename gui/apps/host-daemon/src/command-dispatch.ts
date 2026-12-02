@@ -17,9 +17,10 @@ import {
   type WorkspaceResolutionFailure,
 } from "@cloudroom/host-daemon-contract";
 import type { AgentRuntimeBridgeLaunch } from "@cloudroom/agent-runtime";
-import semver from "semver";
+import * as semver from "@cloudroom/domain/semver";
 import {
   ExpectedCommandDispatchError,
+  probeProviderInstallationStatus,
   resolveRuntimeBridgeLaunch,
   type CommandOf,
   type CommandDispatchOptions,
@@ -156,7 +157,13 @@ import {
   listAgentTree,
   stopThreadProcesses,
 } from "./thread-processes.js";
-import { providerInstallationGateKey } from "./provider-installation-gate.js";
+import {
+  providerInstallationGateKey,
+  untilAborted,
+} from "./provider-installation-gate.js";
+
+// Covers one probe plus its rpc_timeout retry (#2251).
+const PROVIDER_STATUS_READ_TIMEOUT_MS = 60_000;
 
 type CommandHandlerMap = {
   [TType in HostDaemonSettledCommandType]: (
@@ -304,39 +311,45 @@ async function runProviderInstallationOnHost(
       action: command.action,
     });
     if (!run.available) {
-      // Another update (auto-update, a second click) may have just finished:
-      // a current CLI means the update is done, not failed.
-      if (command.action === "update") {
-        let status: ProviderInstallationStatus | null = null;
-        try {
-          status = await options.providerInstallationStatus(maintenanceArgs);
-        } catch {
-          // Unreadable status: report the refusal below.
-        }
-        if (
-          status?.installed &&
-          status.currentVersion !== null &&
-          !status.needsUpdate &&
-          !status.versionUnsupported
-        ) {
-          return {
-            events: [
-              {
-                type: "output",
-                provider: command.providerId,
-                stream: "stdout",
-                text: `Already up to date (${status.currentVersion}).\n`,
-              },
-              {
-                type: "completed",
-                provider: command.providerId,
-                exitCode: 0,
-                signal: null,
-                success: true,
-              },
-            ],
-          };
-        }
+      // Another install or update (auto-update, Connect, a second click) may
+      // have just finished: a working, current CLI means done, not failed (#2623).
+      let status: ProviderInstallationStatus | null = null;
+      try {
+        status = await options.providerInstallationStatus(maintenanceArgs);
+      } catch {
+        // Unreadable status: report the refusal below.
+      }
+      if (
+        status?.installed &&
+        status.currentVersion !== null &&
+        !status.needsUpdate &&
+        !status.versionUnsupported
+      ) {
+        // The CLI changed without us: drop answers about the old one.
+        await options.runtimeManager.invalidateProviderMaintenanceRuntime({
+          key: providerInstallationGateKey({
+            providerId: command.providerId,
+            bridgeLaunch: command.bridgeLaunch,
+          }),
+          status,
+        });
+        return {
+          events: [
+            {
+              type: "output",
+              provider: command.providerId,
+              stream: "stdout",
+              text: `${command.action === "install" ? "Already installed" : "Already up to date"} (${status.currentVersion}).\n`,
+            },
+            {
+              type: "completed",
+              provider: command.providerId,
+              exitCode: 0,
+              signal: null,
+              success: true,
+            },
+          ],
+        };
       }
       return {
         events: [
@@ -407,6 +420,9 @@ async function runProviderInstallationOnHost(
               status: verifiedStatus,
             },
       );
+    } else {
+      // A failed run may still have changed the CLI: check it again.
+      options.runtimeManager.providerInstallationGate.clear();
     }
     return { events };
   } catch (error) {
@@ -800,18 +816,24 @@ const onlineRpcHandlers: OnlineRpcHandlerMap = {
       options.providerUsage(args),
     ),
   "provider.installation.status": async (command, options) => {
-    const bridgeLaunch = await resolveRuntimeBridgeLaunch(
-      command.bridgeLaunch,
-      options,
+    const probe = () => probeProviderInstallationStatus(options, command);
+    // Every app window and CLI read shares the thread-start gate: one probe
+    // at a time and an installed answer reused (#2670). A failed probe fails
+    // the read; the server decides what to report. Its key has no cwd.
+    if (command.cwd !== undefined) return probe();
+    // Like a thread start: refresh the shell env first, so a PATH change
+    // clears the cache, and bound the wait, so retries can't run forever.
+    const signal = AbortSignal.timeout(PROVIDER_STATUS_READ_TIMEOUT_MS);
+    await untilAborted(options.refreshShellEnv(), signal);
+    return options.runtimeManager.providerInstallationGate.read(
+      providerInstallationGateKey({
+        providerId: command.providerId,
+        bridgeLaunch: command.bridgeLaunch,
+        requirement: command.requirement,
+      }),
+      probe,
+      signal,
     );
-    return options.providerInstallationStatus({
-      providerId: command.providerId,
-      ...(command.cwd !== undefined ? { cwd: command.cwd } : {}),
-      ...(command.requirement !== undefined
-        ? { requirement: command.requirement }
-        : {}),
-      bridgeLaunch,
-    });
   },
   "provider.installation.run": runProviderInstallationOnHost,
   "workspace.status": (command, options) =>

@@ -1,4 +1,4 @@
-import semver from "semver";
+import * as semver from "@cloudroom/domain/semver";
 import {
   getInstalledPlugin,
   listInstalledPlugins,
@@ -518,12 +518,12 @@ export function createPluginUpdates(
           ? {}
           : { registry: row.sourceNpmRegistry }),
         engines: {
-          ...(manifest?.bbEngineRange === undefined
+          ...(manifest?.roomEngineRange === undefined
             ? {}
-            : { bb: manifest.bbEngineRange }),
-          ...(manifest?.bbPluginSdkRange === undefined
+            : { room: manifest.roomEngineRange }),
+          ...(manifest?.pluginSdkRange === undefined
             ? {}
-            : { bbPluginSdk: manifest.bbPluginSdkRange }),
+            : { roomPluginSdk: manifest.pluginSdkRange }),
         },
         installedAt: row.installedAt,
         history: artifacts.map((artifact) => ({

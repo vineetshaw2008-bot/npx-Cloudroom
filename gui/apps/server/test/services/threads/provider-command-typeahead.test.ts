@@ -108,6 +108,49 @@ describe("buildCommandListResponse", () => {
     ]);
   });
 
+  it("lets a Cloud sandbox skill replace the Mac's same-named catalog and host skills", () => {
+    const response = buildCommandListResponse({
+      commands: [skill("deploy", { origin: "project", description: "Mac" })],
+      includeBuiltinCompact: false,
+      skillCatalog: [
+        {
+          provenance: { kind: "project" },
+          runtimeSource: {
+            kind: "tree",
+            sourceType: "data-dir",
+            name: "deploy",
+            description: "Mac catalog",
+            treeHash: "abc123",
+            entryPath: "SKILL.md",
+          },
+        },
+      ],
+      sandboxCommands: [skill("deploy", { description: "Sandbox" })],
+    });
+
+    expect(
+      response.commands.filter((command) => command.name === "deploy"),
+    ).toEqual([skill("deploy", { description: "Sandbox" })]);
+  });
+
+  it("adds the harness's own commands, unless a skill or command already has the name", () => {
+    const command = (name: string) => ({ name, source: "command" as const, origin: "builtin" as const, description: "Harness", argumentHint: null });
+    const response = buildCommandListResponse({
+      commands: [],
+      includeBuiltinCompact: true,
+      skillCatalog: [],
+      sandboxCommands: [skill("deploy")],
+      harnessCommands: [command("deploy"), command("compact"), command("recap")],
+    });
+
+    expect(response.commands.map((c) => [c.name, c.source, c.description])).toEqual([
+      ["clear", "command", "Start fresh context in this thread"],
+      ["compact", "command", "Compact context"],
+      ["recap", "command", "Harness"],
+      ["deploy", "skill", null],
+    ]);
+  });
+
   it("omits the built-in compact row for unsupported providers", () => {
     const response = buildCommandListResponse({
       commands: [],

@@ -1,4 +1,4 @@
-import { commandGuardBlockReason } from "@get-bb/plugin-sdk/internal/command-guard";
+import { commandGuardBlockReason } from "@cloudroom/plugin-sdk/internal/command-guard";
 import {
   type ProviderErrorCategory,
   type ProviderErrorInfo,
@@ -23,7 +23,7 @@ import {
   getRecordProperty,
   getStringProperty,
   isRecord,
-} from "@get-bb/plugin-sdk/provider-bridge";
+} from "@cloudroom/plugin-sdk/provider-bridge";
 import {
   codexBridgeEnvelopeSchema,
   codexHandledEventSchema,
@@ -616,8 +616,46 @@ const UNSUPPORTED_MODEL_NOTE =
  */
 const ROUTING_DISCOVERY_PATTERN =
   /\bworkspace routing discovery (?:timed out|failed)\b/iu;
-const ROUTING_DISCOVERY_NOTE =
-  "Codex couldn't get an answer from ChatGPT about this account's workspace, so the model was never reached. This is usually a network or ChatGPT problem, not this thread or its worktree. The chat is kept: send again to retry. If it keeps failing, check that this computer can reach chatgpt.com (VPN, proxy or firewall).";
+const ROUTING_DISCOVERY_CAUSE =
+  "Codex couldn't get an answer from ChatGPT about this account's workspace, so the model was never reached. This is usually a network or ChatGPT problem, not this thread or its worktree.";
+const ROUTING_DISCOVERY_RETRY = "The chat is kept: send again to retry.";
+const ROUTING_DISCOVERY_CHECK =
+  "If it keeps failing, check that this computer can reach chatgpt.com (VPN, proxy or firewall).";
+
+/**
+ * Codex reloads its settings before that lookup, which runs before every model
+ * request, and names only the error kind (like "invalid data") of a local file
+ * (#2888). The same prefix covers managed and cloud configuration failures.
+ */
+const SETTINGS_LOAD_PATTERN =
+  /^failed to (?:re)?load workspace requirements: (.*)$/su;
+const LOCAL_SETTINGS_REASON_PATTERN =
+  /^(?:invalid data$|invalid configuration at )/u;
+const SETTINGS_LOAD_RETRY =
+  "Codex failed to load its settings, so this request couldn't reach the model. Earlier steps in this turn may have run: once it's fixed, continue in this thread rather than repeating the task.";
+const SETTINGS_LOAD_CHECK =
+  "Check your Codex config.toml and this project's .codex/config.toml.";
+
+/** Explains a request that failed before reaching the model, or null. */
+function preModelFailureHint(error: CodexErrorParams["error"]) {
+  const text = `${error.message}\n${error.additionalDetails ?? ""}`;
+  if (ROUTING_DISCOVERY_PATTERN.test(text)) {
+    return {
+      cause: ROUTING_DISCOVERY_CAUSE,
+      retry: ROUTING_DISCOVERY_RETRY,
+      check: ROUTING_DISCOVERY_CHECK,
+    };
+  }
+  const reason = SETTINGS_LOAD_PATTERN.exec(error.message)?.[1];
+  if (reason === undefined) return null;
+  return {
+    cause: "",
+    retry: SETTINGS_LOAD_RETRY,
+    check: LOCAL_SETTINGS_REASON_PATTERN.test(reason)
+      ? SETTINGS_LOAD_CHECK
+      : "",
+  };
+}
 
 function codexProviderErrorDelta(
   state: CodexEventTranslationState,
@@ -636,6 +674,7 @@ function codexProviderErrorDelta(
       httpStatusCode: null,
     };
   }
+  const hint = willRetry === true ? null : preModelFailureHint(error);
   const unsupportedModel =
     willRetry !== true &&
     (errorInfo?.providerCode === "modelNotFound" ||
@@ -659,11 +698,8 @@ function codexProviderErrorDelta(
           : BARE_BAD_REQUEST_NOTE
         : null,
       unsupportedModel ? UNSUPPORTED_MODEL_NOTE : null,
-      willRetry !== true &&
-      ROUTING_DISCOVERY_PATTERN.test(
-        `${error.message}\n${error.additionalDetails ?? ""}`,
-      )
-        ? ROUTING_DISCOVERY_NOTE
+      hint
+        ? [hint.cause, hint.retry, hint.check].filter(Boolean).join(" ")
         : null,
     ]
       .filter(Boolean)
@@ -945,7 +981,7 @@ function toolStatusFields(status: CodexItemStatus): {
 
 const PLAN_STEPS_CHANNEL = "planSteps";
 
-const ROOM_TOOL_SERVER = "bb";
+const ROOM_TOOL_SERVER = "room";
 
 function isTerminalCodexItemStatus(status: CodexItemStatus): boolean {
   return status !== "inProgress";
@@ -1007,6 +1043,9 @@ function translateCodexItemShape(
         approvalDenied: false,
       };
     case "userMessage":
+    // `/review`'s markers: Codex sends the review itself as an agentMessage too.
+    case "enteredReviewMode":
+    case "exitedReviewMode":
       return { kind: "ignored" };
     case "commandExecution":
       return {
@@ -1272,7 +1311,8 @@ function hookProblemWarning(
 
 // Codex's Windows sandbox can fail its setup before a command starts, so every
 // command fails with "setup refresh had errors" (#1231). Warn once per thread
-// with the repair; the failed command shows as before.
+// with the repair and where Codex logs the cause; the failed command shows
+// as before.
 function windowsSandboxSetupWarning(
   state: CodexEventTranslationState,
   translation: Extract<CodexItemTranslationResult, { kind: "translated" }>,
@@ -1290,11 +1330,16 @@ function windowsSandboxSetupWarning(
     .find((text) => text.includes("setup refresh had errors"));
   if (line === undefined) return [];
   state.windowsSandboxWarned = true;
+  // The bridge starts Codex with its own env. Env-var names, not the resolved
+  // path, keep the Windows user name out of warnings that Teleport uploads.
+  const home = process.env.CODEX_HOME
+    ? "%CODEX_HOME%"
+    : "%USERPROFILE%\\.codex";
   return [
     {
       kind: "provider.warning",
       category: "general",
-      summary: `Codex can't set up its command sandbox on this Windows computer (${line.trim()}). Update Codex, or switch this thread to Full Access.`,
+      summary: `Codex can't set up its command sandbox on this Windows computer (${line.trim()}). Update Codex, or switch this thread to Full Access. Details: ${home}\\.sandbox\\sandbox.<date>.log (the "setup refresh completed with errors" line).`,
     },
   ];
 }
@@ -1352,7 +1397,10 @@ export function translateCodexEventToDeltas(
 
   if (envelope.data.method === "hook/completed") {
     const reason = commandGuardBlockReason(envelope.data.params);
-    if (reason) return [{ kind: "provider.warning", category: "general", summary: reason }];
+    if (reason)
+      return [
+        { kind: "provider.warning", category: "general", summary: reason },
+      ];
     const problem = hookProblemWarning(envelope.data.params);
     if (problem) return [problem];
   }
@@ -1405,6 +1453,7 @@ export function translateCodexEventToDeltas(
         status === "failed" && turn.error
           ? { threadId, turnId: turn.id, error: turn.error, willRetry: false }
           : null;
+      const hint = turn.error ? preModelFailureHint(turn.error) : null;
       const deltas: ThreadDelta[] =
         failure && !isTwinOfShownTerminalError(state, failure, true)
           ? [codexProviderErrorDelta(state, failure)]
@@ -1419,8 +1468,22 @@ export function translateCodexEventToDeltas(
           kind: "turn.boundary",
           providerTurnId: turn.id,
           status,
+          // A parent's notice of a failed child reads this message, and a
+          // batched one cuts it at 300 characters: the retry goes first (#2771).
           ...(turn.error?.message
-            ? { error: { message: turn.error.message } }
+            ? {
+                error: {
+                  message: hint
+                    ? [
+                        hint.retry,
+                        turn.error.message,
+                        [hint.cause, hint.check].filter(Boolean).join(" "),
+                      ]
+                        .filter(Boolean)
+                        .join("\n")
+                    : turn.error.message,
+                },
+              }
             : {}),
           ...(status === "completed" || status === "interrupted"
             ? { providerCheckpointId: turn.id }

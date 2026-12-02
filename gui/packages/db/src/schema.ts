@@ -304,6 +304,8 @@ export const installedPlugins = sqliteTable("plugins", {
   removedAt: integer("removed_at"),
   installedAt: integer("installed_at").notNull(),
   updatedAt: integer("updated_at").notNull(),
+  /** Last time the user changed this plugin: install, update, on/off, or a setting. Null on older rows: use installedAt. */
+  changedAt: integer("changed_at"),
 });
 
 export const pluginArtifacts = sqliteTable(
@@ -386,7 +388,7 @@ export const pluginStateSnapshots = sqliteTable(
     }).notNull(),
     rollbackCandidateVersion: text("rollback_candidate_version"),
     rollbackSourceFingerprint: text("rollback_source_fingerprint"),
-    rollbackBbVersion: text("rollback_bb_version"),
+    rollbackRoomVersion: text("rollback_room_version"),
     rollbackSdkVersion: text("rollback_sdk_version"),
     rollbackDetail: text("rollback_detail"),
     createdAt: integer("created_at").notNull(),

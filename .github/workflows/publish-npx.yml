@@ -91,7 +91,7 @@ jobs:
 
       - name: Build Cloudroom
         working-directory: gui
-        run: pnpm exec turbo run build --filter=bb-app
+        run: pnpm exec turbo run build --filter=room-runtime
 
       - name: Build the Rust core
         env:
@@ -104,7 +104,7 @@ jobs:
 
       - name: Smoke source build
         working-directory: gui
-        run: pnpm --filter bb-app smoke:boot
+        run: pnpm --filter room-runtime smoke:boot
 
       - name: Resolve the package version
         id: version
@@ -118,17 +118,17 @@ jobs:
             exit 1
           fi
           if [ "$RELEASE_NPM_TAG" = "nightly" ]; then
-            version="$(node packages/bb-app/npx/prepare-nightly-version.mjs --run-id "$GITHUB_RUN_ID" --attempt "$GITHUB_RUN_ATTEMPT")"
+            version="$(node packages/room-runtime/npx/prepare-nightly-version.mjs --run-id "$GITHUB_RUN_ID" --attempt "$GITHUB_RUN_ATTEMPT")"
             case "$version" in
               *-nightly.*.*) ;;
               *) echo "::error::Nightly version ${version} is not a nightly prerelease."; exit 1 ;;
             esac
-            if [ "$version" = "$(node -p "require('./packages/bb-app/npx/release.json').version")" ]; then
+            if [ "$version" = "$(node -p "require('./packages/room-runtime/npx/release.json').version")" ]; then
               echo "::error::Nightly version ${version} must differ from the stable release version."
               exit 1
             fi
           else
-            version="$(node -p "require('./packages/bb-app/npx/release.json').version")"
+            version="$(node -p "require('./packages/room-runtime/npx/release.json').version")"
           fi
           echo "version=${version}" >> "$GITHUB_OUTPUT"
           echo "PACKAGE_VERSION=${version}" >> "$GITHUB_ENV"
@@ -136,17 +136,17 @@ jobs:
 
       - name: Stage the package
         working-directory: gui
-        run: node packages/bb-app/npx/stage-package.mjs --version "$PACKAGE_VERSION"
+        run: node packages/room-runtime/npx/stage-package.mjs --version "$PACKAGE_VERSION"
 
       - name: Pack the tarball
         id: pack
-        working-directory: gui/packages/bb-app/dist-publish
+        working-directory: gui/packages/room-runtime/dist-publish
         run: |
           set -euo pipefail
           npm pack --json > pack.json
           tarball_name="$(node -e 'const fs = require("node:fs"); const [entry] = JSON.parse(fs.readFileSync("pack.json", "utf8")); process.stdout.write(entry.filename);')"
           test -f "$tarball_name"
-          tarball_path="${GITHUB_WORKSPACE}/gui/packages/bb-app/dist-publish/${tarball_name}"
+          tarball_path="${GITHUB_WORKSPACE}/gui/packages/room-runtime/dist-publish/${tarball_name}"
           tarball_size="$(stat -c %s "$tarball_path")"
           echo "tarball_name=${tarball_name}" >> "$GITHUB_OUTPUT"
           echo "TARBALL_PATH=${tarball_path}" >> "$GITHUB_ENV"
@@ -156,7 +156,7 @@ jobs:
 
       - name: Smoke the tarball on Node 22
         working-directory: gui
-        run: node packages/bb-app/npx/smoke-tarball.mjs "$TARBALL_PATH"
+        run: node packages/room-runtime/npx/smoke-tarball.mjs "$TARBALL_PATH"
 
       - name: Summarize
         env:
@@ -182,7 +182,7 @@ jobs:
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: cloudroom-npx-${{ steps.version.outputs.version }}
-          path: gui/packages/bb-app/dist-publish/${{ steps.pack.outputs.tarball_name }}
+          path: gui/packages/room-runtime/dist-publish/${{ steps.pack.outputs.tarball_name }}
           if-no-files-found: error
           retention-days: 7
 
@@ -220,7 +220,7 @@ jobs:
             exit 1
           fi
           echo "Smoking ${tarball} with Node $(node --version), npm $(npm --version)"
-          node gui/packages/bb-app/npx/smoke-tarball.mjs "$tarball" 2>&1 | tee smoke-node24.log
+          node gui/packages/room-runtime/npx/smoke-tarball.mjs "$tarball" 2>&1 | tee smoke-node24.log
 
       - name: Upload the smoke log on failure
         if: failure()

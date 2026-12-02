@@ -28,6 +28,13 @@ describe("@cloudroom/templates", () => {
     expect(guide).not.toContain("workspace-write|readonly");
   });
 
+  it("documents revoking an exposed desktop Cloud token", () => {
+    const guide = renderTemplate("roomGuideMachines", {});
+
+    expect(guide).toContain("`sandboxToken` in `cloudroom.json`");
+    expect(guide).toContain("https://www.cloudroom.dev/password");
+  });
+
   it("documents project-aware thread references", () => {
     const guide = renderTemplate("roomGuideThreads", {});
 
@@ -50,10 +57,16 @@ describe("@cloudroom/templates", () => {
     );
   });
 
-  const systemPrompt = (kind: "local" | "cloud", windows = false) =>
+  const systemPrompt = (
+    kind: "local" | "cloud",
+    windows = false,
+    ownCore = false,
+  ) =>
     renderTemplate("standardAgentAppendInstructions", {
       local: kind === "local" ? "on" : "",
       cloud: kind === "cloud" ? "on" : "",
+      sandbox: kind === "cloud" && !ownCore ? "on" : "",
+      ownCore: kind === "cloud" && ownCore ? "on" : "",
       bugReports: "",
       mac: windows ? "" : "on",
       vps: "",
@@ -122,6 +135,26 @@ describe("@cloudroom/templates", () => {
     expect(systemPrompt("local", true) + systemPrompt("cloud", true)).not.toContain("run it on the user's computer");
     expect(systemPrompt("local", true)).not.toContain("read the `computer-use` skill");
     expect(systemPrompt("local", true) + systemPrompt("cloud", true)).not.toContain("Windows computer");
+  });
+
+  it("promises the virtual desktop and sudo only in a Cloud sandbox, not on the user's own Core server (#3106)", () => {
+    const sandbox = systemPrompt("cloud"),
+      ownCore = systemPrompt("cloud", false, true),
+      local = systemPrompt("local");
+    expect(sandbox).toContain("read the `cloud-computer-use` skill.");
+    expect(sandbox).not.toMatch(/own Core server|sudo -n true/u);
+    expect(ownCore).not.toContain("cloud-computer-use");
+    expect(ownCore).toContain(
+      "It has no virtual desktop, so `room-cli computer-use` doesn't work here.",
+    );
+    expect(ownCore).toContain(
+      "sudo works only if its owner allows it. Check with `sudo -n true`.",
+    );
+    expect(ownCore).not.toMatch(/\{\{|\n\n\n/u);
+    // A Local parent reads the Cloud child's destination from the spawn output.
+    expect(local).toContain("Add `--machine cloud` for a Cloud child.");
+    expect(local).toContain("The spawn output says where it runs.");
+    expect(local).not.toContain("in its own cloud sandbox");
   });
 
   it("renders child thread needs-attention messages with blocker summaries", () => {
@@ -202,7 +235,7 @@ describe("@cloudroom/templates", () => {
         "Percent: 50",
         "Keep the goal word for word.",
         "Change it only when the user changed the main goal, or to the past tense once it is reached.",
-        "If the latest reply brought nothing new, keep the state word for word too.",
+        "If none of the agent's replies below changes it, keep the state word for word too.",
         "",
         "Thread name: Fix login",
         "",

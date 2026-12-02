@@ -1,6 +1,10 @@
 import { getNonDestroyedHostByLaunchKey } from "@cloudroom/db";
 import { sweepProviderMachine } from "../machines/provider-orchestration.js";
-import { cancelProviderEnvironmentCreation } from "../environments/environment-engine.js";
+import {
+  cancelProviderEnvironmentCreation,
+  lostWorktreeCheckout,
+  WORKTREE_CHECKOUT_MISSING,
+} from "../environments/environment-engine.js";
 import { getPreparingEnvironment } from "@cloudroom/db";
 import { getThread, type DbTransaction, type EnvironmentRow } from "@cloudroom/db";
 import {
@@ -49,6 +53,7 @@ import {
 import { applyLoggedThreadLifecycleEvent } from "./lifecycle-outcome.js";
 import { runtimeErrorLogFields } from "../lib/error-log-fields.js";
 import { recordAcceptedPromptHistoryEntry } from "../prompt-history.js";
+import { planStampForInput } from "../providers/provider-plan-command.js";
 
 interface RequestThreadProvisionArgs {
   environmentIntent: ThreadProvisionEnvironmentIntent;
@@ -154,6 +159,18 @@ async function startThreadIfEnvironmentReady(
     return;
   }
 
+  // Every first turn, sent or queued, passes here (#2876).
+  const lost = lostWorktreeCheckout(deps, args.environment);
+  if (lost !== null) {
+    failThreadProvisioning(deps, {
+      thread: args.thread,
+      environmentId: args.environment.id,
+      detail: lost,
+      cause: WORKTREE_CHECKOUT_MISSING,
+    });
+    return;
+  }
+
   const workspaceReady = ensureWorkspaceReadyEvent(deps, {
     threadId: args.thread.id,
     environmentId: args.environment.id,
@@ -232,6 +249,7 @@ export function requestThreadProvision(
       environmentId: args.thread.environmentId,
       type: "client/turn/requested",
       input: args.input,
+      ...planStampForInput(deps.db, args.thread, args.input),
       execution: args.execution,
       initiator,
       senderThreadId,
@@ -334,6 +352,7 @@ function appendReprovisionTurnRequest(
             ...(args.inputGroups !== undefined
               ? { inputGroups: args.inputGroups }
               : {}),
+            ...planStampForInput(tx, args.thread, args.input),
             execution: args.execution,
             initiator: args.initiator,
             senderThreadId: args.senderThreadId,

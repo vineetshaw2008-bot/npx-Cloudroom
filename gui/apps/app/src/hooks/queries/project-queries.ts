@@ -66,6 +66,8 @@ interface UseProjectCommandsArgs {
   providerId: string | undefined;
   environmentId: string | null;
   hostId: string | null;
+  /** A Cloud thread, whose sandbox's repo skills join the list (#2629). */
+  threadId?: string | null;
 }
 
 const PROJECT_SOURCE_BRANCHES_LIMIT = 50;
@@ -320,12 +322,14 @@ export function projectCommandsQueryOptions(args: UseProjectCommandsArgs) {
       args.providerId,
       args.environmentId,
       args.hostId,
+      args.threadId ?? null,
     ),
     queryFn: async ({ signal }: { signal: AbortSignal }) => {
       const response = await sdk.projects.commands({
         projectId: requireProjectId(args.projectId, "useProjectCommands"),
         provider: requireProviderId(args.providerId, "useProjectCommands"),
         signal,
+        ...(args.threadId ? { threadId: args.threadId } : {}),
         ...(args.environmentId !== null
           ? { environmentId: args.environmentId }
           : args.hostId !== null
@@ -341,6 +345,8 @@ export function projectCommandsQueryOptions(args: UseProjectCommandsArgs) {
   };
 }
 
+const PROJECT_COMMANDS_STALE_MS = 30_000;
+
 export function useProjectCommands(
   args: UseProjectCommandsArgs,
   options?: QueryOptions,
@@ -355,7 +361,7 @@ export function useProjectCommands(
     ...projectCommandsQueryOptions(args),
     enabled,
     ...TYPEAHEAD_QUERY_POLICY,
-    staleTime: 0,
+    staleTime: PROJECT_COMMANDS_STALE_MS,
     // Preview the project's last saved list until this thread's own list
     // loads. If that load fails, the preview drops and the error shows.
     placeholderData: () =>

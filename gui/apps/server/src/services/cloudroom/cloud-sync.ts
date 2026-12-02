@@ -4,14 +4,15 @@
 import { randomUUID } from "node:crypto";
 import { readFile, rename, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { and, eq, isNull } from "drizzle-orm";
+import { and, eq, isNotNull, isNull } from "drizzle-orm";
 import { z } from "zod";
 import type { Thread } from "@cloudroom/domain";
 import { cloudroomThreads, createRemoteProject, createThread, getProject, getThread, pinThread, projects, setThreadExecutionOverride, threads, updateThread } from "@cloudroom/db";
-import { reasoningLevelSchema } from "@cloudroom/domain";
+import { DIRECTOR_PLUGIN_ID, reasoningLevelSchema } from "@cloudroom/domain";
 import type { AppDeps } from "../../types.js";
 import { emitPluginThreadCreated } from "../plugins/plugin-thread-events.js";
 import { NotificationBuffer } from "../lib/notification-buffer.js";
+import { copyThreadAttachmentsToProject } from "../projects/attachments.js";
 import { ELSEWHERE, type CloudThreadStates } from "./cloud-threads.js";
 import { isCloudProvider } from "./events.js";
 import { cloudRepository } from "./project-copy.js";
@@ -71,6 +72,11 @@ const syncSchema = z.object({
   pins: z.record(z.string(), z.string()).default({}),
   /** Upgraded installs already advanced `cursor` past pins older apps ignored; backfilled once when false. */
   pinsSynced: z.boolean().default(false),
+  /** Existing locally pinned Cloud threads pushed once to the website so rolling disk expiry protects them. */
+  localPinsPushed: z.boolean().default(false),
+  /** Children the user restored here under their archived parent (`--keep-parent`, Undo), by child: the parent they
+   *  keep while it stays archived. Dropped once that's no longer so (`keeps`). */
+  keptParents: z.record(z.string(), z.string()).default({}),
 });
 type SyncState = z.infer<typeof syncSchema>;
 
@@ -101,9 +107,12 @@ export class CloudSync {
   private every = { up: 3_600_000, down: 600_000 };
   private repairs: string[] = [];
   private readonly removing = new Set<string>();
+  /** Kept parents `keptParent` holds before it reads the state: rows applied meanwhile keep them too (`keeps`). */
+  private readonly keeping = new Map<string, string>();
   private flushingDeletes: Promise<void> | null = null;
   private tag = "";
   private pinBackfillUnsupported = false;
+  private localPinPushUnsupported = false;
   constructor(private readonly deps: Pick<AppDeps, "db" | "hub" | "config"> & Partial<Pick<AppDeps, "logger">>, private readonly host: SyncHost) {}
 
   private loadedFor: string | null = null;
@@ -212,10 +221,11 @@ export class CloudSync {
       if ((await this.host.sandboxes.account().catch(() => null))?.userId !== account || state !== await this.state()) return;
       if (page.recheck_ms !== this.every.up || page.recheck_offline_ms !== this.every.down) { this.every = { up: page.recheck_ms, down: page.recheck_offline_ms }; this.schedule(); }
       let stopAt: string | null | undefined;
+      const movedAttachments: { threadId: string; sourceProjectId: string; targetProjectId: string }[] = [];
       this.host.quietly(null, () => {
         for (const [index, row] of page.threads.entries()) {
           try {
-            this.apply(row, state, buffer, first);
+            this.apply(row, state, buffer, first, movedAttachments);
             if (state.failing?.thread === row.thread) state.failing = null;
           } catch (error) {
             this.deps.logger?.warn({ threadId: row.thread, error: error instanceof Error ? error.message : String(error) }, "A Cloud thread could not be applied");
@@ -230,8 +240,9 @@ export class CloudSync {
             state.failing = null;
           }
         }
-        buffer.flushInto(this.deps.hub);
+        if (movedAttachments.length === 0) buffer.flushInto(this.deps.hub);
       });
+      await this.flushMovedAttachments(buffer, movedAttachments);
       if (stopAt !== undefined) {
         state.cursor = stopAt;
         await this.save();
@@ -247,7 +258,17 @@ export class CloudSync {
       }
       await this.save();
     }
+    // Kept parents not saved yet, and ones whose child or parent changed with no row since (a restore, a Teleport, a
+    // delete): saved, or ended, here.
+    const unsaved = this.keeping.size > 0, kept = Object.keys({ ...state.keptParents, ...Object.fromEntries(this.keeping) });
+    if (kept.filter((id) => !this.keeps(state, id)).length || unsaved) await this.save();
+    // Never with the row's values, and a failing logger never stops the sync.
+    if (this.unknownAgent === "seen") {
+      this.unknownAgent = "warned";
+      try { this.deps.logger?.warn("A Cloud thread uses an agent this version of Cloudroom doesn't know, so it isn't shown here. Update Cloudroom."); } catch { /* the log only */ }
+    }
     if (!state.first && !state.pinsSynced) await this.backfillPins(account, state);
+    if (!state.first && !state.localPinsPushed) await this.pushLocalPins(account, state);
     await this.cascadeMissed();
     void this.repair();
   }
@@ -263,18 +284,20 @@ export class CloudSync {
         const page = await this.host.sandboxes.threads(cursor, { pinnedOnly: true });
         if ((await this.host.sandboxes.account().catch(() => null))?.userId !== account || state !== await this.state()) return;
         const buffer = new NotificationBuffer();
+        const movedAttachments: { threadId: string; sourceProjectId: string; targetProjectId: string }[] = [];
         let failed = false;
         this.host.quietly(null, () => {
           for (const row of page.threads) {
             try {
-              this.apply(row, state, buffer, false);
+              this.apply(row, state, buffer, false, movedAttachments);
             } catch (error) {
               failed = true;
               this.deps.logger?.warn({ threadId: row.thread, error: error instanceof Error ? error.message : String(error) }, "A pinned Cloud thread could not be backfilled");
             }
           }
-          buffer.flushInto(this.deps.hub);
+          if (movedAttachments.length === 0) buffer.flushInto(this.deps.hub);
         });
+        await this.flushMovedAttachments(buffer, movedAttachments);
         if (failed) { await this.save(); return; }
         cursor = page.next;
         more = page.more;
@@ -288,9 +311,41 @@ export class CloudSync {
     }
   }
 
+  /** Records a desktop-initiated pin/unpin so `applyPin` doesn't bounce it back on the next thread-changes page. */
+  async notePin(threadId: string, pinnedAt: string | null): Promise<void> {
+    const state = await this.state();
+    if (!state) return;
+    if (pinnedAt) state.pins[threadId] = pinnedAt; else delete state.pins[threadId];
+    await this.save();
+  }
+
+  /** Pushes locally pinned open Cloud threads to the website once so rolling disk expiry protects existing Mac pins. */
+  private async pushLocalPins(account: string, state: SyncState): Promise<void> {
+    if (this.localPinPushUnsupported) return;
+    const pinned = this.deps.db.select({ id: threads.id, pinnedAt: threads.pinnedAt, coreUrl: cloudroomThreads.coreUrl })
+      .from(threads).innerJoin(cloudroomThreads, eq(cloudroomThreads.threadId, threads.id))
+      .where(and(isNotNull(threads.pinnedAt), isNull(threads.archivedAt), isNull(threads.deletedAt))).all()
+      .filter((row) => row.coreUrl === SANDBOX_PREFIX + row.id && row.pinnedAt !== null);
+    try {
+      for (const row of pinned) {
+        if ((await this.host.sandboxes.account().catch(() => null))?.userId !== account || state !== await this.state()) return;
+        const iso = new Date(row.pinnedAt!).toISOString();
+        if (state.pins[row.id] && Date.parse(state.pins[row.id]!) === Date.parse(iso)) continue;
+        await this.host.sandboxes.label(row.id, { v: 2, pinned_at: iso });
+        state.pins[row.id] = iso;
+      }
+      state.localPinsPushed = true;
+      await this.save();
+    } catch (error) {
+      const status = error && typeof error === "object" && "status" in error ? Number((error as { status?: unknown }).status) : 0;
+      if (status === 400) { this.localPinPushUnsupported = true; return; }
+      this.deps.logger?.warn({ error: error instanceof Error ? error.message : String(error) }, "Local Cloud thread pins could not be pushed");
+    }
+  }
+
   /** Applies an agent pin once per timestamp. Marks seen only after SQLite commits, so a failed write retries. */
   private applyPin(row: ThreadChange, state: SyncState, buffer: NotificationBuffer, threadId: string): Thread | null {
-    if (!row.pinned_at || row.pinned_at === state.pins[threadId]) return null;
+    if (!row.pinned_at || row.pinned_at === state.pins[threadId] || (state.pins[threadId] && Date.parse(row.pinned_at) === Date.parse(state.pins[threadId]!))) return null;
     let pinned: Thread | null = null;
     if (row.state === "open" && !getThread(this.deps.db, threadId)?.archivedAt) {
       const at = Date.parse(row.pinned_at);
@@ -300,10 +355,27 @@ export class CloudSync {
     return pinned;
   }
 
+  private async flushMovedAttachments(
+    buffer: NotificationBuffer,
+    movedAttachments: readonly { threadId: string; sourceProjectId: string; targetProjectId: string }[],
+  ): Promise<void> {
+    if (movedAttachments.length === 0) return;
+    await Promise.all(
+      movedAttachments.map((move) => copyThreadAttachmentsToProject(this.deps, move)),
+    );
+    this.host.quietly(null, () => buffer.flushInto(this.deps.hub));
+  }
+
   /** When the page being applied was asked for. */
   private asked = 0;
   /** One row, by itself: adopt it, or bring this computer's copy in line. */
-  private apply(row: ThreadChange, state: SyncState, buffer: NotificationBuffer, first: boolean): void {
+  private apply(
+    row: ThreadChange,
+    state: SyncState,
+    buffer: NotificationBuffer,
+    first: boolean,
+    movedAttachments?: { threadId: string; sourceProjectId: string; targetProjectId: string }[],
+  ): void {
     if (row.state === "deleted") {
       state.deleted = state.deleted.filter((id) => id !== row.thread);
       if (state.account) this.dropPendingDelete(state, state.account, row.thread);
@@ -366,10 +438,13 @@ export class CloudSync {
     const unsent = state.labels[thread.id]?.changes ?? [];
     const fallbackOnly = thread.title === null && row.title === thread.titleFallback;
     if (row.title && row.title !== thread.title && !fallbackOnly && !unsent.includes("title")) updateThread(this.deps.db, buffer, thread.id, { title: row.title });
-    const parent = unsent.includes("parent") ? undefined : this.parentOf(row, thread);
+    const parent = unsent.includes("parent") ? undefined : this.parentOf(row, state, thread);
     if (parent !== undefined && parent !== thread.parentThreadId) updateThread(this.deps.db, buffer, thread.id, { parentThreadId: parent });
     const project = unsent.includes("project") ? null : this.project(row, state);
-    if (project && project !== thread.projectId) updateThread(this.deps.db, buffer, thread.id, { projectId: project });
+    if (project && project !== thread.projectId) {
+      movedAttachments?.push({ threadId: thread.id, sourceProjectId: thread.projectId, targetProjectId: project });
+      updateThread(this.deps.db, buffer, thread.id, { projectId: project });
+    }
     // Another computer's switch: follow the new session from here on, never back to one this thread left.
     if (row.session !== saved.sessionId) {
       this.host.detach(thread.id);
@@ -393,11 +468,22 @@ export class CloudSync {
     }
     // An agent pin applies once per timestamp: a local unpin stays unpinned until an agent pins it again later.
     this.applyPin(row, state, buffer, thread.id);
+    // An older app adopted the account's Cloud Director as a normal visible thread: hide it once upgraded.
+    if (row.director === true && thread.parentThreadId === null) {
+      if (thread.originPluginId !== DIRECTOR_PLUGIN_ID) {
+        this.deps.db.update(threads).set({ originPluginId: DIRECTOR_PLUGIN_ID }).where(eq(threads.id, thread.id)).run();
+      }
+      if (thread.visibility !== "hidden") {
+        updateThread(this.deps.db, buffer, thread.id, { visibility: "hidden" });
+      }
+    }
   }
 
   /** The parent the row asks for here: null for none or a closed one, undefined to keep the current one. A child the
    *  website started stays under a session sharing its linked parent's sandbox. */
-  private parentOf(row: ThreadChange, thread?: Thread): string | null | undefined {
+  private parentOf(row: ThreadChange, state: SyncState, thread?: Thread): string | null | undefined {
+    // The user restored it here under its archived parent (#2928): it stays there while the website links that parent.
+    if (thread && (state.keptParents[thread.id] || this.keeping.has(thread.id)) && this.keeps(state, thread.id, row.parent)) return undefined;
     if (!row.parent) return null;
     const parent = getThread(this.deps.db, row.parent);
     // A closed parent still open here gets its own archive from the list (and its cascade) first: until then the child
@@ -409,6 +495,29 @@ export class CloudSync {
     if (!parent || parent.deletedAt) return undefined;
     const current = thread?.parentThreadId ? binding(this.deps.db, thread.parentThreadId) : null;
     return current && current.coreUrl === SANDBOX_PREFIX + row.parent ? thread!.parentThreadId : parent.id;
+  }
+
+  /** A child restored here under its archived parent (`keptParents`) is still open under it, the parent still archived,
+   *  and the website still links it there (`linked`, from a row: the parent or the sandbox it shares). Otherwise the
+   *  choice ends, so a later archive, move, restore of the parent, or delete of either follows the usual rules. */
+  private keeps(state: SyncState, threadId: string, linked?: string | null): boolean {
+    const held = this.keeping.get(threadId);
+    if (held) { state.keptParents[threadId] = held; this.keeping.delete(threadId); }
+    const thread = getThread(this.deps.db, threadId), parentId = state.keptParents[threadId], parent = parentId ? getThread(this.deps.db, parentId) : null;
+    const holds = Boolean(thread && parent && thread.executionTarget === "cloud" && !thread.archivedAt && !thread.deletedAt && thread.parentThreadId === parent.id
+      && parent.archivedAt && !parent.deletedAt && (linked === undefined || linked === parent.id || binding(this.deps.db, parent.id)?.coreUrl === SANDBOX_PREFIX + linked));
+    if (!holds) delete state.keptParents[threadId];
+    return holds;
+  }
+
+  /** The user restored this Cloud child here and kept it under its archived parent (`--keep-parent`, Undo). Called in
+   *  the restore's own tick: it's held before any wait, so a list already running keeps it too, then saved. */
+  async keptParent(threadId: string): Promise<void> {
+    const parentId = getThread(this.deps.db, threadId)?.parentThreadId;
+    if (!parentId) return;
+    this.keeping.set(threadId, parentId);
+    const state = await this.state();
+    if (state && this.keeps(state, threadId)) await this.save();
   }
 
   /** `homeProject`: same ID, then the GitHub repo, then the same name without another repo; otherwise a new project
@@ -443,16 +552,24 @@ export class CloudSync {
       this.skipped.add(row.thread);
       this.deps.logger?.warn({ threadId: row.thread, projectId: row.project, error: why }, "A launched Cloud thread isn't shown here");
     };
+    // An agent added after this version (#2574): said after the list (`once`), not in it.
+    if (row.harness && !isCloudProvider(row.harness)) this.unknownAgent ??= "seen";
     if (!row.harness || !isCloudProvider(row.harness) || !row.model) return skip("it names no agent or model");
     if (state.deletedProjects.includes(row.project)) return;
     if (this.deps.db.select().from(cloudroomThreads).where(eq(cloudroomThreads.sessionId, row.session)).get()) return;
-    const parent = this.parentOf(row);
+    const parent = this.parentOf(row, state);
     if (parent === undefined) { this.defer(row, state); return; }
     const projectId = this.project(row, state);
     if (!projectId) return skip("its project isn't on this computer");
     const adopted = this.deps.db.transaction((tx) => {
       if (getThread(tx, row.thread)) return null;
-      const thread = createThread(tx, buffer, { id: row.thread, executionTarget: "cloud", projectId, providerId: row.harness!, ...(parent ? { parentThreadId: parent } : {}), title: row.title, titleFallback: row.loop ? "Loop run" : null, status: "idle", createdAt: Date.parse(row.created_at), latestAttentionAt: Date.parse(row.updated_at) });
+      const isDirector = row.director === true && parent === null;
+      const thread = createThread(tx, buffer, {
+        id: row.thread, executionTarget: "cloud", projectId, providerId: row.harness!,
+        ...(parent ? { parentThreadId: parent } : {}),
+        ...(isDirector ? { visibility: "hidden" as const, originPluginId: DIRECTOR_PLUGIN_ID, pluginMetadata: { pluginId: DIRECTOR_PLUGIN_ID, metadata: { role: "director" } } } : {}),
+        title: row.title, titleFallback: row.loop ? "Loop run" : null, status: "idle", createdAt: Date.parse(row.created_at), latestAttentionAt: Date.parse(row.updated_at),
+      });
       tx.insert(cloudroomThreads).values({ threadId: row.thread, coreUrl: SANDBOX_PREFIX + row.thread, sessionId: row.session, startRequestId: row.session.replace(/^cr_/, ""), model: row.model!, reasoning: row.reasoning ?? "medium" }).run();
       return thread;
     });
@@ -488,6 +605,8 @@ export class CloudSync {
   private readonly missed = new Set<string>();
   /** Launches already warned about as not shown here (`adopt`). */
   private readonly skipped = new Set<string>();
+  /** A row named an agent this version doesn't know (`adopt`): said once per app run, after the list. */
+  private unknownAgent: "seen" | "warned" | null = null;
   private openChildren(threadId: string): boolean {
     return Boolean(this.deps.db.select({ id: threads.id }).from(threads).where(and(eq(threads.parentThreadId, threadId), isNull(threads.archivedAt), isNull(threads.deletedAt))).limit(1).get());
   }
@@ -533,12 +652,14 @@ export class CloudSync {
     const state = await this.state();
     if (!state?.deferred[threadId]) return;
     const buffer = new NotificationBuffer();
+    const movedAttachments: { threadId: string; sourceProjectId: string; targetProjectId: string }[] = [];
     this.host.quietly(null, () => {
       const waiting = state.deferred[threadId] ?? [];
       delete state.deferred[threadId];
-      for (const child of waiting) this.apply(child as ThreadChange, state, buffer, false);
-      buffer.flushInto(this.deps.hub);
+      for (const child of waiting) this.apply(child as ThreadChange, state, buffer, false, movedAttachments);
+      if (movedAttachments.length === 0) buffer.flushInto(this.deps.hub);
     });
+    await this.flushMovedAttachments(buffer, movedAttachments);
     await this.save();
   }
 
@@ -579,6 +700,8 @@ export class CloudSync {
     delete state.labels[threadId];
     delete state.efforts[threadId];
     delete state.pins[threadId];
+    delete state.keptParents[threadId];
+    this.keeping.delete(threadId);
     await this.save();
   }
 

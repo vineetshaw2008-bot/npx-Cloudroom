@@ -4,6 +4,7 @@ import type { PromptTextMention, ReasoningLevel } from "@cloudroom/domain";
 import { TextSelection } from "@tiptap/pm/state";
 import { EditorView } from "@tiptap/pm/view";
 import {
+  Activity,
   createRef,
   useLayoutEffect,
   useRef,
@@ -68,13 +69,14 @@ import {
   promptModelShortcuts,
   arePromptEditorValuesEqual,
   suppressPromptEditorAnchorActivation,
+  type ControlledTypeaheadConfig,
   type PromptBoxAction,
   type PromptBoxHandle,
   type PromptVoiceConfig,
-  type TypeaheadConfig,
 } from "./PromptBoxInternal";
 import {
   promptMentionClipboardDataAttributes,
+  promptMentionClipboardHtml,
   serializedTextForPromptMentionResource,
 } from "./mentions/prompt-mention-clipboard";
 import { orderPromptMentionSuggestions } from "@/hooks/promptMentionCandidates";
@@ -145,12 +147,12 @@ function buildTypeaheadConfig({
   commandSuggestions = [],
   onCommandQueryChange = () => {},
 }: {
-  mentionTriggers?: TypeaheadConfig["mention"]["triggers"];
+  mentionTriggers?: ControlledTypeaheadConfig["mention"]["triggers"];
   mentionSuggestions?: readonly PromptMentionSuggestion[];
-  onMentionQueryChange?: TypeaheadConfig["mention"]["onQueryChange"];
-  commandSuggestions?: TypeaheadConfig["command"]["suggestions"];
+  onMentionQueryChange?: ControlledTypeaheadConfig["mention"]["onQueryChange"];
+  commandSuggestions?: ControlledTypeaheadConfig["command"]["suggestions"];
   onCommandQueryChange?: (query: string | null) => void;
-} = {}): TypeaheadConfig {
+} = {}): ControlledTypeaheadConfig {
   return {
     mention: {
       triggers: mentionTriggers,
@@ -167,9 +169,6 @@ function buildTypeaheadConfig({
       suggestions: commandSuggestions,
       isLoading: false,
       isError: false,
-      hasMore: false,
-      isLoadingMore: false,
-      loadMore: () => {},
       onQueryChange: onCommandQueryChange,
     },
   };
@@ -275,13 +274,13 @@ function renderPromptBox(
   initialValue: string,
   options: {
     initialMentionRanges?: PromptTextMention[];
-    mentionTriggers?: TypeaheadConfig["mention"]["triggers"];
+    mentionTriggers?: ControlledTypeaheadConfig["mention"]["triggers"];
     mentionSuggestions?: readonly PromptMentionSuggestion[];
-    commandSuggestions?: TypeaheadConfig["command"]["suggestions"];
+    commandSuggestions?: ControlledTypeaheadConfig["command"]["suggestions"];
     reasoning?: PromptBoxProps["reasoning"];
     fastMode?: PromptBoxProps["fastMode"];
     modelShortcuts?: PromptBoxProps["modelShortcuts"];
-    commandOverrides?: Partial<TypeaheadConfig["command"]>;
+    commandOverrides?: Partial<ControlledTypeaheadConfig["command"]>;
     onAttachFiles?: (files: File[]) => Promise<void> | void;
   } = {},
 ) {
@@ -610,6 +609,35 @@ describe("PromptBoxInternal controlled value sync", () => {
         ],
       }),
     ).toBe(false);
+  });
+
+  it("keeps recent edits when a hidden thread's editor is rebuilt", async () => {
+    // Switching threads hides the old one in <Activity>, which destroys its editor.
+    const promptBoxRef = createRef<PromptBoxHandle>();
+    function Harness({ hidden }: { hidden: boolean }) {
+      const [value, setValue] = useState("older draft");
+      return (
+        <Activity mode={hidden ? "hidden" : "visible"}>
+          <PromptBoxInternal
+            {...createPromptBoxProps({ value, promptBoxRef })}
+            onChange={setValue}
+          />
+        </Activity>
+      );
+    }
+    const view = render(<Harness hidden={false} />);
+    await focusPromptEnd(promptBoxRef);
+    await act(async () =>
+      promptBoxRef.current?.insertTextAtCursor(" plus edits"),
+    );
+    view.rerender(<Harness hidden />);
+    await act(() => new Promise((resolve) => setTimeout(resolve, 20)));
+    view.rerender(<Harness hidden={false} />);
+    await act(() => new Promise((resolve) => setTimeout(resolve, 20)));
+
+    expect(getPromptEditorElement().textContent).toBe("older draft plus edits");
+    fireEvent.keyDown(getPromptEditorElement(), { key: "z", ctrlKey: true });
+    expect(getPromptEditorElement().textContent).toBe("older draft plus edits");
   });
 
   it("suppresses and restores plugin customizations without remounting the editor", () => {
@@ -4099,6 +4127,71 @@ describe("PromptBoxInternal prompt actions", () => {
     expect(onAttachFiles).toHaveBeenCalledWith([image]);
   });
 
+  it("names an image that an Android keyboard pastes without a name", async () => {
+    const onAttachFiles = vi.fn().mockResolvedValue(undefined);
+    const { promptBoxRef } = renderPromptBox("", { onAttachFiles });
+
+    await focusPromptEnd(promptBoxRef);
+    pasteClipboard({
+      files: [
+        new File(["one"], "", { type: "image/png" }),
+        new File(["two"], "", { type: "image/jpeg" }),
+        new File(["three"], "notes.txt", { type: "text/plain" }),
+      ],
+    });
+
+    await waitFor(() => expect(onAttachFiles).toHaveBeenCalled());
+    const files: File[] = onAttachFiles.mock.calls[0]![0];
+    expect(files.map(({ name, type }) => [name, type])).toEqual([
+      ["pasted-image.png", "image/png"],
+      ["pasted-image-2.jpg", "image/jpeg"],
+      ["notes.txt", "text/plain"],
+    ]);
+    expect(await files[0]!.text()).toBe("one");
+  });
+
+  it("attaches the copied image from Paste image on a touch device", async () => {
+    const clipboard = Object.getOwnPropertyDescriptor(navigator, "clipboard");
+    const restoreMatchMedia = mockPointerCoarse(true);
+    const read = vi.fn().mockResolvedValue([
+      { types: ["text/plain"], getType: async () => new Blob(["text"]) },
+    ]);
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { read },
+    });
+    const tapPasteImage = async () => {
+      fireEvent.click(screen.getByRole("button", { name: "Prompt actions" }));
+      fireEvent.click(await screen.findByText("Paste image"));
+    };
+    try {
+      const onAttachFiles = vi.fn().mockResolvedValue(undefined);
+      renderPromptBox("", { onAttachFiles });
+
+      await tapPasteImage();
+      expect(await screen.findByText(/No image on the clipboard/)).toBeTruthy();
+      expect(onAttachFiles).not.toHaveBeenCalled();
+
+      read.mockResolvedValue([
+        {
+          types: ["text/html", "image/png"],
+          getType: async (type: string) => new Blob(["image"], { type }),
+        },
+      ]);
+      await tapPasteImage();
+      await waitFor(() => expect(onAttachFiles).toHaveBeenCalled());
+      const files: File[] = onAttachFiles.mock.calls[0]![0];
+      expect(files.map(({ name, type }) => [name, type])).toEqual([
+        ["pasted-image.png", "image/png"],
+      ]);
+      expect(screen.queryByText(/No image on the clipboard/)).toBeNull();
+    } finally {
+      restoreMatchMedia();
+      if (clipboard) Object.defineProperty(navigator, "clipboard", clipboard);
+      else Reflect.deleteProperty(navigator, "clipboard");
+    }
+  });
+
   it("pastes deeply nested clipboard html without overflowing the stack", async () => {
     const { changes, promptBoxRef } = renderPromptBox("");
     const depth = 2_000;
@@ -4174,6 +4267,35 @@ describe("PromptBoxInternal prompt actions", () => {
       "Build a plugin capability like @Inline actions using bb's Plugin Guide. " +
         "Build a plugin capability like @Thread side-panel tabs using bb's Plugin Guide. ",
     );
+  });
+
+  it("pastes a copied thread mention as a pill with a trailing space even when its title starts with >", async () => {
+    const { changes, promptBoxRef } = renderPromptBox("");
+    const resource = {
+      kind: "thread" as const,
+      threadId: "thr_copy",
+      projectId: "proj_copy",
+      label: '> Fix "bugs" & <b>stuff</b>',
+    };
+
+    await focusPromptEnd(promptBoxRef);
+    pasteClipboard({
+      html: promptMentionClipboardHtml(resource),
+      plainText: resource.label,
+    });
+
+    await waitFor(() =>
+      expect(latestChange(changes)?.mentions).toEqual([
+        { start: 0, end: "@thread:thr_copy".length, resource },
+      ]),
+    );
+    expect(latestValue(changes)).toBe("@thread:thr_copy ");
+    expect(getPromptEditorElement().querySelector("blockquote")).toBeNull();
+    expect(
+      getPromptEditorElement().querySelector(
+        '[data-prompt-mention-serialized-text="@thread:thr_copy"]',
+      )?.textContent,
+    ).toBe(resource.label);
   });
 
   it("opens the file picker from the prompt actions menu", async () => {
@@ -4662,7 +4784,11 @@ describe("PromptBoxInternal command typeahead submit", () => {
     argumentHint: null,
   };
 
-  function renderCommandPromptBox(suggestion: ProviderCommandSuggestion) {
+  function renderCommandPromptBox(
+    suggestion: ProviderCommandSuggestion,
+    appCommands?: PromptBoxProps["appCommands"],
+    footerStart?: PromptBoxProps["footerStart"],
+  ) {
     const onSubmit = vi.fn();
     const changes: PromptChange[] = [];
     const promptBoxRef = createRef<PromptBoxHandle>();
@@ -4694,14 +4820,13 @@ describe("PromptBoxInternal command typeahead submit", () => {
               suggestions: [suggestion],
               isLoading: false,
               isError: false,
-              hasMore: false,
-              isLoadingMore: false,
-              loadMore: () => {},
               onQueryChange: () => {},
             },
           }}
           mentionMenuPlacement="bottom"
           promptBoxRef={promptBoxRef}
+          appCommands={appCommands}
+          footerStart={footerStart}
         />
       );
     }
@@ -4751,9 +4876,13 @@ describe("PromptBoxInternal command typeahead submit", () => {
     ]);
   });
 
-  it("does not submit when a non-built-in command is selected with Enter", async () => {
+  it.each([
+    ["a non-built-in command", userSkillSuggestion],
+    // A harness command that takes arguments waits for them (Codex's /review).
+    ["a built-in command that takes arguments", { ...compactSuggestion, name: "review", argumentHint: "[instructions]" }],
+  ])("does not submit when %s is selected with Enter", async (_label, suggestion) => {
     const { changes, onSubmit, promptBoxRef } =
-      renderCommandPromptBox(userSkillSuggestion);
+      renderCommandPromptBox(suggestion);
     await openCommandMenu(promptBoxRef, "/review", "review");
 
     await act(async () => {
@@ -4764,8 +4893,59 @@ describe("PromptBoxInternal command typeahead submit", () => {
     expect(onSubmit).not.toHaveBeenCalled();
     expect(latestChange(changes)?.mentions?.[0]?.resource).toMatchObject({
       name: "review",
-      origin: "user",
+      origin: suggestion.origin,
     });
+  });
+
+  it("runs a view's /status row, shown once typed, and sends nothing", async () => {
+    const opened = vi.fn();
+    const { onSubmit, promptBoxRef } = renderCommandPromptBox(userSkillSuggestion, [
+      { name: "status", description: "Usage and limits", alias: true, onSelect: opened },
+    ]);
+    await openCommandMenu(promptBoxRef, "/status", "Usage and limits");
+
+    await act(async () => {
+      fireEvent.keyDown(getPromptEditorElement(), { key: "Enter" });
+    });
+    await act(async () => {});
+
+    expect(opened).toHaveBeenCalledTimes(1);
+    expect(onSubmit).not.toHaveBeenCalled();
+  });
+
+  it("runs the Loop action from /loop: its pill, then what the loop should do", async () => {
+    const { changes, onSubmit, promptBoxRef } = renderCommandPromptBox(
+      userSkillSuggestion,
+      [{ name: "loop", description: "Create a loop", action: AUTOMATION_PROMPT_ACTION }],
+    );
+    await openCommandMenu(promptBoxRef, "/loop", "Create a loop");
+
+    await act(async () => {
+      fireEvent.keyDown(getPromptEditorElement(), { key: "Enter" });
+    });
+    await act(async () => {});
+
+    expect(onSubmit).not.toHaveBeenCalled();
+    expect(latestValue(changes)).toBe("/loop ");
+    expect(latestChange(changes)?.mentions?.[0]?.resource).toMatchObject({ name: "loop", origin: "user" });
+  });
+
+  // /thinking is Pi's name for the same control.
+  it.each(["/effort", "/thinking"])("opens the composer's own effort control from %s, sending nothing", async (token) => {
+    const opened = vi.fn();
+    const { changes, onSubmit, promptBoxRef } = renderCommandPromptBox(
+      userSkillSuggestion,
+      [{ name: "effort", description: "Reasoning", opens: "effort", current: "Medium" }],
+      <button type="button" aria-label="Reasoning effort: Medium" onPointerDown={opened} />,
+    );
+    await openCommandMenu(promptBoxRef, token, "Medium");
+
+    await act(async () => {
+      fireEvent.keyDown(getPromptEditorElement(), { key: "Enter" });
+    });
+    await waitFor(() => expect(opened).toHaveBeenCalledTimes(1));
+    expect(onSubmit).not.toHaveBeenCalled();
+    expect(latestValue(changes)).toBe("");
   });
 
   it("does not submit when a built-in command is selected with Tab", async () => {

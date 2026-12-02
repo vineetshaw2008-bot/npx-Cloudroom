@@ -25,15 +25,18 @@ import type {
   TimelineRow,
   TimelineSystemOperationKind,
 } from "@cloudroom/server-contract";
-import type { ThreadChatMessageReference } from "@get-bb/plugin-sdk";
+import type { ThreadChatMessageReference } from "@cloudroom/plugin-sdk";
 import {
   activityIntentTitleGlyph,
+  analyzeComputerUseChapter,
   assertNever,
   buildTimelineActivityIntentTitles,
   buildTimelineRowTitle,
   buildTimelineViewRows,
   createTimelineViewRowsCache,
+  findActiveComputerUseChapterId,
   findActiveLatestBundleId,
+  isComputerUseRow,
   workRowGlyph,
   workRowPluginGlyph,
   workRowPresentation,
@@ -44,9 +47,9 @@ import {
   type TimelineTitle,
   type TimelineViewTurnRow,
   type TimelineViewWorkRow,
+  type TimelineWorkSummaryRow,
 } from "@cloudroom/thread-view";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
-import { useIsCompactViewport } from "@cloudroom/shared-ui/hooks/use-compact-viewport";
 import {
   collectTimelineAutoExpansionRowIds,
   isNonExpandableSummary,
@@ -77,6 +80,7 @@ import {
 import { TimelineSelectionMenu } from "./TimelineSelectionMenu.js";
 import type { MessageProseSelection } from "./SelectableMessageProse.js";
 import { TimelineReasoningDetail } from "./TimelineReasoningDetail.js";
+import { ComputerUseChapterRow } from "./ComputerUseChapterRow.js";
 import { ExpandableTimelineRow } from "./ExpandableTimelineRow.js";
 import {
   MissingProviderCliRow,
@@ -280,6 +284,7 @@ interface TimelineUnreadDividerProps {
 }
 
 interface TimelineRowViewProps {
+  activeComputerUseChapterId: string | null;
   activeLatestBundleId: string | null;
   compactActivityIntents: boolean;
   row: ThreadTimelineViewRow;
@@ -588,6 +593,7 @@ function areTimelineRowViewPropsEqual(
     previous.scopeActive === next.scopeActive &&
     previous.showAssistantMessageActions === next.showAssistantMessageActions &&
     previous.spacing === next.spacing &&
+    previous.activeComputerUseChapterId === next.activeComputerUseChapterId &&
     previous.activeLatestBundleId === next.activeLatestBundleId &&
     (previous.row === next.row ||
       timelineRowRenderSignature(previous.row) ===
@@ -683,12 +689,47 @@ function timelineHeightSnapRevision(rows: readonly TimelineRow[]): string {
   return joinSignatureParts([firstRowId, "active"]);
 }
 
-function useTimelineViewRowsCache(): GetTimelineViewRows {
-  const cacheRef = useRef(createTimelineViewRowsCache());
+const TIMELINE_VIEW_ROWS_CACHE_LIMIT = 24;
+const timelineViewRowsCacheByThread = new Map<
+  string,
+  ReturnType<typeof createTimelineViewRowsCache>
+>();
+
+function getSharedTimelineViewRowsCache(
+  threadId: string,
+): ReturnType<typeof createTimelineViewRowsCache> {
+  const existing = timelineViewRowsCacheByThread.get(threadId);
+  if (existing !== undefined) {
+    timelineViewRowsCacheByThread.delete(threadId);
+    timelineViewRowsCacheByThread.set(threadId, existing);
+    return existing;
+  }
+  const created = createTimelineViewRowsCache();
+  timelineViewRowsCacheByThread.set(threadId, created);
+  if (timelineViewRowsCacheByThread.size > TIMELINE_VIEW_ROWS_CACHE_LIMIT) {
+    const oldestKey = timelineViewRowsCacheByThread.keys().next().value;
+    if (oldestKey !== undefined) {
+      timelineViewRowsCacheByThread.delete(oldestKey);
+    }
+  }
+  return created;
+}
+
+function useTimelineViewRowsCache(
+  threadId: string | undefined,
+): GetTimelineViewRows {
+  const fallbackCacheRef = useRef<ReturnType<
+    typeof createTimelineViewRowsCache
+  > | null>(null);
   return useCallback<GetTimelineViewRows>(
-    (rawRows, options) =>
-      buildTimelineViewRows(rawRows, { ...options, cache: cacheRef.current }),
-    [],
+    (rawRows, options) => {
+      const cache =
+        threadId !== undefined
+          ? getSharedTimelineViewRowsCache(threadId)
+          : (fallbackCacheRef.current ??= createTimelineViewRowsCache());
+      return buildTimelineViewRows(rawRows, { ...options, cache });
+    },
+    [threadId],
   );
 }
 
@@ -1556,6 +1597,19 @@ function leadingIconStyleForRow(
   return presentationTintStyle(workRowPresentation(row));
 }
 
+function leadingIconClassNameForRow(
+  row: ThreadTimelineViewRow,
+): string | undefined {
+  if (
+    row.kind === "work" &&
+    row.status === "pending" &&
+    isComputerUseRow(row)
+  ) {
+    return "bb-sidebar-computer-use-laptop";
+  }
+  return undefined;
+}
+
 function useLeadingIconUrlForRow(
   row: ThreadTimelineViewRow,
 ): string | undefined {
@@ -1565,6 +1619,7 @@ function useLeadingIconUrlForRow(
 }
 
 function TimelineRowView({
+  activeComputerUseChapterId,
   activeLatestBundleId,
   compactActivityIntents,
   row,
@@ -1677,6 +1732,27 @@ function TimelineRowView({
     );
   }
 
+  if (row.kind === "bundle-summary" || row.kind === "step-summary") {
+    const isActiveChapter =
+      scopeActive &&
+      (row.status === "pending" ||
+        row.id === activeComputerUseChapterId ||
+        isActiveLatestBundleSummary({
+          activeLatestBundleId,
+          row,
+          scopeActive,
+        }));
+    if (analyzeComputerUseChapter(row, { active: isActiveChapter }) !== null) {
+      return (
+        <ComputerUseChapterTimelineRowView
+          row={row}
+          active={isActiveChapter}
+          horizontalPadding={horizontalPadding}
+        />
+      );
+    }
+  }
+
   if (titleState.kind === "compact-activity-intents") {
     return (
       <>
@@ -1726,6 +1802,7 @@ function TimelineRowView({
   if (!isRowExpandable(row) && pluginRendererSlot === null) {
     const staticLeadingIcon = leadingIconForRow(row);
     const staticLeadingIconStyle = leadingIconStyleForRow(row);
+    const staticLeadingIconClassName = leadingIconClassNameForRow(row);
     return (
       <TimelineStaticRowHeader
         horizontalPadding={horizontalPadding}
@@ -1740,6 +1817,7 @@ function TimelineRowView({
             icon={staticLeadingIcon}
             iconUrl={staticLeadingIconUrl}
             style={staticLeadingIconStyle}
+            className={staticLeadingIconClassName}
           />
           <TimelineTitleView
             title={titleState.title}
@@ -1768,6 +1846,54 @@ const MemoizedTimelineRowView = memo(
   TimelineRowView,
   areTimelineRowViewPropsEqual,
 );
+
+function ComputerUseChapterTimelineRowView({
+  row,
+  active,
+  horizontalPadding,
+}: {
+  row: TimelineWorkSummaryRow;
+  active: boolean;
+  horizontalPadding: TimelineRowHorizontalPadding;
+}) {
+  const {
+    onTitleAction,
+    resolveImageViewSrc,
+    resolveSegmentLinkHref,
+    workspaceRootPath,
+  } = useTimelineRendererStaticContext();
+  const { initialAutoExpandedRowIds, liveAutoExpandedRowIds } =
+    useTimelineTurnStateContext();
+  const searchExpandedRowIds = useContext(TimelineSearchExpansionContext);
+  const renderWorkRowBody = useCallback(
+    (workRow: TimelineViewWorkRow) => (
+      <WorkRowBodyWithPluginRenderer
+        row={workRow}
+        resolveImageViewSrc={resolveImageViewSrc}
+        workspaceRootPath={workspaceRootPath}
+      />
+    ),
+    [resolveImageViewSrc, workspaceRootPath],
+  );
+
+  return (
+    <ComputerUseChapterRow
+      row={row}
+      active={active}
+      horizontalPadding={horizontalPadding}
+      autoExpanded={
+        liveAutoExpandedRowIds.has(row.id) ||
+        initialAutoExpandedRowIds.has(row.id)
+      }
+      forceExpanded={searchExpandedRowIds.has(row.id)}
+      resolveImageViewSrc={resolveImageViewSrc}
+      workspaceRootPath={workspaceRootPath}
+      renderWorkRowBody={renderWorkRowBody}
+      onTitleAction={onTitleAction}
+      resolveSegmentLinkHref={resolveSegmentLinkHref}
+    />
+  );
+}
 
 function TimelineExpandableRowView({
   activeLatestBundleId,
@@ -1806,6 +1932,7 @@ function TimelineExpandableRowView({
   const leadingIcon = leadingIconForRow(row);
   const leadingIconUrl = useLeadingIconUrlForRow(row);
   const leadingIconStyle = leadingIconStyleForRow(row);
+  const leadingIconClassName = leadingIconClassNameForRow(row);
 
   return (
     <ExpandableTimelineRow
@@ -1831,6 +1958,7 @@ function TimelineExpandableRowView({
       }
       leadingIconUrl={leadingIconUrl}
       leadingIconStyle={leadingIconStyle}
+      leadingIconClassName={leadingIconClassName}
       autoExpanded={
         liveAutoExpandedRowIds.has(row.id) ||
         initialAutoExpandedRowIds.has(row.id) ||
@@ -2024,13 +2152,9 @@ function TimelineRowItemWrapper({
     <div
       ref={composedRef}
       data-timeline-row-id={row.id}
+      data-timeline-row-seq={row.sourceSeqStart}
       data-timeline-window-key={row.id}
       data-index={windowedState.itemIndex}
-      data-timeline-windowed-realized={
-        windowedState.windowingEnabled
-          ? String(windowedState.isRealized)
-          : undefined
-      }
       className={
         isTopLevel && !windowedState.windowingEnabled
           ? TOP_LEVEL_TIMELINE_ROW_INTRINSIC_SIZE_CLASS_NAME
@@ -2080,7 +2204,6 @@ function TimelineRowsList({
   unreadDividerPlacement,
 }: TimelineRowsListProps) {
   const { threadId } = useTimelineRendererStaticContext();
-  const isCompactViewport = useIsCompactViewport();
   const bottomAnchor = useBottomAnchoredScroll();
   const scrollRestoreRowId = useContext(TimelineScrollRestoreRowIdContext);
   const detailScrollRoot = useContext(TimelineWindowingScrollRootContext);
@@ -2101,6 +2224,10 @@ function TimelineRowsList({
     () => findActiveLatestBundleId(rows),
     [rows],
   );
+  const activeComputerUseChapterId = useMemo(
+    () => findActiveComputerUseChapterId(rows),
+    [rows],
+  );
   const items = useMemo(
     () =>
       buildTimelineRowsListItems({ rows, scopeActive, unreadDividerPlacement }),
@@ -2112,6 +2239,9 @@ function TimelineRowsList({
     const lastItem = items.at(-1);
     if (lastItem !== undefined) {
       keys.add(timelineRowsListItemKey(lastItem));
+    }
+    if (activeComputerUseChapterId !== null) {
+      keys.add(activeComputerUseChapterId);
     }
     for (const item of items) {
       if (item.kind === "unread-divider") {
@@ -2133,6 +2263,7 @@ function TimelineRowsList({
     }
     return keys;
   }, [
+    activeComputerUseChapterId,
     items,
     scrollRestoreRowId,
     spacing,
@@ -2178,9 +2309,7 @@ function TimelineRowsList({
             getScrollElement={getWindowingScrollElement}
             itemKeys={itemKeys}
             measurements={measurements}
-            minItemCount={
-              spacing === "top-level" ? (isCompactViewport ? 40 : 60) : 20
-            }
+            minItemCount={spacing === "top-level" ? 25 : 20}
             renderItem={(index, windowedState) => {
               const item = items[index];
               if (item === undefined) {
@@ -2193,18 +2322,11 @@ function TimelineRowsList({
                     ref={windowedState.itemRef}
                     data-index={windowedState.itemIndex}
                     data-timeline-window-key={`divider:${item.id}`}
-                    data-timeline-windowed-realized={
-                      windowedState.windowingEnabled
-                        ? String(windowedState.isRealized)
-                        : undefined
-                    }
                     style={windowedState.itemStyle}
                   >
-                    {windowedState.isRealized ? (
-                      <TimelineUnreadDivider
-                        autoScroll={unreadDividerAutoScroll}
-                      />
-                    ) : null}
+                    <TimelineUnreadDivider
+                      autoScroll={unreadDividerAutoScroll}
+                    />
                   </div>
                 );
               }
@@ -2216,18 +2338,17 @@ function TimelineRowsList({
                     spacing={spacing}
                     windowedState={windowedState}
                   >
-                    {windowedState.isRealized ? (
-                      <TimelineWarningGroup
-                        rows={item.rows}
-                        rowProps={{
-                          activeLatestBundleId,
-                          compactActivityIntents,
-                          scopeActive,
-                          showAssistantMessageActions,
-                          spacing,
-                        }}
-                      />
-                    ) : null}
+                    <TimelineWarningGroup
+                      rows={item.rows}
+                      rowProps={{
+                        activeComputerUseChapterId,
+                        activeLatestBundleId,
+                        compactActivityIntents,
+                        scopeActive,
+                        showAssistantMessageActions,
+                        spacing,
+                      }}
+                    />
                   </TimelineRowItemWrapper>
                 );
               }
@@ -2238,16 +2359,15 @@ function TimelineRowsList({
                   spacing={spacing}
                   windowedState={windowedState}
                 >
-                  {windowedState.isRealized ? (
-                    <MemoizedTimelineRowView
-                      activeLatestBundleId={activeLatestBundleId}
-                      row={item.row}
-                      scopeActive={scopeActive}
-                      showAssistantMessageActions={showAssistantMessageActions}
-                      spacing={spacing}
-                      compactActivityIntents={compactActivityIntents}
-                    />
-                  ) : null}
+                  <MemoizedTimelineRowView
+                    activeComputerUseChapterId={activeComputerUseChapterId}
+                    activeLatestBundleId={activeLatestBundleId}
+                    row={item.row}
+                    scopeActive={scopeActive}
+                    showAssistantMessageActions={showAssistantMessageActions}
+                    spacing={spacing}
+                    compactActivityIntents={compactActivityIntents}
+                  />
                 </TimelineRowItemWrapper>
               );
             }}
@@ -2268,7 +2388,7 @@ function ThreadTimelineRowsComponent(props: ThreadTimelineRowsProps) {
 }
 
 function ThreadTimelineRowsForTimelineView(props: ThreadTimelineRowsProps) {
-  const getViewRows = useTimelineViewRowsCache();
+  const getViewRows = useTimelineViewRowsCache(props.threadId);
   const [windowingMeasurements] = useState(() => new Map<string, number>());
   const rows = useMemo(
     () => getViewRows(props.timelineRows),

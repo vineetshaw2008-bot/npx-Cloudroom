@@ -19,6 +19,7 @@ import {
 } from "../src/data/pending-interactions.js";
 import {
   appendDaemonEventsInTransaction,
+  countContextCompactions,
   getFirstParentedTimelineBoundarySequence,
   hasTimelineGroupingContextRowsInRange,
   listStoredEventRowsInSequenceRange,
@@ -417,6 +418,33 @@ describe("slow query index plans", () => {
     db.$client.close();
   });
 
+  it("counts compaction turns through the type indexes, not a whole-thread walk (#3136)", () => {
+    const { db, thread } = setup();
+    const compaction = (sequence: number, turn: string, type = "thread/compacted", parentToolCallId: string | null = null) => ({
+      data: "{}", itemId: null, itemKind: type === "item/completed" ? "contextCompaction" : null, parentToolCallId,
+      scope: turnScope(turn), sequence, threadId: thread.id, type,
+    });
+    insertEvents(db, noopNotifier, [
+      compaction(1, "turn_before_start"),
+      compaction(2, "turn_a"),
+      compaction(3, "turn_a", "item/completed"),
+      compaction(4, "turn_b", "item/completed"),
+      compaction(5, "turn_nested", "turn/started", "tool_1"),
+      compaction(6, "turn_nested"),
+      compaction(7, "turn_c", "thread/compacted", "tool_2"),
+    ] as Parameters<typeof insertEvents>[2]);
+
+    const captured = captureStatements(db, () => {
+      expect(countContextCompactions(db, { threadId: thread.id, sequenceStart: 2 })).toBe(2);
+    });
+    const details = captured.map((query) => queryPlanDetails({ db, ...query })).join("\n");
+    expect(details).toMatch(/events_thread_type_sequence_idx \(thread_id=\? AND type=\? AND sequence>\?\)/u);
+    expect(details).toMatch(/events_thread_type_item_kind_sequence_idx \(thread_id=\? AND type=\? AND item_kind=\? AND sequence>\?\)/u);
+    expect(details).not.toMatch(/events_thread_sequence_idx/u);
+
+    db.$client.close();
+  });
+
   it("looks up completed turns by thread and turn key", () => {
     const { db, thread } = setup();
     insertEvents(
@@ -591,8 +619,12 @@ describe("slow query index plans", () => {
     expect(details).toMatch(
       /SEARCH root_start (?:EXISTS )?USING (?:COVERING )?INDEX events_thread_turn_type_item_sequence_idx \(thread_id=\? AND turn_id=\? AND type=\?\)/u,
     );
+    // Items with children first, then their root rows by item id (#2898).
     expect(details).toMatch(
-      /SEARCH events USING (?:COVERING )?INDEX events_delegating_item_lookup_idx/u,
+      /SEARCH events USING COVERING INDEX events_parent_tool_call_thread_parent_sequence_idx/u,
+    );
+    expect(details).toMatch(
+      /SEARCH parent USING INDEX events_delegating_item_lookup_idx \(thread_id=\? AND item_id=\?/u,
     );
 
     db.$client.close();

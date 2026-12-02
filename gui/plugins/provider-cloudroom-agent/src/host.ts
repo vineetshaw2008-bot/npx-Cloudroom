@@ -1,8 +1,8 @@
 import { randomUUID } from "node:crypto";
 import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { experimental_defineProviderBridge } from "@get-bb/plugin-sdk/provider-bridge";
-import { piProviderBridgeDefinition } from "bb-plugin-provider-pi/src/bridge/bridge.js";
+import { experimental_defineProviderBridge } from "@cloudroom/plugin-sdk/provider-bridge";
+import { piProviderBridgeDefinition } from "room-plugin-provider-pi/src/bridge/bridge.js";
 
 // Cloudroom Agent is Pi with one model, the one Cloudroom hosts (docs/scopes/cloudroom-agent.md). It runs the Pi
 // provider's own bridge, in a Pi home of its own: it never reads or changes the user's Pi logins, models, or settings,
@@ -60,7 +60,7 @@ type Grant = { token: string; baseUrl: string; model: Model };
 /** What Pi is told before the first token arrives, so the model lists at once. The website's own answer replaces it. */
 const FIRST: Omit<Grant, "token"> = {
   baseUrl: "https://www.cloudroom.dev/api/inference",
-  model: { id: "cloudroom-agent", name: "Cloudroom Agent", reasoning: true, input: ["text", "image"], contextWindow: 256_000, maxTokens: 32_000, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, compat: { allowEmptySignature: true } },
+  model: { id: "cloudroom-agent", name: "Cloudroom Agent", reasoning: true, input: ["text", "image"], contextWindow: 256_000, maxTokens: 16_000, cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 }, compat: { allowEmptySignature: true } },
 };
 
 function grantOf(line: string): Grant | null {

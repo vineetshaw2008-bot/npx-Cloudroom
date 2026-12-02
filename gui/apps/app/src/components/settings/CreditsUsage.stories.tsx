@@ -40,9 +40,22 @@ function sampleWave(): CreditsWave {
   };
   const perHour = (from: number) => THREADS.map(([name]) => ({ name, points: hours.slice(from).map((hour) => hour.threads.find((thread) => thread.name === name)?.credits ?? 0) }));
   const perDay = THREADS.map(([name]) => ({ name, points: Array.from({ length: 30 }, (_, d) => hours.reduce((total, hour, i) => total + (day(i) === d ? hour.threads.find((thread) => thread.name === name)?.credits ?? 0 : 0), 0)) }));
+  const breakdownOf = (total: number, since: string, idleShare: number) => {
+    const categories = [
+      { key: "subagents", name: "Subagents", credits: Math.round(total * 0.44) },
+      { key: "threads", name: "Threads", credits: Math.round(total * 0.28) },
+      { key: "loops", name: "Loops", credits: Math.round(total * 0.16) },
+      { key: "deepapi", name: "DeepAPI", credits: Math.round(total * 0.12) },
+    ];
+    return { since, total, categories, idleBurn: Math.round(total * idleShare) };
+  };
+  const split24 = splitOf(perHour(144), new Date(start + 144 * 3_600_000).toISOString());
+  const split7 = splitOf(perHour(0), new Date(start).toISOString());
+  const split30 = splitOf(perDay, new Date(start).toISOString());
   return { start: new Date(start).toISOString(), hours: hours.map(({ credits, top }) => ({ credits, top })), days, daysStart: new Date(Date.now() - 29 * 86_400_000).toISOString().slice(0, 10),
     standouts: [{ at: 24 + 15, name: "Fine-tune the ranker", credits: 2700 }, { at: 3 * 24 + 21, name: "Speed up cold starts", credits: 1560 }], standouts24h: [],
-    split: { "24h": splitOf(perHour(144), new Date(start + 144 * 3_600_000).toISOString()), "7d": splitOf(perHour(0), new Date(start).toISOString()), "30d": splitOf(perDay, new Date(start).toISOString()) } };
+    split: { "24h": split24, "7d": split7, "30d": split30 },
+    breakdown: { "24h": breakdownOf(split24.credits, split24.since, 0.09), "7d": breakdownOf(split7.credits, split7.since, 0.12), "30d": breakdownOf(split30.credits, split30.since, 0.11) } };
 }
 
 const SKILLS: [string, number][] = [["self-archive", 1907], ["room-cli", 1503], ["read-prod-database", 1290], ["deepapi", 942], ["rename", 913], ["triage-bug-reports", 681], ["gpt-review", 490], ["state", 389]];
@@ -67,21 +80,108 @@ function tokenDay(model: number, day: number) {
   const written = Math.round((MODELS[model]![1] / 1840) * 2_400_000 * rand(day + model * 40) * (day === 12 ? 2.2 : 1) * (model === 3 && day < 20 ? 0 : 1));
   return { written, read: written * 9, cached: written * 260 };
 }
+const RANKED: [string, string, number, number][] = [
+  ["Billing refactor", "Claude Code", 0.31, 8],
+  ["Nightly audit (loop)", "Claude Code", 0.17, 0],
+  ["Speed up the search ranker", "Codex", 0.12, 2],
+  ["Fix flaky login test", "Claude Code", 0.08, 0],
+  ["Docs cleanup", "Codex", 0.06, 0],
+  ["Write the checkout tests", "Claude Code", 0.05, 0],
+  ["Recipe site redesign", "Claude Code", 0.04, 3],
+  ["Upgrade dependencies", "Codex", 0.03, 0],
+];
+/** The range's tokens written, shared out as the server ranks threads: the top 8, then the rest as one row. */
+function rankedThreads(wrote: number) {
+  const threads = RANKED.map(([name, agent, part, children], i) => ({
+    id: `thr-${i}`,
+    projectId: PERSONAL_PROJECT_ID,
+    name,
+    agent,
+    written: Math.round(wrote * part),
+    children,
+  }));
+  return {
+    threads,
+    otherThreads: {
+      count: 23,
+      written: wrote - sum(threads.map((thread) => thread.written)),
+    },
+  };
+}
 /** The four stats worked out from thread history, as the server sends them. */
 function usageAnalytics() {
   const base = { startDate: START, days: DAYS };
   return {
-    agentHours: { ...base, agentHours: { local: days((d) => 9 * rand(d)), cloud: days((d) => (d === 22 ? 26 : 7 * rand(d + 50))), you: days((d) => (d === 22 ? 1.2 : 5 * rand(d + 90))) } },
-    models: { ...base, models: { local: 1502, cloud: 1002, list: MODELS.map(([name, total], m) => ({ name, total, daily: days((d) => Math.round((total / DAYS) * rand(d + m * 40) * (m === 3 && d < 20 ? 0 : 1))) })) } },
-    tokens: { ...base, tokens: {
-      // Two ranges of days: the one before, then this one.
-      written: [...days((d) => Math.round(1_600_000 * rand(d + 30))), ...days((d) => sum(MODELS.map((_, m) => tokenDay(m, d).written)))],
-      read: [...days((d) => Math.round(9_000_000 * rand(d + 60))), ...days((d) => sum(MODELS.map((_, m) => tokenDay(m, d).read)))],
-      cached: [...days((d) => Math.round(260_000_000 * rand(d + 90))), ...days((d) => sum(MODELS.map((_, m) => tokenDay(m, d).cached)))],
-      models: MODELS.map(([name], m) => ({ name, written: days((d) => tokenDay(m, d).written), read: days((d) => tokenDay(m, d).read), cached: days((d) => tokenDay(m, d).cached) })),
-      top: Array.from({ length: DAYS }, (_, d) => THREADS.slice(0, 3).map(([name], k) => { const written = Math.round((d === 12 && k === 0 ? 3_100_000 : 700_000 / (k + 1)) * rand(d + k)); return { name, written, read: written * 8, cached: written * 240 }; })),
-    } },
-    prompts: { ...base, prompts: { daily: days((d) => Math.round(70 * rand(d))), hours: Array.from({ length: 168 }, (_, i) => Math.round(18 * work(i % 24) * rand(i) * (i >= 120 ? 0.3 : 1))) } },
+    agentHours: {
+      ...base,
+      agentHours: {
+        local: days((d) => 9 * rand(d)),
+        cloud: days((d) => (d === 22 ? 26 : 7 * rand(d + 50))),
+        you: days((d) => (d === 22 ? 1.2 : 5 * rand(d + 90))),
+      },
+    },
+    models: {
+      ...base,
+      models: {
+        local: 1502,
+        cloud: 1002,
+        list: MODELS.map(([name, total], m) => ({
+          name,
+          total,
+          daily: days((d) =>
+            Math.round(
+              (total / DAYS) * rand(d + m * 40) * (m === 3 && d < 20 ? 0 : 1),
+            ),
+          ),
+        })),
+      },
+    },
+    tokens: {
+      ...base,
+      tokens: {
+        // Two ranges of days: the one before, then this one.
+        written: [
+          ...days((d) => Math.round(1_600_000 * rand(d + 30))),
+          ...days((d) => sum(MODELS.map((_, m) => tokenDay(m, d).written))),
+        ],
+        read: [
+          ...days((d) => Math.round(9_000_000 * rand(d + 60))),
+          ...days((d) => sum(MODELS.map((_, m) => tokenDay(m, d).read))),
+        ],
+        cached: [
+          ...days((d) => Math.round(260_000_000 * rand(d + 90))),
+          ...days((d) => sum(MODELS.map((_, m) => tokenDay(m, d).cached))),
+        ],
+        models: MODELS.map(([name], m) => ({
+          name,
+          written: days((d) => tokenDay(m, d).written),
+          read: days((d) => tokenDay(m, d).read),
+          cached: days((d) => tokenDay(m, d).cached),
+        })),
+        top: Array.from({ length: DAYS }, (_, d) =>
+          THREADS.slice(0, 3).map(([name], k) => {
+            const written = Math.round(
+              (d === 12 && k === 0 ? 3_100_000 : 700_000 / (k + 1)) *
+                rand(d + k),
+            );
+            return { name, written, read: written * 8, cached: written * 240 };
+          }),
+        ),
+        // Every thread ranked by tokens written in the range; a parent counts its children.
+        ...rankedThreads(
+          sum(days((d) => sum(MODELS.map((_, m) => tokenDay(m, d).written)))),
+        ),
+      },
+    },
+    prompts: {
+      ...base,
+      prompts: {
+        daily: days((d) => Math.round(70 * rand(d))),
+        hours: Array.from({ length: 168 }, (_, i) =>
+          Math.round(18 * work(i % 24) * rand(i) * (i >= 120 ? 0.3 : 1)),
+        ),
+      },
+    },
   };
 }
 

@@ -44,6 +44,8 @@ export interface ResolveInjectedSkillSourcesArgs {
   projectSkillSources?: readonly ProjectInjectedSkillSource[];
   sharedSkillSources?: readonly SharedInjectedSkillSource[];
   skillTreeRegistry: SkillTreeRegistry;
+  /** Skip recursive tree reads + SHA-256 hashing when only name/description metadata is needed. */
+  includeTreeHash?: boolean;
 }
 
 interface PluginSkillRoot {
@@ -147,6 +149,7 @@ interface SkillRootScanArgs extends SkillTreeCandidateSource {
   logger: ServerLogger;
   skillTreeRegistry: SkillTreeRegistry;
   skillsRootPath: string;
+  includeTreeHash?: boolean;
 }
 
 interface SkillCandidateArgs extends SkillTreeCandidateSource {
@@ -154,6 +157,7 @@ interface SkillCandidateArgs extends SkillTreeCandidateSource {
   directoryName: string;
   logger: ServerLogger;
   skillTreeRegistry: SkillTreeRegistry;
+  includeTreeHash?: boolean;
 }
 
 interface InvalidSkillLogArgs extends SkillCandidateSource {
@@ -224,11 +228,17 @@ function normalizeRelativePath(relativePath: string): string {
   return relativePath.split(path.sep).join("/");
 }
 
-function collectSkillTreeEntries(
+interface SkillTreeFile {
+  entryPath: string;
+  path: string;
+  stat: fs.Stats;
+}
+
+function walkSkillTreeFiles(
   rootPath: string,
   currentPath = rootPath,
-): SkillTreeEntry[] {
-  const entries: SkillTreeEntry[] = [];
+): SkillTreeFile[] {
+  const files: SkillTreeFile[] = [];
   for (const entry of fs
     .readdirSync(currentPath, { withFileTypes: true })
     .sort(sortDirentsByName)) {
@@ -244,26 +254,34 @@ function collectSkillTreeEntries(
       throw new Error(`Skill tree contains a symlink: ${entryPath}`);
     }
     if (stat.isDirectory()) {
-      entries.push(...collectSkillTreeEntries(rootPath, entryPath));
+      files.push(...walkSkillTreeFiles(rootPath, entryPath));
       continue;
     }
     if (!stat.isFile()) {
       throw new Error(`Skill tree entry is not a regular file: ${entryPath}`);
     }
-    entries.push({
-      bytes: fs.readFileSync(entryPath),
-      mode: stat.mode & 0o777,
+    files.push({
+      entryPath,
       path: normalizeRelativePath(path.relative(rootPath, entryPath)),
+      stat,
     });
   }
-  return entries;
+  return files;
+}
+
+function readSkillTreeFiles(files: readonly SkillTreeFile[]): SkillTreeEntry[] {
+  return files.map((file) => ({
+    bytes: fs.readFileSync(file.entryPath),
+    mode: file.stat.mode & 0o777,
+    path: file.path,
+  }));
 }
 
 export function hashSkillTreeEntries(
   entries: readonly SkillTreeEntry[],
 ): string {
   const hash = createHash("sha256");
-  hash.update("bb-skill-tree-v1");
+  hash.update("room-skill-tree-v1");
   for (const entry of [...entries].sort((left, right) =>
     compareStringsByCodePoint(left.path, right.path),
   )) {
@@ -280,7 +298,7 @@ export function hashSkillTreeEntries(
 }
 
 export function readSkillTreeManifest(rootPath: string): SkillTreeManifest {
-  const entries = collectSkillTreeEntries(rootPath);
+  const entries = readSkillTreeFiles(walkSkillTreeFiles(rootPath));
   return { entries, treeHash: hashSkillTreeEntries(entries) };
 }
 
@@ -292,6 +310,91 @@ function sourceRootPath(source: HostDaemonInjectedSkillSource): string {
 
 function toSkillFilePath(candidatePath: string): string {
   return path.join(candidatePath, SKILL_FILE_NAME);
+}
+
+interface CachedSkillFrontmatter {
+  mtimeMs: number;
+  size: number;
+  name: string;
+  description: string;
+}
+
+const SKILL_CACHE_MAX_ENTRIES = 512;
+const skillFrontmatterCache = new Map<string, CachedSkillFrontmatter>();
+
+function readCachedSkillFrontmatter(
+  skillFilePath: string,
+  stat: fs.Stats,
+): { name: string; description: string } | null {
+  const cached = skillFrontmatterCache.get(skillFilePath);
+  if (
+    cached !== undefined &&
+    cached.mtimeMs === stat.mtimeMs &&
+    cached.size === stat.size
+  ) {
+    return { name: cached.name, description: cached.description };
+  }
+  return null;
+}
+
+function setBoundedCacheEntry<T>(
+  cache: Map<string, T>,
+  key: string,
+  value: T,
+): void {
+  if (cache.size >= SKILL_CACHE_MAX_ENTRIES && !cache.has(key)) {
+    const oldestKey = cache.keys().next().value;
+    if (oldestKey !== undefined) cache.delete(oldestKey);
+  }
+  cache.set(key, value);
+}
+
+function writeCachedSkillFrontmatter(
+  skillFilePath: string,
+  stat: fs.Stats,
+  data: { name: string; description: string },
+): void {
+  setBoundedCacheEntry(skillFrontmatterCache, skillFilePath, {
+    mtimeMs: stat.mtimeMs,
+    size: stat.size,
+    name: data.name,
+    description: data.description,
+  });
+}
+
+// Every turn resolves the skill catalog. Hash a tree's bytes only when a
+// file's stats change, so unchanged skill files aren't reopened (and
+// rescanned by antivirus) on every prompt (#2892).
+const SKILL_TREE_SETTLED_MS = 2_000;
+const skillTreeHashCache = new Map<
+  string,
+  { signature: string; treeHash: string }
+>();
+
+function readCachedSkillTreeHash(rootPath: string): string {
+  // Sample the clock before reading stats, so a slow read can't make a file
+  // that was just written look settled.
+  const settledBefore = Date.now() - SKILL_TREE_SETTLED_MS;
+  const files = walkSkillTreeFiles(rootPath);
+  const signature = files
+    .map(
+      ({ path: filePath, stat }) =>
+        `${filePath}\0${stat.mode}\0${stat.size}\0${stat.mtimeMs}\0${stat.ctimeMs}`,
+    )
+    .join("\0");
+  const cached = skillTreeHashCache.get(rootPath);
+  if (cached?.signature === signature) return cached.treeHash;
+  const treeHash = hashSkillTreeEntries(readSkillTreeFiles(files));
+  // A same-size rewrite within one clock tick keeps the same stats, so a
+  // file changed just now is hashed again next time (like Git's racy check).
+  if (
+    files.every(
+      ({ stat }) => Math.max(stat.mtimeMs, stat.ctimeMs) < settledBefore,
+    )
+  ) {
+    setBoundedCacheEntry(skillTreeHashCache, rootPath, { signature, treeHash });
+  }
+  return treeHash;
 }
 
 function readSkillCandidate(
@@ -327,39 +430,47 @@ function readSkillCandidate(
     return null;
   }
 
-  const content = fs.readFileSync(skillFilePath, "utf8");
-  if (!hasSupportedFrontmatterDelimiter(content)) {
-    logInvalidSkill({
-      ...args,
-      reason: "SKILL.md frontmatter must start with a plain --- delimiter",
-    });
-    return null;
+  let validated = readCachedSkillFrontmatter(skillFilePath, skillFileStat);
+  if (validated === null) {
+    const content = fs.readFileSync(skillFilePath, "utf8");
+    if (!hasSupportedFrontmatterDelimiter(content)) {
+      logInvalidSkill({
+        ...args,
+        reason: "SKILL.md frontmatter must start with a plain --- delimiter",
+      });
+      return null;
+    }
+
+    let parsed;
+    try {
+      parsed = parseFrontmatter(content);
+    } catch (error) {
+      logInvalidSkill({
+        ...args,
+        reason:
+          error instanceof Error && error.message.trim().length > 0
+            ? error.message
+            : "Invalid SKILL.md frontmatter",
+      });
+      return null;
+    }
+
+    const frontmatter = skillFrontmatterSchema.safeParse(parsed);
+    if (!frontmatter.success) {
+      logInvalidSkill({
+        ...args,
+        reason: compactZodIssues(frontmatter.error.issues),
+      });
+      return null;
+    }
+    validated = {
+      name: frontmatter.data.name,
+      description: frontmatter.data.description,
+    };
+    writeCachedSkillFrontmatter(skillFilePath, skillFileStat, validated);
   }
 
-  let parsed;
-  try {
-    parsed = parseFrontmatter(content);
-  } catch (error) {
-    logInvalidSkill({
-      ...args,
-      reason:
-        error instanceof Error && error.message.trim().length > 0
-          ? error.message
-          : "Invalid SKILL.md frontmatter",
-    });
-    return null;
-  }
-
-  const frontmatter = skillFrontmatterSchema.safeParse(parsed);
-  if (!frontmatter.success) {
-    logInvalidSkill({
-      ...args,
-      reason: compactZodIssues(frontmatter.error.issues),
-    });
-    return null;
-  }
-
-  if (frontmatter.data.name !== args.directoryName) {
+  if (validated.name !== args.directoryName) {
     logInvalidSkill({
       ...args,
       reason: "Frontmatter name must match the skill directory name",
@@ -367,9 +478,20 @@ function readSkillCandidate(
     return null;
   }
 
-  let manifest: SkillTreeManifest;
+  if (args.includeTreeHash === false) {
+    return {
+      kind: "tree",
+      sourceType: args.sourceType,
+      name: validated.name,
+      description: validated.description,
+      treeHash: "",
+      entryPath: SKILL_FILE_NAME,
+    };
+  }
+
+  let treeHash: string;
   try {
-    manifest = readSkillTreeManifest(args.candidatePath);
+    treeHash = readCachedSkillTreeHash(args.candidatePath);
   } catch (error) {
     logInvalidSkill({
       ...args,
@@ -378,13 +500,13 @@ function readSkillCandidate(
     });
     return null;
   }
-  args.skillTreeRegistry.register(manifest.treeHash, args.candidatePath);
+  args.skillTreeRegistry.register(treeHash, args.candidatePath);
   return {
     kind: "tree",
     sourceType: args.sourceType,
-    name: frontmatter.data.name,
-    description: frontmatter.data.description,
-    treeHash: manifest.treeHash,
+    name: validated.name,
+    description: validated.description,
+    treeHash,
     entryPath: SKILL_FILE_NAME,
   };
 }
@@ -518,6 +640,9 @@ function readSkillsRoot(
       logger: args.logger,
       skillTreeRegistry: args.skillTreeRegistry,
       sourceType: args.sourceType,
+      ...(args.includeTreeHash !== undefined
+        ? { includeTreeHash: args.includeTreeHash }
+        : {}),
     });
     if (source) {
       sources.push(source);
@@ -618,7 +743,9 @@ export function resolveSkillCatalogEntries(
   logger: ServerLogger,
   args: ResolveInjectedSkillSourcesArgs,
 ): ResolvedSkillCatalogEntry[] {
-  const { skillTreeRegistry } = args;
+  const { skillTreeRegistry, includeTreeHash } = args;
+  const treeHashOption =
+    includeTreeHash !== undefined ? { includeTreeHash } : {};
   const builtinSources = args.builtinSkillsRootPath
     ? readSharedBuiltinSkillNames(args.builtinSkillsRootPath).map((name) => {
         const source = readSkillCandidate({
@@ -627,6 +754,7 @@ export function resolveSkillCatalogEntries(
           logger,
           skillTreeRegistry,
           sourceType: "builtin",
+          ...treeHashOption,
         });
         if (!source) throw new Error(`Invalid built-in skill: ${name}`);
         return source;
@@ -645,6 +773,7 @@ export function resolveSkillCatalogEntries(
     skillTreeRegistry,
     skillsRootPath: args.userSkillsRootPath,
     sourceType: "data-dir",
+    ...treeHashOption,
   });
   const inheritedSourceGroups = (args.additionalSkillsRootPaths ?? []).map(
     (skillsRootPath) =>
@@ -653,6 +782,7 @@ export function resolveSkillCatalogEntries(
         skillTreeRegistry,
         skillsRootPath,
         sourceType: "data-dir",
+        ...treeHashOption,
       }),
   );
 
@@ -683,6 +813,7 @@ export function resolveSkillCatalogEntries(
         skillTreeRegistry,
         skillsRootPath: rootPath,
         sourceType: "data-dir",
+        ...treeHashOption,
       }).filter(
         (source) =>
           !args.pluginSkillSelections?.has(pluginId) ||

@@ -10,7 +10,7 @@ import type {
 import { createDeferredPromise } from "@cloudroom/test-helpers";
 import { makeThreadQueuedMessage as makeThreadQueuedMessageFixture } from "@cloudroom/test-helpers/domain-fixtures";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { BbHttpError, sdk } from "@/lib/sdk";
+import { RoomHttpError, sdk } from "@/lib/sdk";
 import { wsManager } from "@/lib/ws";
 import { createQueryClientTestHarness } from "@/test/queryClientTestHarness";
 import {
@@ -175,6 +175,40 @@ describe("thread runtime mutations", () => {
     expect(
       queryClient.getQueryData(threadQueuedMessagesQueryKey("thread-1")),
     ).toEqual([makeQueuedMessage()]);
+  });
+
+  it("reruns a plain create the server refused while its machine was not connected, but not a fork (#2733)", async () => {
+    const body = {
+      code: "host_unavailable",
+      message: "Windows PC is not connected (its daemon is reconnecting).",
+      retryable: true,
+    };
+    const refusal = new RoomHttpError({ ...body, body, status: 502 });
+    vi.mocked(sdk.threads.spawn).mockRejectedValueOnce(refusal);
+    const { wrapper } = createQueryClientTestHarness();
+    const { result } = renderHook(() => useCreateThread(), { wrapper });
+    const request = {
+      projectId: "project-1",
+      environment: { type: "project-default" as const },
+      input: [{ type: "text" as const, text: "Work", mentions: [] }],
+    };
+
+    await act(async () => {
+      await result.current.mutateAsync(request);
+    });
+    expect(sdk.threads.spawn).toHaveBeenCalledTimes(2);
+
+    vi.mocked(sdk.threads.spawn).mockRejectedValueOnce(refusal);
+    await act(async () => {
+      await expect(
+        result.current.mutateAsync({
+          ...request,
+          originKind: "fork",
+          sourceThreadId: "thread-source",
+        }),
+      ).rejects.toBe(refusal);
+    });
+    expect(sdk.threads.spawn).toHaveBeenCalledTimes(3);
   });
 
   it("keeps the existing timeline while an edit is pending and lets connected realtime own success", async () => {
@@ -450,7 +484,7 @@ describe("thread runtime mutations", () => {
       makeQueuedMessage({ id: "qmsg-2" }),
     ]);
     vi.mocked(sdk.threads.queuedMessages.delete).mockRejectedValue(
-      new BbHttpError({
+      new RoomHttpError({
         status: 404,
         code: "invalid_request",
         message: "Queued message not found",
@@ -480,5 +514,75 @@ describe("thread runtime mutations", () => {
         )
         ?.map((queuedMessage) => queuedMessage.id),
     ).toEqual(["qmsg-2"]);
+  });
+
+  it("serializes overlapping sends in order and adopts a newer model switch before dispatch", async () => {
+    const { queryClient, wrapper } = createQueryClientTestHarness();
+    const order: string[] = [];
+    let releaseFirstSend: (() => void) | undefined;
+    let releaseSwitch: (() => void) | undefined;
+
+    vi.mocked(sdk.threads.send).mockImplementation(async (req) => {
+      const text = req.input[0]?.type === "text" ? req.input[0].text : "";
+      order.push(`${text}:${req.model ?? ""}`);
+      if (text === "first") {
+        await new Promise<void>((resolve) => {
+          releaseFirstSend = resolve;
+        });
+      }
+      return { ok: true, delivery: "sent" };
+    });
+
+    const { result } = renderHook(() => useSendThreadMessage(), { wrapper });
+    let firstPromise: Promise<unknown> | undefined;
+    let secondPromise: Promise<unknown> | undefined;
+
+    await act(async () => {
+      firstPromise = result.current.mutateAsync({
+        id: "thread-1",
+        mode: "queue-if-active",
+        model: "model-a",
+        input: [{ type: "text", text: "first", mentions: [] }],
+      });
+    });
+    await vi.waitFor(() => expect(order).toEqual(["first:model-a"]));
+
+    await act(async () => {
+      // Start an overlapping model switch before the second send dispatches.
+      const switchMutation = queryClient.getMutationCache().build(queryClient, {
+        mutationKey: ["thread-update", "thread-1"],
+        mutationFn: async () => {
+          await new Promise<void>((resolve) => {
+            releaseSwitch = resolve;
+          });
+          return makeThreadResponse({ id: "thread-1" });
+        },
+      });
+      void switchMutation.execute({ id: "thread-1", model: "model-b" });
+
+      secondPromise = result.current.mutateAsync({
+        id: "thread-1",
+        mode: "queue-if-active",
+        model: "model-a",
+        input: [{ type: "text", text: "second", mentions: [] }],
+      });
+      await Promise.resolve();
+    });
+
+    // Second send must wait behind first send and the pending model switch.
+    expect(order).toEqual(["first:model-a"]);
+
+    await act(async () => {
+      releaseFirstSend?.();
+      await firstPromise;
+      await Promise.resolve();
+    });
+    expect(order).toEqual(["first:model-a"]);
+
+    await act(async () => {
+      releaseSwitch?.();
+      await secondPromise;
+    });
+    expect(order).toEqual(["first:model-a", "second:model-b"]);
   });
 });

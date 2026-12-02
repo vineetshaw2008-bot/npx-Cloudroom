@@ -106,11 +106,12 @@ WINDOWS_STRIP_PREFIXES = ('BB_', 'ROOM_')
 
 def windows_job_env(command, base=None):
     """Environment for a Windows Mac job (#958). Drops the Electron server's own variables (the helper inherits them on
-    Windows because there is no launchd/systemd), including NODE_ENV=production, BB_*, and ROOM_*."""
+    Windows because there is no launchd/systemd), including NODE_ENV=production, BB_*, and ROOM_*. ROOM_PYTHON comes back
+    as this helper's own Python, the app's, which the browser-harness starters in the app's bin folder run (#782)."""
     source = os.environ if base is None else base
     env = {key: value for key, value in source.items()
            if key.upper() not in WINDOWS_STRIP_ENV and not key.upper().startswith(WINDOWS_STRIP_PREFIXES)}
-    env.update(MSYSTEM='MINGW64', CHERE_INVOKING='1', CLOUDROOM_COMMAND=command)
+    env.update(MSYSTEM='MINGW64', CHERE_INVOKING='1', CLOUDROOM_COMMAND=command, ROOM_PYTHON=sys.executable)
     return env
 
 
@@ -263,7 +264,22 @@ if sys.platform == 'darwin':
 
 def tls():
     bundled = os.path.join(sys.prefix, 'cacert.pem')
-    return ssl.create_default_context(cafile=bundled if os.path.isfile(bundled) and not os.environ.get('SSL_CERT_FILE') else None)
+    context = ssl.create_default_context(cafile=bundled if os.path.isfile(bundled) and not os.environ.get('SSL_CERT_FILE') else None)
+    # A self-hosted Core's private CA, added to the normal roots as the app's Node does (#3118). Like Node, an unreadable
+    # or invalid file is skipped (ssl.SSLError is an OSError).
+    extra = os.environ.get('NODE_EXTRA_CA_CERTS')
+    if extra:
+        try:
+            context.load_verify_locations(cafile=extra)
+        except OSError:
+            pass
+    return context
+
+
+def extra_ca():
+    """The background helper trusts the same extra CA as tls(). Absolute, as it runs from another folder (#3118)."""
+    extra = os.environ.get('NODE_EXTRA_CA_CERTS')
+    return {'NODE_EXTRA_CA_CERTS': os.path.abspath(extra)} if extra else {}
 
 
 def network():
@@ -279,12 +295,29 @@ network()
 def control(url, body, method, headers, timeout=5):
     request = urllib.request.Request(url, data=json.dumps(body).encode() if body is not None else None,
                                      method=method, headers={**headers, 'Content-Type': 'application/json'})
+    deadline = time.monotonic() + timeout  # One deadline for the whole answer, as Rust's (#2059).
     try:
         with NET['opener'].open(request, timeout=timeout) as response:
-            raw = response.read(256 * 1024 + 1)
+            raw = b''
+            while len(raw) <= 256 * 1024 and (left := deadline - time.monotonic()) > 0:
+                # Read each time: Python 3.12+ closes the socket once the whole Content-Length is in.
+                if sock := getattr(getattr(response.fp, 'raw', None), '_sock', None):
+                    sock.settimeout(left)  # So a slow body ends at the deadline.
+                if not (chunk := response.read1(65536)):
+                    break
+                raw += chunk
             if len(raw) > 256 * 1024:
                 raise ValueError('Preview response is too large')
-            return json.loads(raw)
+            if time.monotonic() >= deadline:
+                raise TimeoutError('Preview control timed out')
+            if response.length:  # Cut off before its Content-Length: a network failure, as in Rust.
+                raise http.client.IncompleteRead(raw, response.length)
+            try:
+                return json.loads(raw)
+            except ValueError:
+                if response.length is None and not response.chunked:  # No framing: maybe cut off, even in its headers.
+                    raise http.client.IncompleteRead(raw) from None
+                raise
     except urllib.error.HTTPError as error:
         error.close()
         raise ControlError(error.code) from None
@@ -913,15 +946,27 @@ def identity(folder):
 
 MAC_LIMIT = 16 * 1024 * 1024
 MAC_LEVELS = ('off', 'read-only', 'ask', 'full')
-# Read-only commands (ADR 0186): no file writes outside temp folders, no signals to other processes, and no tools that
-# drive apps or system settings. Beyond those named tools, they cannot run programs from the writable temp folders, open
-# apps or URLs through Launch Services, send Apple Events, create launchd jobs, or write preferences through cfprefsd.
+# Read-only commands (ADR 0186): no file writes outside their own temp folder (TEMP, their TMPDIR) and copy staging
+# (/tmp/cloudroom.*, a pull's /tmp/cloudroom-copy-*), so they can't take over other programs' temp files or sockets, like
+# tmux's (#1933). Apple's bash 3.2 ignores TMPDIR for here-documents, so it may also create and remove its own
+# /tmp/sh-thd-N, but never write into one that exists. They can listen on Unix sockets only in their own temp folder.
+# No signals to other processes, and no tools that drive apps or system settings. Beyond those named tools, they cannot
+# run programs from the temp folders, open apps or URLs through Launch Services, send Apple Events, create launchd
+# jobs, or write preferences through cfprefsd.
 # Nothing they start outlives them (end). macOS also refuses setuid tools like ps and top here; pgrep and lsof still work.
 # They also cannot reach this Mac's own servers and sockets (the app's local API, ssh-agent, Docker; DNS still works) or
 # read Cloudroom's folders beyond its tools, so they cannot act through the app or its tokens (ADR 0260). The internet works.
 READ_ONLY = ('(version 1)(allow default)(deny file-write*)'
-             '(allow file-write* (subpath "/private/tmp") (subpath "/private/var/folders") (literal "/dev/null") (literal "/dev/zero")'
-             ' (literal "/dev/dtracehelper") (regex #"^/dev/tty") (regex #"^/dev/fd/"))'
+             '(allow file-write* (subpath (param "TEMP")) (regex #"^/private/tmp/cloudroom\\.") (regex #"^/private/tmp/cloudroom-copy-")'
+             ' (literal "/dev/null") (literal "/dev/zero") (literal "/dev/dtracehelper") (regex #"^/dev/tty") (regex #"^/dev/fd/"))'
+             # bash 3.2 creates a here-document, reopens it by name, then unlinks it (redir.c). A new file needs
+             # only file-write-create; file-write-data would let a command write into another program's mid-read.
+             # bash picks the folder with access(W_OK): /var/tmp/, /tmp, /var/tmp, /usr/tmp, then the current one
+             # (tmpfile.c). Seatbelt answers that with file-write-data on the folder itself, so only /tmp gets it. That
+             # creates, renames or removes nothing there: those check the entry's own path (file-write-create,
+             # file-write-unlink), denied but for sh-thd-N, and a folder can't be opened for writing or truncated.
+             '(allow file-write-create file-write-unlink (regex #"^/private/tmp/sh-thd-[0-9]+$"))'
+             '(allow file-write-data (literal "/private/tmp"))'
              '(deny signal (target others))'
              '(deny process-exec (literal "/usr/bin/osascript") (literal "/usr/bin/open") (literal "/usr/bin/shortcuts")'
              ' (literal "/usr/bin/automator") (literal "/bin/launchctl") (literal "/usr/bin/tccutil") (literal "/usr/bin/defaults"))'
@@ -933,7 +978,11 @@ READ_ONLY = ('(version 1)(allow default)(deny file-write*)'
              # Seatbelt's localhost misses IPv4-mapped IPv6 like ::ffff:127.0.0.1, so IPv6 is blocked outright and clients fall
              # back to IPv4. It must be ip4 here: next to an ip6 rule, (remote ip "localhost:*") stops matching 127.0.0.1.
              '(deny network-outbound (remote ip4 "localhost:*") (remote ip6 "*:*") (remote unix-socket))'
-             '(allow network-outbound (literal "/private/var/run/mDNSResponder"))')
+             '(allow network-outbound (literal "/private/var/run/mDNSResponder"))'
+             # Unix sockets only in its own temp folder (tsx's IPC server), so it can't pose as another program's
+             # server, like tmux's (#1933). Unix binds by path as in agent-safehouse's profiles, and the path filter as
+             # for mDNSResponder above.
+             '(deny network-bind (local unix-socket (path-regex #"^/")))(allow network-bind (subpath (param "TEMP")))')
 # Cloudroom's own tools stay readable in its hidden data folder.
 READ_ONLY_TOOLS = '(allow file-read* (literal (param "DATA")) (subpath (param "DATA_BIN")) (subpath (param "DATA_HARNESS")))'
 # Older machine installers kept the relay key in a temp file, and an interrupted install left it behind.
@@ -952,27 +1001,34 @@ def real_paths(paths):
 
 def hidden_folders(data):
     """Cloudroom's folders with keys: its data folders (this app's and any other copy's, like a dev build's), and each
-    machine install here for another Mac (~/.bb-machines), which holds that Mac's relay key. An install can be a link.
-    Older installs could use another folder; their LaunchAgent names it (install-machine.sh)."""
+    machine install here for another Mac (~/.cloudroom-machines and legacy ~/.bb-machines), which holds that Mac's
+    relay key. An install can be a link. Older installs could use another folder; their LaunchAgent names it."""
     home = Path.home()
-    machines = [home / '.bb-machines']
+    roots = [home / '.cloudroom-machines', home / '.bb-machines']
+    machines = list(roots)
+    for root in roots:
+        with contextlib.suppress(OSError):
+            machines += list(root.iterdir())
     with contextlib.suppress(OSError):
-        machines += list(machines[0].iterdir())
-    with contextlib.suppress(OSError):
-        for agent in (home / 'Library' / 'LaunchAgents').glob('app.getbb.host-daemon.*.plist'):
-            with contextlib.suppress(Exception):  # A broken plist must not stop Read-only commands.
-                folder = Path(plistlib.loads(agent.read_bytes())['EnvironmentVariables']['BB_DATA_DIR'])
-                if folder.is_absolute():
-                    machines.append(folder)
+        for pattern in ('dev.cloudroom.host-daemon.*.plist', 'app.getbb.host-daemon.*.plist'):
+            for agent in (home / 'Library' / 'LaunchAgents').glob(pattern):
+                with contextlib.suppress(Exception):  # A broken plist must not stop Read-only commands.
+                    env_vars = plistlib.loads(agent.read_bytes()).get('EnvironmentVariables', {})
+                    raw = env_vars.get('ROOM_DATA_DIR') or env_vars.get('BB_DATA_DIR')
+                    if raw:
+                        folder = Path(raw)
+                        if folder.is_absolute():
+                            machines.append(folder)
     return real_paths([data, home / '.gui-cloudroom', home / '.gui-cloudroom-dev']), real_paths(machines)
 
 
-def read_only(data, *marks):
-    """sandbox-exec arguments for a read-only command; `data` is Cloudroom's folder, which holds its tokens. The sandbox
-    denies the `marks`, names no Mach service has, so end() can find all the command started."""
+def read_only(data, temp, *marks):
+    """sandbox-exec arguments for a read-only command; `data` is Cloudroom's folder, which holds its tokens, and `temp`
+    the command's own temp folder (private_temp). The sandbox denies the `marks`, names no Mach service has, so end() can
+    find all the command started."""
     data = data.resolve()  # Seatbelt matches real paths.
     folders, machines = hidden_folders(data)
-    params = {'DATA': data, 'DATA_BIN': data / 'bin', 'DATA_HARNESS': data / 'browser-harness',
+    params = {'DATA': data, 'DATA_BIN': data / 'bin', 'DATA_HARNESS': data / 'browser-harness', 'TEMP': temp,
               **{f'FOLDER_{n}': path for n, path in enumerate(folders)},
               **{f'MACHINE_{n}': path for n, path in enumerate(machines)}}
     subpaths = lambda name, paths: ''.join(f' (subpath (param "{name}_{n}"))' for n in range(len(paths)))
@@ -982,6 +1038,15 @@ def read_only(data, *marks):
                f'(deny file-read*{subpaths("FOLDER", folders)}){READ_ONLY_TOOLS}'
                f'(deny file-read* file-write*{subpaths("MACHINE", machines)} {READ_ONLY_OLD_KEYS})')
     return ['/usr/bin/sandbox-exec', *(arg for key, path in params.items() for arg in ('-D', f'{key}={path}')), '-p', profile]
+
+
+def private_temp():
+    """A read-only command's own new temp folder, its TMPDIR, with zsh's TMPPREFIX there too, since zsh ignores TMPDIR
+    for here-documents. It is the only folder the command may write besides copy staging (READ_ONLY). Real path, for
+    Seatbelt; the caller removes it once the command ends."""
+    temp = Path('/tmp').resolve() / f'cloudroom-tmp.{uuid.uuid4().hex[:16]}'
+    temp.mkdir(0o700)
+    return temp, {**os.environ, 'TMPDIR': f'{temp}/', 'TMPPREFIX': f'{temp}/zsh'}
 
 
 def sandbox_checks():
@@ -1233,8 +1298,16 @@ COPY_MODE = '/usr/bin/stat -Lf %OLp' if sys.platform == 'darwin' else 'stat -Lc 
 # Long listings through links, where an access control list (ACL) shows as a + after the mode. On macOS a @ for extended
 # attributes hides that +, so also its entries, each on its own line.
 COPY_ACL = '/bin/ls -ldeL' if sys.platform == 'darwin' else 'ls -ldL'
-# Where read-only commands may write (READ_ONLY), so agents can swap paths there without asking.
-TEMP_FOLDERS = ('/private/tmp', '/private/var/folders')
+# Read-only commands may create and swap paths here (READ_ONLY: copy staging, their own temp folder, bash's sh-thd-N),
+# so agents can change things in it without asking (in_temp).
+PRIVATE_TMP = '/private/tmp'
+# Why a push into /tmp failed: it runs read-only (as_copy), as in jobs.rs.
+PUSH_HINT = (b'\nCloudroom: a push into /tmp runs read-only, so it can land only in /tmp/cloudroom.NAME. Push there instead, '
+             b'such as `room-cli mac push FILE /tmp/cloudroom.NAME/`, or to a folder outside /tmp.\n')
+# Why a local device failed with "No route to host" on macOS (#2764), as in jobs.rs.
+LOCAL_NETWORK_HINT = ("\nCloudroom: on macOS 15 or later, if this host is on the Mac's local network, macOS may be blocking Cloudroom's "
+                      "Local Network access (the router often still answers). Ask the user to turn on Cloudroom in System Settings → "
+                      'Privacy & Security → Local Network, then try again.\n').encode()
 
 
 def disk_path(path):
@@ -1264,21 +1337,16 @@ def real_folder(path):
     return real, [info.st_dev, info.st_ino]
 
 
-def in_temp(folder):
-    """Whether a real folder is inside a temp folder. Folders compare by identity, so another spelling of the same
-    folder, such as other letter case, still counts."""
-    roots = set()
-    for root in TEMP_FOLDERS:
-        with contextlib.suppress(OSError):
-            info = os.stat(root)
-            roots.add((info.st_dev, info.st_ino))
-    for path in (folder, *map(str, Path(folder).parents)):
-        if any(path == root for root in TEMP_FOLDERS):
-            return True
-        with contextlib.suppress(OSError):
-            info = os.stat(path)
-            if (info.st_dev, info.st_ino) in roots:
-                return True
+def in_temp(path):
+    """Whether a path, or a folder above it, is PRIVATE_TMP. Folders compare by identity, never by name, so /tmp, other
+    letter case, other Unicode spellings, and links into it all count, as does a path that doesn't exist yet. Nothing
+    counts where PRIVATE_TMP doesn't exist (Linux, Windows). Same answer as jobs.rs's in_temp."""
+    with contextlib.suppress(OSError):
+        root = os.stat(PRIVATE_TMP)
+        for folder in (path, *Path(path).parents):
+            with contextlib.suppress(OSError):
+                if os.path.samestat(os.stat(folder), root):
+                    return True
     return False
 
 
@@ -1309,8 +1377,8 @@ def copy_command(copy, token=None, tmp=True):
     Returns it with where the item lands, whether that is inside a folder, and whether it is in a temp folder.
 
     The place is resolved here, from the home folder like any push and through any links, so the popup names the real
-    place and the command writes nowhere else. Outside temp folders, agents can't change that path without asking. In a
-    temp folder they can, so there the command runs read-only (as_copy). It unpacks in a new, empty folder at the place
+    place and the command writes nowhere else. Outside /tmp, agents can't change that path without asking. In /tmp they
+    can, so there the command runs read-only (as_copy). It unpacks in a new, empty folder at the place
     and keeps only the named item, so an archive can't add other files or reach existing ones through a hard link. Like
     cp, the item gets a new name, which must not exist yet, or goes into a folder: it moves in if new, else is re-packed
     there so that folders merge and files replace as before. Raises ValueError for a name or place it can't use.
@@ -1339,13 +1407,17 @@ def copy_command(copy, token=None, tmp=True):
     if WINDOWS and not all(windows_name(part) for part in [*to.split('/'), final] if part not in ('', '~', '.', '..')
                            and not (len(part) == 2 and part[1] == ':')):
         raise ValueError('Invalid copy')
-    place, temp = os.path.join(folder, final), any(folder == root or folder.startswith(root + '/') for root in TEMP_FOLDERS)
+    place = os.path.join(folder, final)
+    temp = in_temp(place)  # Anywhere in /tmp, whatever its name (#1933): read-only commands can swap paths there.
+    # One that runs read-only unpacks where its sandbox may write (READ_ONLY's /tmp/cloudroom.*). Others use a hidden
+    # name read-only commands can't write.
+    scratch = 'cloudroom.' if temp else '.cloudroom.'
     taken = '{ [ ! -e "$to" ] && [ ! -L "$to" ] || taken; }'
     return (f"b={shlex.quote(posix(folder))}; n={shlex.quote(name)}; to={shlex.quote(posix(place))}; s={staged or ''}; "
             "taken() { printf '%s already exists; nothing was copied\\n' \"$to\" >&2; return 1; }; "
             + ('' if inside else f'{taken} || exit 1; ') +
             (f'mkdir -p -- "$b" && x="$b/.cloudroom.{token}" && mkdir -- "$x" && mkdir -- "$x/i" || exit 1; ' if token else
-               'mkdir -p -- "$b" && x=$(mktemp -d "$b/.cloudroom.XXXXXX") && mkdir -- "$x/i" || exit 1; ') +
+               f'mkdir -p -- "$b" && x=$(mktemp -d "$b/{scratch}XXXXXX") && mkdir -- "$x/i" || exit 1; ') +
             'clean() { find "$x" -type d -exec chmod u+rwx {} + 2>/dev/null; rm -rf "$x" $s; }; '
             "trap 'clean; exit 1' HUP INT TERM; "
             + ((f'cat {staged}/* > "$x/a.tgz"' if staged else 'cat > "$x/a.tgz"') + '; c=$?; '
@@ -1353,10 +1425,13 @@ def copy_command(copy, token=None, tmp=True):
                'echo "The copy holds names Windows cannot store, or names that differ only in case, so nothing was copied" >&2; c=1; fi; '
                f'[ $c != 0 ] || {{ {COPY_TAR} -xzf "$x/a.tgz" -C "$x/i"; c=$?; }}; ' if WINDOWS else
                (f'cat {staged}/* | ' if staged else '') + f'{COPY_TAR} -xzf - -C "$x/i"; c=$?; ') +
-            # Exactly one item, named $n. Entries are counted by NUL, since a name may hold a line break.
-            'if [ $c = 0 ] && ! { { [ -e "$x/i/$n" ] || [ -L "$x/i/$n" ]; } && '
-            '[ $(( $(find "$x/i" -mindepth 1 -maxdepth 1 -print0 | tr -dc \'\\000\' | wc -c) )) = 1 ]; }; '
-            'then echo "The copy held other files, so nothing was copied" >&2; c=1; fi; '
+            # Exactly one item, named $n. Entries are counted by NUL, since a name may hold a line break. Each refusal says
+            # which check failed, and an extra entry is named, so a report shows what the Mac's unpack added (#3180).
+            'if [ $c = 0 ]; then if ! { [ -e "$x/i/$n" ] || [ -L "$x/i/$n" ]; }; then '
+            'printf \'The copy did not hold %s, so nothing was copied\\n\' "$n" >&2; c=1; '
+            'elif ! find "$x/i" -mindepth 1 -maxdepth 1 -print0 >"$x/l"; then echo "Could not list the copy, so nothing was copied" >&2; c=1; '
+            'elif [ $(( $(tr -dc \'\\000\' <"$x/l" | wc -c) )) != 1 ]; then '
+            'printf \'The copy held other files, so nothing was copied: %s\\n\' "$(ls -A -- "$x/i" | head -n 5 | tr \'\\n\' \' \')" >&2; c=1; fi; fi; '
             'if [ $c = 0 ]; then '
             # The sandbox makes every file private, so its modes never count (#1066). New files and folders get this Mac's
             # own (its umask), and executables stay executable. Any failed stat or chmod fails the push before it places
@@ -1390,7 +1465,7 @@ def copy_command(copy, token=None, tmp=True):
 
 def as_copy(job):
     """A push runs only the command built here (copy_command), from the home folder, and always counts as a change. One
-    into a temp folder also runs read-only. Why it can't run, or None."""
+    into /tmp (in_temp) also runs read-only. Why it can't run, or None."""
     if job.get('copy') is None:
         return None
     token = uuid.uuid4().hex[:16] if WINDOWS else None
@@ -1506,22 +1581,31 @@ class MacJobs:
         new token, so the answer is kept per core. A failed check refuses and asks again at the next job."""
         if not core.sandbox:
             return None
-        with self.checking:
-            limited = self.lists.get(core.key)
+        for attempt in range(3):
+            limited = self.lists.get(core.key)  # A known answer needs no lock, so one sandbox's check never holds up another's.
             if limited is None:
-                try:
-                    account, token = (core.connection.get('account') or {}).get('id'), core.connection.get('sandboxToken')
-                    uuid.UUID(account)
-                    if not token or not core.thread:
-                        raise ValueError('No thread or sign-in to check')
-                    credential = base64.b64encode((account + ':' + token).encode()).decode()
-                    answer = control(website(core.config, core.connection) + '/api/desktop/sandboxes', {'action': 'secrets', 'thread': core.thread},
-                                     'POST', {'Authorization': 'Basic ' + credential})
-                    if answer.get('found') is not True or answer['secrets'] is not None and not isinstance(answer['secrets'], list):
-                        raise ValueError('Unconfirmed key list')
-                except (OSError, ValueError, KeyError, TypeError, AttributeError):
-                    return "The Mac could not confirm this sandbox's API keys with Cloudroom, so the command did not run. Try again."
-                limited = self.lists[core.key] = answer['secrets'] is not None
+                with self.checking:
+                    limited = self.lists.get(core.key)
+                    try:
+                        if limited is None:
+                            account, token = (core.connection.get('account') or {}).get('id'), core.connection.get('sandboxToken')
+                            uuid.UUID(account)
+                            if not token or not core.thread:
+                                raise ValueError('No thread or sign-in to check')
+                            credential = base64.b64encode((account + ':' + token).encode()).decode()
+                            answer = control(website(core.config, core.connection) + '/api/desktop/sandboxes', {'action': 'secrets', 'thread': core.thread},
+                                             'POST', {'Authorization': 'Basic ' + credential})
+                            if answer.get('found') is not True or answer['secrets'] is not None and not isinstance(answer['secrets'], list):
+                                raise ValueError('Unconfirmed key list')
+                            limited = self.lists[core.key] = answer['secrets'] is not None
+                    except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
+                        # A network blip or website hiccup is asked again twice, without the lock (#2059). Any other answer
+                        # decides at once.
+                        if attempt == 2 or not (isinstance(error, OSError) or isinstance(error, ControlError) and (error.code in (408, 429) or error.code >= 500)):
+                            return "The Mac could not confirm this sandbox's API keys with Cloudroom, so the command did not run. Try again."
+            if limited is not None:
+                break
+            time.sleep(1)
         if limited:
             return ("This sandbox has only the API keys picked for its Cloud loop, so it can't use the Mac. Do not retry. "
                     'If the loop needs the Mac, the user can give it all secrets in its Secrets row. That applies from its next run.')
@@ -1529,9 +1613,15 @@ class MacJobs:
 
     def closed(self, core):
         """The access level, and why this sandbox may not use the Mac at all now (Off or a key list), or None."""
-        level = mac_level(self.enabled() or {})
-        self.track(level)
-        return level, 'Mac access is off.' if level == 'off' else self.limited(core)
+        def current():
+            level = mac_level(self.enabled() or {})
+            self.track(level)
+            return level
+        if current() == 'off':
+            return 'off', 'Mac access is off.'
+        limited = self.limited(core)
+        level = current()  # The key check can wait on the website, so the level picked meanwhile decides (#2059).
+        return level, 'Mac access is off.' if level == 'off' else limited
 
     def refusal(self, core, job):
         """Why this job may not run as asked, or None. Everything else that is not full access runs read-only."""
@@ -1717,7 +1807,7 @@ class MacJobs:
         # Refused commands are checked too, but a script file is read only for a command that will run.
         with contextlib.suppress(OSError, ValueError, KeyError, TypeError):
             review(core, job, mac_level(self.enabled() or {}), not refused)
-        # A push into a temp folder (as_copy) runs read-only even once approved, since agents can swap paths there.
+        # A push into /tmp (as_copy) runs read-only even once approved, since agents can swap paths there.
         sandboxed = not refused and (not job.get('write') or job.get('sandbox')) and mac_level(self.enabled() or {}) != 'full'
         if sandboxed and not self.containable():
             refused, sandboxed = "This Mac can't make sure a read-only command leaves nothing running, so it did not run.", False
@@ -1743,6 +1833,13 @@ class MacJobs:
         if server:
             path += (f'set -gx ROOM_SERVER_URL {shlex.quote(server)}; ' if login.endswith('/fish') else
                      f'export ROOM_SERVER_URL={shlex.quote(server)}; ')
+        # Export the website-verified thread ID so browser-harness isolates per-thread daemons and lights up the sidebar.
+        thread = getattr(core, 'thread', None)
+        if thread:
+            path += (f'set -gx ROOM_THREAD_ID {shlex.quote(thread)}; ' if login.endswith('/fish') else
+                     f'export ROOM_THREAD_ID={shlex.quote(thread)}; ')
+        # Tell browser-harness shims this command came from a Cloud thread so setup hints use `room-cli mac`.
+        path += ('set -gx ROOM_CLOUD_MAC_RUN 1; ' if login.endswith('/fish') else 'export ROOM_CLOUD_MAC_RUN=1; ')
         # Agents and Core's copy scripts write sh, which fish can't parse (#204), so fish loads its login setup, then
         # hands the unchanged command to sh. Inside fish's '…' only \ and ' are special.
         fish = lambda text: "'" + text.replace('\\', '\\\\').replace("'", "\\'") + "'"
@@ -1759,8 +1856,7 @@ class MacJobs:
             b = 'builtin' if login.endswith('/zsh') else 'command'
             command = (f'{b} cd -- {shlex.quote(approved)} && {b} test "$({b} pwd -P)" = {shlex.quote(approved)} '
                        f'|| {{ {b} echo {shlex.quote(changed)} >&2; {b} exit 126; }}; {command}')
-        shell = [login, '-lc', path + command]
-        command_file = None
+        shell, temp, command_file = [login, '-lc', path + command], None, None
         try:
             if refused:
                 raise PermissionError(refused)
@@ -1781,6 +1877,8 @@ class MacJobs:
                     full = f'. {shlex.quote(posix(command_file))}'
                 env = windows_job_env(full)
                 shell = [login, '-lc', '__cloudroom_cmd=$CLOUDROOM_COMMAND; unset CLOUDROOM_COMMAND; eval "unset __cloudroom_cmd\n$__cloudroom_cmd"']
+            if sandboxed:
+                temp, env = private_temp()
             with self.lock:  # A stop that arrives while the command starts either skips or kills it.
                 if job['id'] in self.cancelled:
                     self.cancelled.discard(job['id'])
@@ -1795,8 +1893,8 @@ class MacJobs:
                     process, process.job = windows_start(shell, cwd=folder, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
                                                          stderr=subprocess.PIPE)
                 else:
-                    process = subprocess.Popen([*read_only(data, self.mark, self.boot, mark), *shell] if sandboxed else shell, cwd=folder,
-                                               stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
+                    process = subprocess.Popen([*read_only(data, temp, self.mark, self.boot, mark), *shell] if sandboxed else shell, cwd=folder,
+                                               env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, start_new_session=True)
                 self.running[job['id']] = process
                 if sandboxed:
                     self.sandboxes[mark] = (core.key, None, process)
@@ -1834,9 +1932,9 @@ class MacJobs:
                     self.sandboxes[mark], self.contained = (None, None, None), False  # end_unwanted keeps ending it.
             # Blocked local connections fail as EPERM, or as curl's "couldn't connect".
             if sandboxed and result['code'] and any(sign in output['stderr'].lower() for sign in (b'not permitted', b'eperm', b"couldn't connect")) and b'deadlock avoided' not in output['stderr'].lower():
-                output['stderr'] += (b"\nCloudroom: Mac access is Read-only, so commands cannot change the Mac, reach its local servers or sockets, or read Cloudroom's files.\n"
+                output['stderr'] += PUSH_HINT if job.get('copy') else (b"\nCloudroom: Mac access is Read-only, so commands cannot change the Mac, reach its local servers or sockets, or read Cloudroom's files. They may write only in $TMPDIR, which is removed when the command ends, and in /tmp/cloudroom.NAME, which keeps files to pull later. macOS mktemp ignores $TMPDIR unless given a path: use `mktemp -d -p \"$TMPDIR\"` or `mktemp \"$TMPDIR/x.XXXXXX\"`.\n"
                                      if mac_level(self.enabled() or {}) == 'read-only' else
-                                     b"\nCloudroom: this ran read-only, without this Mac's local servers, sockets, or Cloudroom's files. To change the Mac or reach them, "
+                                     b"\nCloudroom: this ran read-only, without this Mac's local servers, sockets, or Cloudroom's files. It may write only in $TMPDIR, which is removed when the command ends, and in /tmp/cloudroom.NAME, which keeps files to pull later. macOS mktemp ignores $TMPDIR unless given a path: use `mktemp -d -p \"$TMPDIR\"` or `mktemp \"$TMPDIR/x.XXXXXX\"`. To change the Mac or reach them, "
                                      b'rerun with `room-cli mac run --write ...`; the user approves it first.\n')
             # Reading an iCloud file that "Optimize Mac Storage" moved off the Mac downloads it, which the sandbox blocks (#144).
             if sandboxed and result['code'] and b'deadlock avoided' in output['stderr'].lower():
@@ -1845,8 +1943,14 @@ class MacJobs:
                     if mac_level(self.enabled() or {}) == 'read-only' else
                     b'Rerun your command with `room-cli mac run --write ...`: a read outside the sandbox downloads the file and waits for it. '
                     b"Or download it first with `room-cli mac run --write 'brctl download PATH'`. The user approves either.\n")
+            # macOS Local Network privacy fails local connections as EHOSTUNREACH; only the DNS server, often the router, stays reachable (#2764).
+            if MAC_OS == 'macos' and result['code'] and any(sign in output['stderr'].lower() for sign in (b'no route to host', b'ehostunreach')):
+                output['stderr'] += LOCAL_NETWORK_HINT
             result['truncated'] = any(len(value) > MAC_LIMIT for value in output.values())
             result.update({name: bytes(value[:MAC_LIMIT]).hex() for name, value in output.items()})
+        finally:
+            if temp:
+                shutil.rmtree(temp, ignore_errors=True)  # Never follows links the command left there.
         if command_file:
             with contextlib.suppress(OSError):
                 command_file.unlink()
@@ -2086,7 +2190,8 @@ def systemd(folder, label, stop):
     quote = lambda value: '"' + str(value).replace('\\', '\\\\').replace('"', '\\"').replace('%', '%%') + '"'
     command = ' '.join(quote(part) for part in [sys.executable, '-B', '-E', '-s', folder / 'client.py', 'run', folder])
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(f'[Service]\nExecStart={command}\nEnvironment={quote("PATH=" + os.environ.get("PATH", os.defpath))}\nRestart=always\nRestartSec=5\n\n[Install]\nWantedBy=default.target\n')
+    env = ''.join(f'Environment={quote(name + "=" + value)}\n' for name, value in {'PATH': os.environ.get('PATH', os.defpath), **extra_ca()}.items())
+    path.write_text(f'[Service]\nExecStart={command}\n{env}Restart=always\nRestartSec=5\n\n[Install]\nWantedBy=default.target\n')
     systemctl('daemon-reload')
     systemctl('enable', '--now', unit)
 
@@ -2231,6 +2336,8 @@ def launch(folder, stop=False):
     launcher = private_json(folder / 'config.json').get('launcher')
     if launcher:
         job.update(ProgramArguments=[launcher, '-e', LAUNCHER, *command], EnvironmentVariables={'ELECTRON_RUN_AS_NODE': '1'})
+    if extra_ca():
+        job['EnvironmentVariables'] = {**job.get('EnvironmentVariables', {}), **extra_ca()}
     path.parent.mkdir(parents=True, exist_ok=True)
     with path.open('wb') as file:
         plistlib.dump(job, file)
@@ -2304,10 +2411,13 @@ def configure(folder, connection_file, activate, allow_private, mac_access=None,
     server_url = os.environ.get('CLOUDROOM_SERVER_URL') or None
     # Windows: the folder of the app's bundled room-cli, for Mac jobs' PATH (#958). Each launch reconfigures, so updates follow.
     room_cli = os.environ.get('CLOUDROOM_ROOM_CLI') or None
+    # The service's extra CA (#3118): saved, so a changed or cleared one rewrites the service.
+    extra = extra_ca().get('NODE_EXTRA_CA_CERTS')
     if (activate and not restart and old and old['binding'] == binding and old.get('connectionFile') == str(connection_file)
             and old.get('allowPrivateSsh', False) == allow_private and old.get('macAccess') == mac_access
             and old.get('launcher') == launcher and old.get('binary') == binary and old.get('ownThreads', False) == own
-            and old.get('website') == trusted and old.get('shellPath') == shell_path and old.get('serverUrl') == server_url and old.get('roomCli') == room_cli and target.is_file() and target.read_bytes() == source.read_bytes()):
+            and old.get('website') == trusted and old.get('shellPath') == shell_path and old.get('serverUrl') == server_url and old.get('roomCli') == room_cli
+            and old.get('extraCaCerts') == extra and target.is_file() and target.read_bytes() == source.read_bytes()):
         if WINDOWS:
             if running(folder):
                 return {'enabled': True}
@@ -2323,7 +2433,8 @@ def configure(folder, connection_file, activate, allow_private, mac_access=None,
     config = {'device': old['device'] if old else uuid.uuid4().hex, 'binding': binding, 'connectionFile': str(connection_file),
               'allowPrivateSsh': allow_private, 'macAccess': mac_access, 'launcher': launcher, 'binary': binary, **({'ownThreads': True} if own else {}),
               **({'shellPath': shell_path} if shell_path else {}), **({'website': trusted} if trusted else {}),
-              **({'serverUrl': server_url} if server_url else {}), **({'roomCli': room_cli} if room_cli else {})}
+              **({'serverUrl': server_url} if server_url else {}), **({'roomCli': room_cli} if room_cli else {}),
+              **({'extraCaCerts': extra} if extra else {})}
     save(folder / 'config.json', config)
     identity(folder)
     if activate:

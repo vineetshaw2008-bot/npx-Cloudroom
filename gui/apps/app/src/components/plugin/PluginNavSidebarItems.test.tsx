@@ -24,6 +24,8 @@ import {
 import {
   AUTOMATIONS_PLUGIN_ID,
   getPluginPanelRoutePath,
+  isPluginsRoutePath,
+  isSkillsRoutePath,
 } from "@/lib/route-paths";
 import {
   resetAllCrashedPluginSlotsForTest,
@@ -57,7 +59,6 @@ import {
   findPaneByContent,
   type SplitLayout,
 } from "@/lib/split-layout";
-import { usePublishPluginDetailOpener } from "./plugin-detail-opener";
 vi.mock("@/components/ui/app-toast", () => ({
   appToast: {
     dismiss: vi.fn(),
@@ -258,7 +259,7 @@ function builtInEntry(
 ): BuiltInSidebarNavEntry {
   return {
     kind: "built-in",
-    pluginId: "__bb__",
+    pluginId: "__room__",
     id,
     title,
     icon: <span aria-hidden="true" />,
@@ -547,29 +548,7 @@ describe("PluginNavSidebarItems", () => {
       await screen.findByRole("menuitem", { name: "View details" }),
     );
     expect(screen.getByTestId("location-path").textContent).toBe(
-      "/plugins/docs",
-    );
-  });
-
-  it("opens details in the active workspace without changing its route", async () => {
-    const open = vi.fn(() => true);
-    function Workspace() {
-      usePublishPluginDetailOpener(open, true);
-      return null;
-    }
-    render(<Workspace />);
-    registerPanel("docs", "Docs");
-    renderSidebarItems({ initialEntry: "/plugins/docs/main" });
-    fireEvent.pointerDown(
-      screen.getByRole("button", { name: "Docs panel options" }),
-      { button: 0 },
-    );
-    fireEvent.click(
-      await screen.findByRole("menuitem", { name: "View details" }),
-    );
-    expect(open).toHaveBeenCalledWith({ pluginId: "docs", title: "Docs" });
-    expect(screen.getByTestId("location-path").textContent).toBe(
-      "/plugins/docs/main",
+      "/settings/plugins/docs",
     );
   });
 
@@ -785,7 +764,7 @@ describe("PluginNavSidebarItems", () => {
       screen.getByRole("button", { name: "Tasks" }).classList.contains("pr-18"),
     ).toBe(true);
     for (const className of [
-      "bb-sidebar-hover-actions-fade",
+      "room-sidebar-hover-actions-fade",
       "right-1",
       "min-w-5",
       "max-h-5",
@@ -869,7 +848,7 @@ describe("PluginNavSidebarItems", () => {
       onCompactCustomizeModeChange,
     });
 
-    expect(visibleRowKeys()).toEqual(["__bb__/new-thread"]);
+    expect(visibleRowKeys()).toEqual(["__room__/new-thread"]);
     fireEvent.click(moreTrigger());
     fireEvent.click(
       await screen.findByRole("menuitem", { name: "Customize sidebar" }),
@@ -984,7 +963,7 @@ describe("PluginNavSidebarItems", () => {
         document.activeElement?.getAttribute(
           "data-sidebar-navigation-customize-launch",
         ),
-      ).toBe("__bb__/new-thread"),
+      ).toBe("__room__/new-thread"),
     );
 
     fireEvent.click(screen.getByRole("button", { name: "Done" }));
@@ -992,7 +971,7 @@ describe("PluginNavSidebarItems", () => {
     expect(
       screen.queryByRole("list", { name: "Sidebar navigation" }),
     ).toBeNull();
-    expect(visibleRowKeys()).toEqual(["__bb__/new-thread"]);
+    expect(visibleRowKeys()).toEqual(["__room__/new-thread"]);
     expect(moreTrigger()).toBe(document.activeElement);
   });
 
@@ -1029,9 +1008,9 @@ describe("PluginNavSidebarItems", () => {
     );
 
     expect(store.get(pluginNavVisiblePanelKeysAtom)).toEqual([
-      "__bb__/new-thread",
+      "__room__/new-thread",
     ]);
-    expect(visibleRowKeys()).toEqual(["__bb__/new-thread"]);
+    expect(visibleRowKeys()).toEqual(["__room__/new-thread"]);
     expect(screen.getByTestId("sidebar-navigation-more-row")).not.toBeNull();
   });
 
@@ -1076,9 +1055,9 @@ describe("PluginNavSidebarItems", () => {
       ],
       storedOrder: [
         "plugin-0/main",
-        "__bb__/new-thread",
+        "__room__/new-thread",
         "plugin-1/main",
-        "__bb__/search-threads",
+        "__room__/search-threads",
         "plugin-2/main",
         "plugin-3/main",
       ],
@@ -1086,7 +1065,7 @@ describe("PluginNavSidebarItems", () => {
 
     expect(visibleRowKeys()).toEqual([
       "plugin-0/main",
-      "__bb__/new-thread",
+      "__room__/new-thread",
       "plugin-1/main",
       "plugin-2/main",
       "plugin-3/main",
@@ -1173,7 +1152,7 @@ describe("PluginNavSidebarItems", () => {
         document.activeElement?.getAttribute(
           "data-sidebar-navigation-customize-launch",
         ),
-      ).toBe("__bb__/new-thread"),
+      ).toBe("__room__/new-thread"),
     );
     expect(choices.map((choice) => choice.getAttribute("data-state"))).toEqual([
       "checked",
@@ -1194,7 +1173,7 @@ describe("PluginNavSidebarItems", () => {
       screen.getByRole("list", { name: "Sidebar navigation" }),
     ).not.toBeNull();
     expect(store.get(pluginNavVisiblePanelKeysAtom)).toEqual([
-      "__bb__/new-thread",
+      "__room__/new-thread",
       "plugin-1/main",
       "plugin-2/main",
       "plugin-3/main",
@@ -1241,22 +1220,22 @@ describe("PluginNavSidebarItems", () => {
         builtInEntries,
         compactViewport: mode === "compact customize",
         storedOrder: [
-          "__bb__/extensions",
+          "__room__/extensions",
           "docs/main",
           "github/main",
           "unregistered/main",
         ],
         storedVisibleKeys: [
-          "__bb__/extensions",
+          "__room__/extensions",
           "docs/main",
           "unregistered/main",
         ],
       });
       const initialVisibleKeys = visibleRowKeys();
       expect(initialVisibleKeys).toEqual([
-        "__bb__/new-thread",
-        "__bb__/extensions",
-        "__bb__/skills",
+        "__room__/new-thread",
+        "__room__/extensions",
+        "__room__/skills",
         "docs/main",
         "tasks/main",
       ]);
@@ -1278,9 +1257,9 @@ describe("PluginNavSidebarItems", () => {
       view.unmount();
       renderSidebarItems({ builtInEntries, storedOrder, storedVisibleKeys });
       expect(visibleRowKeys()).toEqual([
-        "__bb__/new-thread",
-        "__bb__/extensions",
-        "__bb__/skills",
+        "__room__/new-thread",
+        "__room__/extensions",
+        "__room__/skills",
         "tasks/main",
         "docs/main",
       ]);
@@ -1295,7 +1274,7 @@ describe("PluginNavSidebarItems", () => {
         builtInEntry("extensions", "Plugins"),
         builtInEntry("skills", "Skills"),
       ],
-      storedOrder: ["__bb__/extensions", "docs/main"],
+      storedOrder: ["__room__/extensions", "docs/main"],
       storedVisibleKeys: ["docs/main"],
     });
     reorderSidebar("tasks/main", "docs/main");
@@ -1327,7 +1306,7 @@ describe("PluginNavSidebarItems", () => {
       storedVisibleKeys: ["docs/main"],
     });
 
-    expect(visibleRowKeys()).toEqual(["__bb__/new-thread", "docs/main"]);
+    expect(visibleRowKeys()).toEqual(["__room__/new-thread", "docs/main"]);
     expect(store.get(pluginNavVisiblePanelKeysAtom)).toEqual(["docs/main"]);
     expect(store.get(pluginNavPanelOrderAtom)).toEqual([
       "tasks/main",
@@ -1340,16 +1319,16 @@ describe("PluginNavSidebarItems", () => {
     registerPanel("tasks", "Tasks");
     const { store } = renderSidebarItems({
       builtInEntries: [builtInEntry("new-thread", "New thread")],
-      storedOrder: ["__bb__/new-thread", "docs/main"],
-      storedVisibleKeys: ["__bb__/new-thread"],
+      storedOrder: ["__room__/new-thread", "docs/main"],
+      storedVisibleKeys: ["__room__/new-thread"],
     });
 
-    expect(visibleRowKeys()).toEqual(["__bb__/new-thread", "tasks/main"]);
+    expect(visibleRowKeys()).toEqual(["__room__/new-thread", "tasks/main"]);
     expect(store.get(pluginNavVisiblePanelKeysAtom)).toEqual([
-      "__bb__/new-thread",
+      "__room__/new-thread",
     ]);
     expect(store.get(pluginNavPanelOrderAtom)).toEqual([
-      "__bb__/new-thread",
+      "__room__/new-thread",
       "docs/main",
     ]);
   });
@@ -1360,13 +1339,13 @@ describe("PluginNavSidebarItems", () => {
         builtInEntry("new-thread", "New thread"),
         builtInEntry("search-threads", "Search threads"),
       ],
-      storedOrder: ["__bb__/new-thread", "__bb__/search-threads"],
-      storedVisibleKeys: ["__bb__/new-thread", "__bb__/search-threads"],
+      storedOrder: ["__room__/new-thread", "__room__/search-threads"],
+      storedVisibleKeys: ["__room__/new-thread", "__room__/search-threads"],
     });
 
     expect(visibleRowKeys()).toEqual([
-      "__bb__/new-thread",
-      "__bb__/search-threads",
+      "__room__/new-thread",
+      "__room__/search-threads",
     ]);
     expect(screen.queryByTestId("sidebar-navigation-more-row")).toBeNull();
   });
@@ -1395,7 +1374,7 @@ describe("PluginNavSidebarItems", () => {
     );
     fireEvent.click(screen.getByRole("button", { name: "Done" }));
 
-    expect(visibleRowKeys()).toEqual(["__bb__/new-thread"]);
+    expect(visibleRowKeys()).toEqual(["__room__/new-thread"]);
     expect(screen.queryByTestId("sidebar-navigation-more-row")).toBeNull();
   });
 
@@ -1408,24 +1387,24 @@ describe("PluginNavSidebarItems", () => {
       builtInEntries: [newThread, searchThreads],
       storedOrder: [
         "plugin-3/main",
-        "__bb__/search-threads",
+        "__room__/search-threads",
         "plugin-1/main",
-        "__bb__/new-thread",
+        "__room__/new-thread",
         "plugin-0/main",
         "plugin-2/main",
       ],
       storedVisibleKeys: [
         "plugin-3/main",
-        "__bb__/search-threads",
-        "__bb__/new-thread",
+        "__room__/search-threads",
+        "__room__/new-thread",
         "plugin-0/main",
       ],
     });
 
     expect(visibleRowKeys()).toEqual([
       "plugin-3/main",
-      "__bb__/search-threads",
-      "__bb__/new-thread",
+      "__room__/search-threads",
+      "__room__/new-thread",
       "plugin-0/main",
     ]);
 
@@ -1550,7 +1529,7 @@ describe("PluginNavSidebarItems", () => {
 
     expect(
       view.container.querySelector(
-        '[data-sidebar-navigation-item="__bb__/automations"]',
+        '[data-sidebar-navigation-item="__room__/automations"]',
       ),
     ).not.toBeNull();
     expect(
@@ -1580,17 +1559,18 @@ describe("PluginNavSidebarItems", () => {
 
 describe("ResourceNavSidebarItem", () => {
   it.each([
-    ["Plugins", "Plug02", "/plugins"],
-    ["Skills", "Zap", "/skills"],
+    ["Plugins", "Plug02", "/plugins", isPluginsRoutePath],
+    ["Skills", "Zap", "/skills", isSkillsRoutePath],
   ] as const)(
     "renders the static %s icon without plugin-panel options",
-    (title, icon, routePath) => {
+    (title, icon, routePath, isRouteActive) => {
       render(
         <MemoryRouter>
           <ResourceNavSidebarItem
             icon={icon}
             title={title}
             routePath={routePath}
+            isRouteActive={isRouteActive}
           />
         </MemoryRouter>,
       );

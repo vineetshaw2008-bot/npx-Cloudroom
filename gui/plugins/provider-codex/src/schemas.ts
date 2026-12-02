@@ -5,7 +5,7 @@ import {
   pendingInteractionNetworkPermissionsSchema,
   type PendingInteractionCommandAction,
   jsonRpcEnvelopeSchema,
-} from "@get-bb/plugin-sdk/provider-bridge";
+} from "@cloudroom/plugin-sdk/provider-bridge";
 import { z } from "zod";
 import type { CodexErrorInfo as GeneratedCodexErrorInfo } from "./generated/codex-app-server/schema/v2/CodexErrorInfo.js";
 
@@ -480,6 +480,14 @@ export const codexHandledThreadItemSchema = z.discriminatedUnion("type", [
     .object({
       type: z.literal("contextCompaction"),
       id: z.string(),
+    })
+    .passthrough(),
+  // `/review` (review/start) marks where review mode starts and ends.
+  z
+    .object({
+      type: z.enum(["enteredReviewMode", "exitedReviewMode"]),
+      id: z.string(),
+      review: z.string(),
     })
     .passthrough(),
 ]);

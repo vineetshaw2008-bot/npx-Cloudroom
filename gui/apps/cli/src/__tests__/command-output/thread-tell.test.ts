@@ -3,7 +3,7 @@ import { pathToFileURL } from "node:url";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
-import { BbRequestTimeoutError } from "@cloudroom/sdk/node";
+import { RoomRequestTimeoutError } from "@cloudroom/sdk/node";
 import * as fixtures from "../helpers/command-output-fixtures.js";
 import {
   setupCommandOutputTestEnvironment,
@@ -65,7 +65,12 @@ describe("room-cli thread tell command output", () => {
         reason: "4 of 4 running",
       },
       null,
-      "concurrency-limit: 4 of 4 running); it dispatches when that clears unless Stop pauses the queue, then run `room-cli thread queue send thread-q qm_1`",
+      "concurrency-limit: 4 of 4 running); it dispatches on its own when that clears, so don't resend it. Run `room-cli thread queue send thread-q qm_1` only if `room-cli thread queue list thread-q` shows it paused by Stop.",
+    ],
+    [
+      { kind: "repeated-message" },
+      null,
+      "held: this exact message already ran 5 times in a row; a person must send or delete it). Leave it for a person to send or delete: don't resend it or run `room-cli thread queue send thread-q qm_1`.",
     ],
     [
       { kind: "time" },
@@ -131,7 +136,7 @@ describe("room-cli thread tell command output", () => {
     ],
     [
       "may already have been sent when Cloudroom never answers (#1832)",
-      () => Promise.reject(new BbRequestTimeoutError(75_000)),
+      () => Promise.reject(new RoomRequestTimeoutError(75_000)),
       "Error: Cloudroom did not confirm the message, so it may already have been sent (no answer within 75 seconds; it may be busy). Check `room-cli thread log thread-x` and `room-cli thread queue list thread-x` before sending it again. The server may still be handling it, so an empty log and queue don't prove it wasn't sent: wait a minute and check again before resending.",
     ],
     [
@@ -331,6 +336,34 @@ describe("room-cli thread tell command output", () => {
     } finally {
       await rm(dir, { recursive: true, force: true });
     }
+  });
+
+  it("room-cli thread tell --parent sends to the caller's saved parent, as Cloud does (#2250)", async () => {
+    vi.stubEnv("ROOM_THREAD_ID", "thread-child");
+    const post = vi.fn(async () => ({ ok: true }));
+    stubTellApi({
+      "v1.threads.:id.$get": async ({ param }: { param: { id: string } }) =>
+        fixtures.makeThread({
+          id: param.id,
+          projectId: "proj-local",
+          providerId: "codex",
+          executionTarget: "local",
+          parentThreadId: param.id === "thread-child" ? "thread-moved" : null,
+        }),
+      "v1.threads.:id.send.$post": post,
+    });
+
+    await runCommand(["thread", "tell", "--parent", "done"], register);
+    expect(post).toHaveBeenCalledWith(
+      expect.objectContaining({
+        param: { id: "thread-moved" },
+        json: expect.objectContaining({ senderThreadId: "thread-child" }),
+      }),
+    );
+    await expect(
+      runCommand(["thread", "tell", "--parent", "thread-x", "hi"], register),
+    ).rejects.toThrow("process.exit:1");
+    expect(post).toHaveBeenCalledTimes(1);
   });
 
   it("room-cli thread tell forwards automatic review mode", async () => {

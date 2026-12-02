@@ -10,11 +10,13 @@
  * Env knobs (passed by tests through thread/start envVars):
  * - FAKE_ACP_LOAD_SESSION=1  → advertise + accept session/load
  * - FAKE_ACP_FAIL_LOAD=1     → advertise session/load, then fail it
+ * - FAKE_ACP_HANG_LOAD=1     → advertise session/load, then never answer it
  * - FAKE_ACP_FORK_SESSION=1  → advertise + accept session/fork
  * - FAKE_ACP_FORK_LOG        → write the session/fork params as JSON
  * - FAKE_ACP_FORK_REUSE_SOURCE_ID=1
  *                            → return the source session id from session/fork
  * - FAKE_ACP_USAGE_ON_LOAD=1 → report context usage during session/load
+ * - FAKE_ACP_REPLY_ON_LOAD=1 → replay an earlier agent reply during session/load
  * - FAKE_ACP_USAGE_SESSION_ID
  *                            → override the usage notification session id
  * - FAKE_ACP_MODEL_LINES     → stdout for the agent's `--list-models` mode
@@ -22,6 +24,11 @@
  *                            → make `--list-models` fail with this stderr
  * - FAKE_ACP_MODEL_CONFIG=1  → advertise a model configOptions select
  * - FAKE_ACP_MODELS_FIELD=1  → advertise legacy ACP models state
+ * - FAKE_ACP_MODELS_FIELD=current-only
+ *                            → advertise legacy models state with only the
+ *                              current model id and an empty list (Hermes)
+ * - FAKE_ACP_DEFAULT_MODEL   → stdout for `<args> config get model`,
+ *                              Hermes' own command for its default model
  * - FAKE_ACP_THOUGHT_LEVEL_CONFIG=1
  *                            → advertise per-model effort configOptions
  * - FAKE_ACP_INITIAL_FAST    → set the initial Fast mode value
@@ -33,6 +40,10 @@
  * - FAKE_ACP_SET_CONFIG_MODEL_ERROR=1
  *                            → fail session/set_config_option for model values
  * - FAKE_ACP_NO_SET_MODEL=1  → answer session/set_model with "Method not found"
+ * - FAKE_ACP_MODEL_REJECTS=<n>
+ *                            → answer the first n model requests with agy's
+ *                              "Unknown model ID", as while its list loads,
+ *                              then take a fake model even if none was listed
  * - FAKE_ACP_SET_CONFIG_FAST_ERROR=1
  *                            → fail session/set_config_option for Fast values
  * - FAKE_ACP_CURSOR_PARAMETERIZED_MODELS=1
@@ -64,7 +75,8 @@
  * - FAKE_ACP_LAUNCH_LOG      → append one line per process launch (used to
  *                              count model-discovery spawns in cache/TTL tests)
  * - FAKE_ACP_PROMPT_LOG      → append one JSON-encoded prompt text per request
- * - FAKE_ACP_PROMPT_ERROR=1  → reject every session/prompt request
+ * - FAKE_ACP_PROMPT_ERROR=1  → reject every session/prompt request (or a
+ *                              JSON error object to reject them with)
  * - FAKE_ACP_CLOSED_STREAM_FILE
  *                            → like Cursor (#890): the first launch (file not
  *                              yet written) fails every prompt after the first
@@ -89,6 +101,7 @@ import {
 } from "node:fs";
 
 const failLoad = process.env.FAKE_ACP_FAIL_LOAD === "1";
+const hangLoad = process.env.FAKE_ACP_HANG_LOAD === "1";
 const loadSession = process.env.FAKE_ACP_LOAD_SESSION === "1" || failLoad;
 const forkSession = process.env.FAKE_ACP_FORK_SESSION === "1";
 const forkReuseSourceId = process.env.FAKE_ACP_FORK_REUSE_SOURCE_ID === "1";
@@ -96,6 +109,7 @@ const usageOnLoad = process.env.FAKE_ACP_USAGE_ON_LOAD === "1";
 const usageSessionId = process.env.FAKE_ACP_USAGE_SESSION_ID;
 const modelConfig = process.env.FAKE_ACP_MODEL_CONFIG === "1";
 const modelsField = process.env.FAKE_ACP_MODELS_FIELD === "1";
+const currentModelOnly = process.env.FAKE_ACP_MODELS_FIELD === "current-only";
 const closedStreamFile = process.env.FAKE_ACP_CLOSED_STREAM_FILE;
 let closedStreamPrompts =
   closedStreamFile !== undefined && !existsSync(closedStreamFile) ? 0 : -1;
@@ -108,6 +122,8 @@ const acceptNativeReasoning =
 const setConfigModelError = process.env.FAKE_ACP_SET_CONFIG_MODEL_ERROR === "1";
 const setConfigFastError = process.env.FAKE_ACP_SET_CONFIG_FAST_ERROR === "1";
 const noSetModel = process.env.FAKE_ACP_NO_SET_MODEL === "1";
+let modelRejects = Number(process.env.FAKE_ACP_MODEL_REJECTS ?? "0");
+const modelListLoadsLate = modelRejects > 0;
 const cursorParameterizedModels =
   process.env.FAKE_ACP_CURSOR_PARAMETERIZED_MODELS === "1";
 const requestLog = process.env.FAKE_ACP_REQUEST_LOG;
@@ -129,6 +145,10 @@ const ignoreCancel = process.env.FAKE_ACP_IGNORE_CANCEL === "1";
 // `--list-models` is the agent's own model-list mode: the bridge derives its
 // list command from the launch spec's agent binary plus `modelCli.listArgs`,
 // so a list command can only ever be this binary.
+if (process.argv.slice(-3).join(" ") === "config get model") {
+  process.stdout.write(`${process.env.FAKE_ACP_DEFAULT_MODEL ?? ""}\n`);
+  process.exit(0);
+}
 if (process.argv.includes("--list-models")) {
   if (process.env.FAKE_ACP_MODEL_LIST_STDERR) {
     process.stderr.write(`${process.env.FAKE_ACP_MODEL_LIST_STDERR}\n`);
@@ -145,6 +165,7 @@ const fakeModels = [
 ];
 
 let activePromptId = null;
+let cancelWithError = false;
 let nextAgentRequestId = 1000;
 let selectedModel = "fake/default";
 let selectedEffort = "none";
@@ -353,6 +374,8 @@ function configState() {
         name: model.name,
       })),
     };
+  } else if (currentModelOnly) {
+    state.models = { currentModelId: "codex:gpt-current", availableModels: [] };
   }
   return state;
 }
@@ -490,12 +513,16 @@ async function handlePrompt(message) {
     return;
   }
 
-  if (process.env.FAKE_ACP_PROMPT_ERROR === "1") {
+  const promptError = process.env.FAKE_ACP_PROMPT_ERROR;
+  if (promptError === "1" || promptError?.startsWith("{")) {
     activePromptId = null;
     send({
       jsonrpc: "2.0",
       id: message.id,
-      error: { code: -32000, message: "Fake prompt failure" },
+      error:
+        promptError === "1"
+          ? { code: -32000, message: "Fake prompt failure" }
+          : JSON.parse(promptError),
     });
     return;
   }
@@ -657,9 +684,33 @@ async function handlePrompt(message) {
   } else if (text.includes("wake-later")) {
     notifyUpdate(messageChunk(`echo:${text}`));
     void sendWakeFileUpdates();
+  } else if (text.includes("hang-cancel-error")) {
+    // Rejects with a JSON-RPC error instead of stopReason=cancelled on cancel.
+    cancelWithError = true;
+    return;
   } else if (text.includes("hang")) {
     // Stay pending until the client sends session/cancel.
+    cancelWithError = false;
     return;
+  } else if (text.includes("weekly-limit-exit")) {
+    activePromptId = null;
+    send({
+      jsonrpc: "2.0",
+      id: message.id,
+      error: {
+        code: -32000,
+        message:
+          "You've hit your weekly limit · resets Nov 30 at 8pm (America/New_York)",
+      },
+    });
+    process.exit(1);
+  } else if (text.includes("quota-reply")) {
+    // Antigravity's quota notice: a plain reply, split mid-heading, then end_turn.
+    notifyUpdate(messageChunk("\n⚠ Individual quota"));
+    notifyUpdate(messageChunk(" reached. Resets in 24m24s."));
+  } else if (text.includes("reply:")) {
+    // Replies with the prompt's rest, verbatim, then end_turn.
+    notifyUpdate(messageChunk(text.slice(text.indexOf("reply:") + 6)));
   } else if (text.includes("no-reply")) {
     // Ends the turn without output, as Kimi does when its model request fails.
   } else if (text.includes("die")) {
@@ -810,10 +861,19 @@ async function handleMessage(message) {
       }
       if (loadSession) {
         captureMcpServers(message);
+        if (hangLoad) {
+          return;
+        }
         if (usageOnLoad) {
           notifyUpdate(
             { sessionUpdate: "usage_update", used: 24_000, size: 128_000 },
             usageSessionId ?? message.params?.sessionId,
+          );
+        }
+        if (process.env.FAKE_ACP_REPLY_ON_LOAD === "1") {
+          notifyUpdate(
+            messageChunk("earlier reply"),
+            message.params?.sessionId,
           );
         }
         if (failLoad) {
@@ -863,6 +923,15 @@ async function handleMessage(message) {
       return;
     case "session/set_model": {
       const modelId = message.params?.modelId;
+      if (modelRejects > 0) {
+        modelRejects -= 1;
+        send({
+          jsonrpc: "2.0",
+          id: message.id,
+          error: { code: -32602, message: `Unknown model ID: ${modelId}` },
+        });
+        return;
+      }
       const availableModels = cursorParameterizedModels
         ? cursorModelOptions()
         : fakeModels;
@@ -875,7 +944,10 @@ async function handleMessage(message) {
         return;
       }
       if (
-        (!cursorParameterizedModels && !modelConfig && !modelsField) ||
+        (!cursorParameterizedModels &&
+          !modelConfig &&
+          !modelsField &&
+          !modelListLoadsLate) ||
         typeof modelId !== "string" ||
         !availableModels.some((model) => model.value === modelId)
       ) {
@@ -894,6 +966,15 @@ async function handleMessage(message) {
       const configId = message.params?.configId;
       const value = message.params?.value;
       if (configId === "model") {
+        if (modelRejects > 0) {
+          modelRejects -= 1;
+          send({
+            jsonrpc: "2.0",
+            id: message.id,
+            error: { code: -32602, message: `Unknown model ID: ${value}` },
+          });
+          return;
+        }
         if (setConfigModelError) {
           send({
             jsonrpc: "2.0",
@@ -906,7 +987,7 @@ async function handleMessage(message) {
           ? cursorModelOptions()
           : fakeModels;
         if (
-          (!cursorParameterizedModels && !modelConfig) ||
+          (!cursorParameterizedModels && !modelConfig && !modelListLoadsLate) ||
           typeof value !== "string" ||
           !availableModels.some((model) => model.value === value)
         ) {
@@ -992,8 +1073,18 @@ async function handleMessage(message) {
       }
       if (activePromptId !== null) {
         const id = activePromptId;
+        const rejectCancel = cancelWithError;
         activePromptId = null;
-        send({ jsonrpc: "2.0", id, result: { stopReason: "cancelled" } });
+        cancelWithError = false;
+        send(
+          rejectCancel
+            ? {
+                jsonrpc: "2.0",
+                id,
+                error: { code: -32603, message: "Cancelled by user" },
+              }
+            : { jsonrpc: "2.0", id, result: { stopReason: "cancelled" } },
+        );
       }
       return;
     default:

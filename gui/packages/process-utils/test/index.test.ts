@@ -12,10 +12,12 @@ import { delimiter, join, resolve } from "node:path";
 import { tmpdir } from "node:os";
 import { describe, expect, it } from "vitest";
 import {
+  describeProcessLimitHits,
   findCliExecutable,
   installSafeProcessDiagnostics,
   isPathWithinDirectory,
   officialCodexPath,
+  readProcessLimitCounters,
   resolveContainedPath,
   sanitizeInheritedChildProcessEnv,
   spawnPortableOutputProcess,
@@ -305,8 +307,8 @@ describe("process utils", () => {
 
   it("scrubs inherited bb runtime env vars and node mode", () => {
     const env: NodeJS.ProcessEnv = {
-      BB_DATA_DIR: "/tmp/bb-data",
-      BB_HOST_DAEMON_PORT: "38887",
+      ROOM_DATA_DIR: "/tmp/bb-data",
+      ROOM_HOST_DAEMON_PORT: "38887",
       ROOM_SERVER_URL: "http://127.0.0.1:39886",
       ROOM_THREAD_ID: "parent_thread",
       ROOM_CLI_REEXEC: "1",
@@ -334,8 +336,8 @@ describe("process utils", () => {
       CODEX_OPENAI_BASE_URL: "http://127.0.0.1:38886/pool/http/v1",
       CODEX_POOL_AUTH_TOKEN: "parent-hub-token",
       ENABLE_TOOL_SEARCH: "true",
-      BB_ACCOUNT_POOL_PARENT_URL: "http://127.0.0.1:38886/pool/http",
-      BB_ACCOUNT_POOL_PARENT_TOKEN: "parent-hub-token",
+      ROOM_ACCOUNT_POOL_PARENT_URL: "http://127.0.0.1:38886/pool/http",
+      ROOM_ACCOUNT_POOL_PARENT_TOKEN: "parent-hub-token",
       PATH: "/bin",
     };
 
@@ -351,7 +353,7 @@ describe("process utils", () => {
 
   it("does not mutate the inherited env", () => {
     const env: NodeJS.ProcessEnv = {
-      BB_DATA_DIR: "/tmp/bb-data",
+      ROOM_DATA_DIR: "/tmp/bb-data",
       NODE_ENV: "development",
       PATH: "/bin",
     };
@@ -564,4 +566,40 @@ describe("process utils", () => {
       }
     },
   );
+
+  it("names the cgroup limits that stopped processes since a first read (#2432)", () => {
+    const root = mkdtempSync(join(tmpdir(), "cgroup-"));
+    const own = join(root, "user.slice", "app.scope");
+    mkdirSync(own, { recursive: true });
+    const self = join(root, "self-cgroup");
+    writeFileSync(self, "0::/user.slice/app.scope\n");
+    const write = (file: string, text: string) =>
+      writeFileSync(join(root, file), text);
+    write("user.slice/app.scope/pids.events", "max 2\n");
+    write("user.slice/app.scope/memory.events", "oom 0\noom_kill 1\n");
+    const before = readProcessLimitCounters(root, self);
+    expect(describeProcessLimitHits(before, before)).toBeNull();
+
+    // Linux 6.13+ counts a parent's pids.max in that parent's .local file.
+    write("user.slice/pids.events.local", "max 5\n");
+    expect(
+      describeProcessLimitHits(before, readProcessLimitCounters(root, self)),
+    ).toBeNull();
+    const withParent = readProcessLimitCounters(root, self);
+    write("user.slice/pids.events.local", "max 9\n");
+    write("user.slice/app.scope/memory.events", "oom 1\noom_kill 2\n");
+    expect(
+      describeProcessLimitHits(
+        withParent,
+        readProcessLimitCounters(root, self),
+      ),
+    ).toBe(
+      "Since it started, the system hit its process limit (cgroup pids.max) 4 times: new processes and threads could not start, which makes programs abort. Raise the limit or run fewer threads at once.\nSince it started, the system ran out of memory and killed 1 process. Free memory or raise the memory limit.",
+    );
+
+    writeFileSync(self, "0::/../outside\n");
+    expect(readProcessLimitCounters(root, self)).toEqual({});
+    expect(readProcessLimitCounters(root, join(root, "missing"))).toEqual({});
+    rmSync(root, { recursive: true, force: true });
+  });
 });

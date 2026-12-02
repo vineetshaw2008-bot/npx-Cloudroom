@@ -149,6 +149,8 @@ interface UseThreadCreationOptionsResult<TExecutionInputSources> {
   serviceTierSupportByProvider: Record<string, boolean>;
   serviceTierFastLabel: string;
   executionInputSources: TExecutionInputSources;
+  /** The user picked an access mode, unlike a source forced explicit by another field (#2166). */
+  permissionModePicked: boolean;
 }
 
 interface ResolveThreadCreationProviderRoutingArgs {
@@ -271,8 +273,13 @@ export function useThreadCreationOptions(
   const [localProvidersUsingDefaults, setLocalProvidersUsingDefaults] =
     useState<ReadonlySet<string>>(() => new Set());
   const touchedThreadFieldsRef = useRef<Set<ThreadPromptField>>(new Set());
+  // Re-derives sources after a pick that changes no shown value, like Full over a stale Manual (#2166).
+  const [permissionPickCount, setPermissionPickCount] = useState(0);
   const threadResetKeyRef = useRef<string | number | null | undefined>(
     resetKey,
+  );
+  const prevNextThreadSelectionsRef = useRef<ThreadPromptSelections | null>(
+    null,
   );
   const usesLocalThreadSelections = scope !== "new-thread";
   const usesStoredCreateSelections = scope === "new-thread";
@@ -648,11 +655,13 @@ export function useThreadCreationOptions(
           ? new Set<ThreadPromptField>()
           : touchedThreadFieldsRef.current,
       }),
+    // oxlint-disable-next-line react-hooks/exhaustive-deps -- permissionPickCount re-reads the touched-fields ref
     [
       effectiveProviderId,
       effectiveInitialProviderSource,
       isUnavailableModelRecovery,
       permissionMode,
+      permissionPickCount,
       reasoningLevel,
       scope,
       selectedModel,
@@ -666,15 +675,63 @@ export function useThreadCreationOptions(
     ],
   );
 
+  const permissionModePicked = useMemo(
+    () =>
+      !touchedFieldsPendingReset &&
+      touchedThreadFieldsRef.current.has("permissionMode"),
+    // oxlint-disable-next-line react-hooks/exhaustive-deps -- permissionPickCount re-reads the touched-fields ref
+    [permissionPickCount, touchedFieldsPendingReset],
+  );
+
   useLayoutEffect(() => {
     if (!usesLocalThreadSelections) return;
     if (threadResetKeyRef.current !== resetKey) {
       threadResetKeyRef.current = resetKey;
+      prevNextThreadSelectionsRef.current = nextThreadSelections;
       touchedThreadFieldsRef.current = new Set();
       localProviderSelectionsRef.current = new Map();
       setLocalProvidersUsingDefaults(new Set());
       setThreadSelections(nextThreadSelections);
       return;
+    }
+    const prev = prevNextThreadSelectionsRef.current;
+    prevNextThreadSelectionsRef.current = nextThreadSelections;
+    // A confirmed server-side change (e.g. Director modal, CLI, or another device) overrides prior composer picks.
+    if (prev !== null) {
+      if (
+        prev.selectedProviderId &&
+        nextThreadSelections.selectedProviderId &&
+        prev.selectedProviderId !== nextThreadSelections.selectedProviderId
+      ) {
+        touchedThreadFieldsRef.current.delete("selectedProviderId");
+        touchedThreadFieldsRef.current.delete("selectedModel");
+        touchedThreadFieldsRef.current.delete("reasoningLevel");
+        localProviderSelectionsRef.current.delete(
+          nextThreadSelections.selectedProviderId,
+        );
+        setLocalProvidersUsingDefaults((current) => {
+          if (!current.has(nextThreadSelections.selectedProviderId)) {
+            return current;
+          }
+          const next = new Set(current);
+          next.delete(nextThreadSelections.selectedProviderId);
+          return next;
+        });
+      }
+      if (
+        prev.selectedModel &&
+        nextThreadSelections.selectedModel &&
+        prev.selectedModel !== nextThreadSelections.selectedModel
+      ) {
+        touchedThreadFieldsRef.current.delete("selectedModel");
+      }
+      if (
+        prev.reasoningLevel &&
+        nextThreadSelections.reasoningLevel &&
+        prev.reasoningLevel !== nextThreadSelections.reasoningLevel
+      ) {
+        touchedThreadFieldsRef.current.delete("reasoningLevel");
+      }
     }
     setThreadSelections((currentSelections) =>
       syncUntouchedThreadPromptSelections({
@@ -948,6 +1005,7 @@ export function useThreadCreationOptions(
   const setPermissionMode = useCallback(
     (value: PermissionMode) => {
       touchedThreadFieldsRef.current.add("permissionMode");
+      setPermissionPickCount((count) => count + 1);
       if (usesStoredCreateSelections) {
         setStoredPermissionMode(value);
         return;
@@ -1028,5 +1086,6 @@ export function useThreadCreationOptions(
     serviceTierSupportByProvider,
     serviceTierFastLabel,
     executionInputSources,
+    permissionModePicked,
   };
 }

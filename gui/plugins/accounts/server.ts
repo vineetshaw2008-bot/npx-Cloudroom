@@ -1,7 +1,8 @@
 import { randomUUID } from "node:crypto";
 import fs from "node:fs/promises";
+import os from "node:os";
 import path from "node:path";
-import type { BbPluginApi } from "@get-bb/plugin-sdk";
+import type { RoomPluginApi } from "@cloudroom/plugin-sdk";
 import { z } from "zod";
 import { COMPUTER_TITLE } from "@cloudroom/domain/computer-name";
 import {
@@ -59,8 +60,17 @@ import { prepareProfile, releaseProfile, startMcpSync } from "./src/profile.js";
 import { SignInAgainError, type Secret, type SignedIn } from "./src/tokens.js";
 
 const USAGE_EVERY_MS = 5 * 60_000;
+// Claude /api/oauth/usage throttles aggressively per token; poll on a randomized 15–45 min cadence.
+const CLAUDE_POLL_MIN_MS = 15 * 60_000;
+const CLAUDE_POLL_MAX_MS = 45 * 60_000;
+const CLAUDE_MIN_GAP_MS = 5 * 60_000;
+const CLAUDE_POST_TURN_MIN_MS = 15_000;
+const CLAUDE_POST_TURN_MAX_MS = 45_000;
 // Accounts not in use are read every 12th check: hourly.
 const IDLE_USAGE_TICKS = 12;
+
+const randomDelay = (minMs: number, maxMs: number): number =>
+  minMs + Math.floor(Math.random() * (maxMs - minMs + 1));
 const MAC_NEEDS_CLOUD =
   "Approve this Mac's Claude account for Cloud first: click Use on it in Settings → Agents → Accounts.";
 const LOGIN_FAILED =
@@ -111,7 +121,7 @@ type Usage = {
   at: number;
 };
 
-export default async function plugin(room: BbPluginApi) {
+export default async function plugin(room: RoomPluginApi) {
   const kv = room.storage.kv;
   const telemetry = accountTelemetry(room);
   const secretsDir = path.join(
@@ -129,6 +139,8 @@ export default async function plugin(room: BbPluginApi) {
   const agyHome = (id: string) => path.join(agyDir, id);
   const readAgy = (id: string) => fs.readFile(path.join(agyHome(id), AGY_TOKEN), "utf8");
   const agyLogin = new AntigravityLogin();
+  // Sign-ins of this computer's own Antigravity login. Their HOME is the real one: never deleted.
+  const agyMacLogins = new Set<string>();
   // Sign-ins in progress: the new account's id, and when the add began (telemetry).
   const agyAdds = new Map<string, { id: string; startedAt: number }>();
   room.onDispose(() => agyLogin.stopAll());
@@ -266,6 +278,13 @@ export default async function plugin(room: BbPluginApi) {
       },
     ]),
   );
+  // A Local turn on it fails at once: its full login failed or can't be renewed or, with no full login, its key was
+  // rejected. A rejected one-year token alone doesn't count: Claude Code renews the full login on the account's next
+  // turn. A Local plan-limit card doesn't offer it, and no limited thread is retried on it (#2678).
+  const localSignedOut = (id: string) =>
+    id in loginFailed ||
+    (!accounts.find((entry) => entry.id === id)?.profile &&
+      usage.get(id)?.signInAgain === true);
   // Background work never throws: outside a request, an unhandled error stops the whole server. Once this run is
   // disposed (a reload) its storage throws, so work still waiting on a read ends there.
   let disposed = false;
@@ -324,14 +343,16 @@ export default async function plugin(room: BbPluginApi) {
   // Cloud keeps its own Antigravity login, so no account here runs or limits a Cloud Antigravity thread.
   const cloudAgy = (thread: { providerId: string; executionTarget?: string } | null) =>
     thread?.providerId === "acp-antigravity" && thread.executionTarget === "cloud";
-  let thisComputer: Promise<string | null> | undefined;
+  // This computer is the host the server saved in its own host-id file, never a guess from connected hosts. A failed
+  // read keeps the last id read; before any, every host is another machine and runs on its own login (#2758).
+  let thisComputer = "";
   const onAnotherMachine = async (hostId: string | undefined) => {
-    thisComputer ??= room.sdk.system.config().then(
-      (config) => config.primaryHostId ?? null,
-      () => null,
-    );
-    const id = await thisComputer;
-    return !!hostId && id !== null && hostId !== id;
+    // Only a read id is ever written, so a failed or empty read never undoes one.
+    const read = await fs
+      .readFile(path.join(room.server.experimental_dataDir, "host-id"), "utf8")
+      .then((id) => id.trim(), () => "");
+    if (read) thisComputer = read;
+    return !!hostId && hostId !== thisComputer;
   };
   // When each limit was noted and each running turn began, since this start. They tell a limit that has lifted.
   const limitedAt = new Map<string, number>();
@@ -454,7 +475,7 @@ export default async function plugin(room: BbPluginApi) {
       (id === LOCAL ? `This ${COMPUTER_TITLE}` : "another account")
     );
   };
-  const limited = await limitedThreads(room, accountName);
+  const limited = await limitedThreads(room, accountName, localSignedOut);
   // Cloud gets the names too: Core's "keep working" after the switch then shows as the same one line.
   const cloudSwitch = async (
     provider: Provider,
@@ -615,7 +636,7 @@ export default async function plugin(room: BbPluginApi) {
     return claudeUsage(
       await readSecret(account.id),
       profile,
-      previous?.at && previous.windows.length ? previous : undefined,
+      previous?.windows.length ? previous : undefined,
     );
   };
   const pendingReads = new Map<
@@ -713,18 +734,63 @@ export default async function plugin(room: BbPluginApi) {
     mac &&
     (limitedUntil("claude-code", LOCAL) ||
       (current("claude-code") === LOCAL && accounts.some((a) => a.provider === "claude-code")));
-  const refreshAll = (force = false) =>
+  const refreshClaudeActive = (force = false) =>
     Promise.all([
       readMacUsage() ? refreshUsage(LOCAL, force) : undefined,
       ...accounts
         .filter(
           (account) =>
+            account.provider === "claude-code" &&
+            account.id === current("claude-code"),
+        )
+        .map((account) => refreshUsage(account, force)),
+    ]);
+  const refreshAll = (force = false, includeClaude = true) =>
+    Promise.all([
+      includeClaude ? refreshClaudeActive(force) : undefined,
+      ...accounts
+        .filter(
+          (account) =>
             account.provider === "acp-cursor" ||
-            account.id === current("claude-code") ||
             account.id === current("acp-antigravity"),
         )
         .map((account) => refreshUsage(account, force)),
     ]);
+  let claudePollTimer: ReturnType<typeof setTimeout> | null = null;
+  const scheduleClaudePoll = () => {
+    if (disposed) return;
+    if (claudePollTimer !== null) clearTimeout(claudePollTimer);
+    claudePollTimer = setTimeout(() => {
+      claudePollTimer = null;
+      if (disposed) return;
+      background(refreshClaudeActive());
+      scheduleClaudePoll();
+    }, randomDelay(CLAUDE_POLL_MIN_MS, CLAUDE_POLL_MAX_MS));
+    claudePollTimer.unref();
+  };
+  let claudePostTurnTimer: ReturnType<typeof setTimeout> | null = null;
+  const scheduleClaudePostTurnRefresh = (id: string) => {
+    if (disposed || claudePostTurnTimer !== null) return;
+    const lastAt = usage.get(id)?.at ?? 0;
+    if (lastAt > 0 && Date.now() - lastAt < CLAUDE_MIN_GAP_MS) return;
+    claudePostTurnTimer = setTimeout(() => {
+      claudePostTurnTimer = null;
+      if (disposed) return;
+      const latestAt = usage.get(id)?.at ?? 0;
+      if (latestAt > 0 && Date.now() - latestAt < CLAUDE_MIN_GAP_MS) return;
+      if (id === LOCAL) {
+        if (readMacUsage()) background(refreshUsage(LOCAL, true));
+        return;
+      }
+      const account = accounts.find(
+        (entry) => entry.provider === "claude-code" && entry.id === id,
+      );
+      if (account && account.id === current("claude-code")) {
+        background(refreshUsage(account, true));
+      }
+    }, randomDelay(CLAUDE_POST_TURN_MIN_MS, CLAUDE_POST_TURN_MAX_MS));
+    claudePostTurnTimer.unref();
+  };
   // Claude accounts not in use get a free read at start and every hour, one at a time. An account with no bars saved
   // yet (added before they were kept, or its first check failed) gets one reply at start, so its row isn't empty.
   const refreshIdle = async (fill = false) => {
@@ -762,7 +828,7 @@ export default async function plugin(room: BbPluginApi) {
   // A token Cloud hasn't confirmed yet is retried every few minutes, and at start.
   let ticks = 0;
   const timer = setInterval(() => {
-    background(refreshAll());
+    background(refreshAll(false, false));
     background(telemetry.daily(snapshot));
     if (++ticks % IDLE_USAGE_TICKS === 0) {
       background(refreshIdle());
@@ -772,8 +838,13 @@ export default async function plugin(room: BbPluginApi) {
   }, USAGE_EVERY_MS);
   if (cloudStale) void followInCloud(false);
   timer.unref();
-  room.onDispose(() => clearInterval(timer));
-  background(refreshAll());
+  room.onDispose(() => {
+    clearInterval(timer);
+    if (claudePollTimer !== null) clearTimeout(claudePollTimer);
+    if (claudePostTurnTimer !== null) clearTimeout(claudePostTurnTimer);
+  });
+  scheduleClaudePoll();
+  background(refreshAll(false, true));
   background(refreshIdle(true));
   if (current("acp-antigravity") !== LOCAL) background(placeAgy());
   // Plans change on Claude's side, and `claude auth status` keeps the one a login signed in with (#2534). So each full
@@ -899,10 +970,11 @@ export default async function plugin(room: BbPluginApi) {
         limitedLogin:
           provider === "claude-code" && account !== undefined && !account.profile,
         signedOut: id in loginFailed || measured?.signInAgain === true,
+        localSignedOut: localSignedOut(id),
       };
     });
   };
-  const claudeView = async (refresh = false): Promise<AccountView[]> => {
+  const claudeView = async (refresh = false, skipLocal = false): Promise<AccountView[]> => {
     await refreshMac();
     if (refresh) {
       const active = current("claude-code");
@@ -914,7 +986,9 @@ export default async function plugin(room: BbPluginApi) {
               (a.id === active || (a.profile && limitedUntil("claude-code", a.id))),
           )
           .map((a) => refreshUsage(a, true, a.id === active ? undefined : "free")),
-        readMacUsage() ? refreshUsage(LOCAL, true) : undefined,
+        readMacUsage() && (!skipLocal || Boolean(limitedUntil("claude-code", LOCAL)))
+          ? refreshUsage(LOCAL, true)
+          : undefined,
       ]);
     }
     const needsCloud = macNeedsCloud();
@@ -1081,8 +1155,9 @@ export default async function plugin(room: BbPluginApi) {
     codexResumed = noteInUse("codex", codexInUse);
     background(refreshCodexLocal());
     const email = await localCodexEmail();
+    // A signed-out This Mac leaves the list while an added account is in use, like Claude's.
     return [
-      {
+      ...(email === null && selected ? [] : [{
         id: LOCAL,
         name: localName("codex", email),
         email,
@@ -1095,13 +1170,15 @@ export default async function plugin(room: BbPluginApi) {
         needsSignIn: false,
         limitedLogin: false,
         signedOut: false,
-      },
+        localSignedOut: false,
+      }]),
       ...list.accounts.map((account) => ({
         ...account,
         limitedUntil: limitedUntil("codex", account.id),
         needsSignIn: false,
         limitedLogin: false,
         signedOut: false,
+        localSignedOut: false,
       })),
     ];
   };
@@ -1158,7 +1235,7 @@ export default async function plugin(room: BbPluginApi) {
       (existing.org && existing.email !== account.email)
     )
       throw new Error(
-        "That is a different Claude account. Sign in with this account's email.",
+        `That is a different Claude account. Sign out of claude.ai or open the link in a private window, then sign in with ${existing.email ?? "this account's email"}.`,
       );
     const old = existing.profile;
     await writeSecret(existing.id, secret);
@@ -1181,10 +1258,21 @@ export default async function plugin(room: BbPluginApi) {
   // One approval gives Cloud a one-year token for the Mac's own login, which then goes in use once Cloud has it.
   const saveMac = async (token: string) => {
     const login = await refreshMac();
+    if (!login)
+      throw new Error("Sign in to Claude Code on this computer first: run `claude`, then try again.");
+    // Each failure has its own message and telemetry code: they used to share one, so the cause was unknowable.
     const status = await profileAccount().catch(() => null);
-    if (!login || !status?.orgId || status.orgId !== (await tokenOrganization(token)))
+    if (!status?.orgId)
       throw new Error(
-        `Approve with ${login?.email ?? "the Claude account this Mac uses"}. Start again.`,
+        "Couldn't read this computer's Claude login. Run `claude auth status` in a terminal, then try again.",
+      );
+    const approved = await tokenOrganization(token);
+    if (!approved)
+      throw new Error("Couldn't confirm which Claude account you approved. Try again.");
+    // `claude setup-token` approves whichever account claude.ai has open in the browser, not this computer's login.
+    if (approved !== status.orgId)
+      throw new Error(
+        `Your browser approved a different Claude account than this computer uses. Sign out of claude.ai or open the link in a private window, then approve with ${login.email}.`,
       );
     await writeSecret(LOCAL, { ...claudeSecret(token), issuedAt: Date.now() });
     macCloud = { email: login.email, org: login.org, plan: status.plan };
@@ -1320,6 +1408,26 @@ export default async function plugin(room: BbPluginApi) {
     await changed();
   };
 
+  // "This Mac" goes while the added accounts stay: the next account takes over first, then this computer signs out.
+  // The last account goes through Disconnect instead (Settings → Agents, or the Accounts page's confirm).
+  const removeMac = async (provider: Provider) => {
+    if (provider !== "claude-code" && provider !== "codex")
+      throw new Error(`This ${COMPUTER_TITLE} can't be removed for this agent.`);
+    const next = (await views(provider)).find((view) => view.id !== LOCAL);
+    if (!next) throw new Error("This is the last account. Disconnect the agent instead.");
+    // Cloud follows in the background, as after any switch.
+    if (current(provider) === LOCAL) await useAccount(provider, next.id, undefined, undefined);
+    await room.sdk.cloudroom.disconnectAgent(provider, { macOnly: true });
+    if (provider === "claude-code") {
+      // The Mac's Cloud approval goes with its login.
+      macCloud = null;
+      await dropSecret(LOCAL);
+      await kv.set("mac-cloud:v1", null);
+      await refreshMac();
+    }
+    await changed();
+  };
+
   // The Mac's own login already runs Local threads: Cloud only needs its one-year token.
   const startClaude = async (
     input: { mac?: boolean | undefined; id?: string | undefined } | null,
@@ -1429,9 +1537,9 @@ export default async function plugin(room: BbPluginApi) {
   room.rpc.register(
     accountsRpcContract,
     {
-      "accounts.list": ({ provider, refresh }) =>
+      "accounts.list": ({ provider, refresh, skipLocal }) =>
         provider === "claude-code" && refresh
-          ? claudeView(true)
+          ? claudeView(true, Boolean(skipLocal))
           : provider === "acp-antigravity"
             ? antigravityView(Boolean(refresh))
             : views(provider),
@@ -1507,6 +1615,10 @@ export default async function plugin(room: BbPluginApi) {
         return null;
       },
       "accounts.remove": async ({ provider, id }) => {
+        if (id === LOCAL) {
+          await removeMac(provider);
+          return null;
+        }
         const others = ids("claude-code").filter((entry) => entry !== id && entry !== LOCAL);
         if (
           provider === "claude-code" &&
@@ -1665,7 +1777,12 @@ export default async function plugin(room: BbPluginApi) {
           state.busy = false;
         }
       },
-      "antigravity.start": async () => {
+      "antigravity.start": async (input) => {
+        if (input?.mac) {
+          const started = await agyLogin.start(os.homedir(), true);
+          agyMacLogins.add(started.sessionId);
+          return started;
+        }
         const add = { kind: "new" as const, startedAt: Date.now() };
         telemetry.add("acp-antigravity", add, "started", "login");
         try {
@@ -1676,6 +1793,17 @@ export default async function plugin(room: BbPluginApi) {
         }
       },
       "antigravity.complete": async ({ sessionId, code }) => {
+        if (agyMacLogins.has(sessionId)) {
+          if (!isAgyCode(code)) throw new Error("Paste the code Google showed.");
+          const failed = await agyLogin.complete(sessionId, code).then(() => null, (error: unknown) => error);
+          // Cancelled meanwhile: the dialog's close already took it out.
+          if (!agyMacLogins.delete(sessionId)) throw new Error("This sign-in was cancelled.");
+          if (failed) throw failed;
+          // agy's answer decides: its status read is cached for up to a minute, so it may still say signed out.
+          background(refreshAntigravityLocal(true));
+          room.realtime.publish(ACCOUNTS_CHANGED, {});
+          return null;
+        }
         const add = {
           kind: "new" as const,
           startedAt: agyAdds.get(sessionId)?.startedAt ?? Date.now(),
@@ -1690,6 +1818,7 @@ export default async function plugin(room: BbPluginApi) {
         return null;
       },
       "antigravity.cancel": async ({ sessionId }) => {
+        agyMacLogins.delete(sessionId);
         const id = agyAdds.get(sessionId)?.id;
         agyAdds.delete(sessionId);
         agyLogin.cancel(sessionId);
@@ -1737,8 +1866,9 @@ export default async function plugin(room: BbPluginApi) {
             polled.message,
           );
         }
-        if (polled.status === "complete")
+        if (polled.status === "complete") {
           room.realtime.publish(ACCOUNTS_CHANGED, {});
+        }
         return polled;
       },
     },
@@ -1752,21 +1882,28 @@ export default async function plugin(room: BbPluginApi) {
   room.providers.experimental_contributeEnv(
     "claude-code",
     async (context: { threadId?: string; hostId?: string }) => {
-      // Another machine runs on its own login unless it gets an account's one-year token below (#531).
-      const [remote, threadId] = await Promise.all([
-        onAnotherMachine(context.hostId),
-        newTurn(context.threadId),
-      ]);
-      noteOwnLogin(threadId, remote);
+      const threadId = await newTurn(context.threadId);
       await refreshMac();
       const id = current("claude-code");
       noteThreadAccount(threadId, "claude-code", id);
       const account = accounts.find((entry) => entry.id === id);
-      if (!account) return [];
-      const reason = `Cloudroom account ${account.email ?? account.id}`;
-      if (account.profile) {
-        // The account's folder exists only on this computer.
-        if (remote) return [];
+      const reason = `Cloudroom account ${account?.email ?? account?.id}`;
+      // An account's one-year token works on any machine, so it never waits for host-id (#2758).
+      const secret =
+        account && !account.profile
+          ? await readSecret(account.id).catch(() => null)
+          : null;
+      if (secret) {
+        noteOwnLogin(threadId, false);
+        return [
+          { name: "CLAUDE_CODE_OAUTH_TOKEN", value: secret.accessToken, reason },
+          { name: "ANTHROPIC_API_KEY", value: "", reason },
+        ];
+      }
+      // Another machine runs on its own login: the account's folder exists only on this computer (#531).
+      const remote = await onAnotherMachine(context.hostId);
+      noteOwnLogin(threadId, remote);
+      if (account?.profile && !remote) {
         const profile = profilePath(account.profile);
         await prepareProfile(profile).catch((error: unknown) =>
           room.log.warn(
@@ -1786,13 +1923,7 @@ export default async function plugin(room: BbPluginApi) {
           { name: "ANTHROPIC_API_KEY", value: "", reason },
         ];
       }
-      const secret = await readSecret(account.id).catch(() => null);
-      if (!secret) return [];
-      noteOwnLogin(threadId, false);
-      return [
-        { name: "CLAUDE_CODE_OAUTH_TOKEN", value: secret.accessToken, reason },
-        { name: "ANTHROPIC_API_KEY", value: "", reason },
-      ];
+      return [];
     },
   );
 
@@ -1940,7 +2071,10 @@ export default async function plugin(room: BbPluginApi) {
       await noteLoginFailed(ran.id, undefined);
     const used = ran?.id ?? current(provider.data);
     const key = ran?.key ?? limitKey(provider.data, used);
-    if (!(key in limits) || began <= (limitedAt.get(key) ?? 0)) return;
+    if (!(key in limits) || began <= (limitedAt.get(key) ?? 0)) {
+      if (provider.data === "claude-code") scheduleClaudePostTurnRefresh(used);
+      return;
+    }
     const mark = limits[key];
     if (typeof mark === "object" && (mark.windowKey === "overage" || mark.windowKey.startsWith("seven_day_"))) {
       // Success on another model or on the base plan cannot clear a model or spending limit.

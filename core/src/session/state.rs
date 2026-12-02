@@ -514,6 +514,9 @@ impl Local {
                     && !session.receipts.contains_key(&receipt.request_id)
                 {
                     if receipt.command == "stop" {
+                        let agent = super::thread::agent_stop(&receipt.request_id);
+                        session.agent_paused =
+                            agent && (session.agent_paused || !session.queue_paused);
                         session.queue_paused = true;
                     }
                     // Only a resume without `keep_paused` lifts the pause; older journals never have it.
@@ -724,6 +727,15 @@ impl Local {
                     session.startup_error = None;
                     session.startup_reason = None;
                 }
+                // The silence notice's clock: when this turn began, kept while its agent sends nothing (ADR 20261128-121637).
+                let request = record.data["request_id"].as_str();
+                session.starting_since = match session.state {
+                    SessionState::StartingTurn if session.current_request.as_deref() == request => {
+                        session.starting_since.or(record.timestamp_ms)
+                    }
+                    SessionState::StartingTurn => record.timestamp_ms,
+                    _ => None,
+                };
                 session.current_request = record.data["request_id"].as_str().map(str::to_owned);
                 session.current_turn = record.data["turn_id"].as_str().map(str::to_owned);
                 // Dispatching a queued prompt removes it from the pending queue.
@@ -767,7 +779,8 @@ impl Local {
                 session.native_cursor = record.data["cursor"].clone();
                 session.native_offset = session.native_cursor["offset"].as_u64().unwrap_or(0);
                 session.checkpoint = None;
-                session.tokens_restored = session.harness != runtime::Kind::Claude;
+                session.tokens_restored =
+                    matches!(session.harness, runtime::Kind::Codex | runtime::Kind::Pi);
                 session.rewind_request = None;
                 session.state = SessionState::Idle;
                 if let Some(request) = record.data["request_id"].as_str()
@@ -883,6 +896,7 @@ impl Local {
                         session.started.insert(child.to_owned());
                     }
                     start.done |= record.data["done"] == true;
+                    start.slow |= record.data["slow"] == true;
                     if let Some(error) = record.data["error"].as_str() {
                         start.error = Some(error.to_owned());
                     }

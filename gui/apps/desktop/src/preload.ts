@@ -47,6 +47,7 @@ import {
   ROOM_DESKTOP_INSTALL_UPDATE_CHANNEL,
   ROOM_DESKTOP_MOVE_TO_APPLICATIONS_CHANNEL,
   ROOM_DESKTOP_OPEN_EXTERNAL_URL_CHANNEL,
+  ROOM_DESKTOP_SET_OPEN_AT_LOGIN_CHANNEL,
   ROOM_DESKTOP_SET_THEME_CHANNEL,
   ROOM_DESKTOP_FOCUS_WINDOW_CHANNEL,
   ROOM_DESKTOP_SET_BADGE_COUNT_CHANNEL,
@@ -110,7 +111,7 @@ function createInitialDesktopInfo(): RoomDesktopInfo {
     platform: resolveRoomDesktopPlatform(process.platform),
     updateAvailable: false,
     updateDownloaded: false,
-    version: getDesktopVersion(process.env.BB_DESKTOP_VERSION),
+    version: getDesktopVersion(process.env.ROOM_DESKTOP_VERSION),
   };
 }
 
@@ -383,6 +384,9 @@ const roomDesktopApi: RoomDesktopApi = {
   get latestVersion() {
     return currentInfo.latestVersion;
   },
+  get openAtLogin() {
+    return currentInfo.openAtLogin;
+  },
   get pendingVersion() {
     return currentInfo.pendingVersion;
   },
@@ -416,6 +420,13 @@ const roomDesktopApi: RoomDesktopApi = {
     return ipcRenderer
       .invoke(ROOM_DESKTOP_MOVE_TO_APPLICATIONS_CHANNEL)
       .then((moved: unknown) => moved === true, () => false);
+  },
+  setOpenAtLogin(enabled: boolean) {
+    return ipcRenderer
+      .invoke(ROOM_DESKTOP_SET_OPEN_AT_LOGIN_CHANNEL, enabled)
+      .then((result: unknown) =>
+        typeof result === "boolean" ? result : (currentInfo.openAtLogin ?? false),
+      );
   },
   onChange(listener: RoomDesktopInfoChangeHandler): RoomDesktopInfoUnsubscribe {
     return addListener(listeners, listener);
@@ -579,7 +590,7 @@ forwardParsed(
 if (typeof window !== "undefined" && typeof document !== "undefined") {
   window.addEventListener("DOMContentLoaded", () => {
     document
-      .querySelector('[data-testid="bb-startup-retry"]')
+      .querySelector('[data-testid="room-startup-retry"]')
       ?.addEventListener("click", () => {
         ipcRenderer.send(STARTUP_RETRY_CHANNEL);
       });

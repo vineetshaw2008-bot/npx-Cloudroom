@@ -32,7 +32,7 @@ import {
   type ExperimentalPluginProviderEnvContext,
   type ExperimentalPluginProviderEnvHealthContext,
   type PluginRpcError,
-} from "@get-bb/plugin-sdk";
+} from "@cloudroom/plugin-sdk";
 import {
   enforcePluginCliOutputLimit,
   normalizePluginAgentConfiguration,
@@ -42,7 +42,7 @@ import {
   validatePluginProviderEnvEntries,
   validateRpcValue,
   validateSettingsUpdate,
-} from "@get-bb/plugin-sdk/internal/host-policy";
+} from "@cloudroom/plugin-sdk/internal/host-policy";
 import {
   buildPluginApp,
   buildPluginHost,
@@ -81,6 +81,7 @@ import {
   listThreadPluginMetadataRows,
   markInstalledPluginRemoved,
   recordPluginScheduleResult,
+  markInstalledPluginChanged,
   setInstalledPluginEnabled,
   setPluginSafeMode,
   type InstalledPluginRow,
@@ -100,6 +101,7 @@ import {
 } from "../threads/thread-data.js";
 import {
   buildTurnFailedEvent,
+  loadFailedTurn,
   describeFailedTurn,
 } from "../threads/turn-failed.js";
 import type {
@@ -114,10 +116,13 @@ import {
   recoverInterruptedGitPluginPromotion,
 } from "./install-sources.js";
 import { readPluginManifest, type PluginManifest } from "./manifest.js";
-import { listBundledPluginRegistrations } from "./builtin-registry.js";
+import {
+  ALWAYS_ENABLED_PLUGIN_ERROR,
+  listBundledPluginRegistrations,
+} from "./builtin-registry.js";
 import { createPluginUsageTelemetry } from "./plugin-usage-telemetry.js";
 import {
-  type BbPluginApi,
+  type RoomPluginApi,
   type PluginAgentConfigurationContext,
   type PluginAgentToolContext,
   type PluginAgentToolRecord,
@@ -131,6 +136,7 @@ import {
   syncPluginCommandsSkill,
   type PluginCliContribution,
 } from "./plugin-commands-skill.js";
+import { invalidateCommandCatalog } from "../skills/skill-catalog.js";
 import { readPluginLogTail } from "./plugin-log.js";
 import {
   buildPluginSettingsView,
@@ -281,7 +287,7 @@ export interface PluginService {
   reload(id?: string): Promise<PluginReloadOutcome>;
   getSafeMode(): boolean;
   setSafeMode(enabled: boolean): Promise<PluginSafeModeUpdateResponse>;
-  getApi(id: string): BbPluginApi | undefined;
+  getApi(id: string): RoomPluginApi | undefined;
   /**
    * Whether this plugin's runtime is live right now. Core uses it to decide
    * whether a `plugin:<id>` owner still exists — a queue wait whose owner is
@@ -563,6 +569,24 @@ export function createPluginService(deps: PluginServiceDeps): PluginService {
     deps.artifactRetentionMs ?? DEFAULT_ARTIFACT_RETENTION_MS;
   const now = deps.now ?? Date.now;
   const usage = createPluginUsageTelemetry({ telemetry: deps.telemetry, list });
+  // Failed turns announced while plugins were still loading: thread id -> the request that failed. An app
+  // restart fails the Local turns it killed as soon as the host daemon reconnects, often before provider-retry
+  // listens, and an event with no listener is dropped: so they wait here and are announced once plugins load.
+  let heldTurnFailures: Map<string, string | null> | null = null;
+  let heldTurnFailuresSettled: Promise<void> | null = null;
+  // Built lazily inside the emitter: with no listener the failure path
+  // pays one map lookup and never touches the database.
+  const announceTurnFailed = (threadId: string) =>
+    emitThreadEvent("turn.failed", () =>
+      buildTurnFailedEvent(deps.db, threadId),
+    );
+  // A held failure is stale once its thread moved on while plugins loaded: a retry, a new message, or a Stop.
+  const announceHeldTurnFailure = (threadId: string, requestId: string | null) =>
+    emitThreadEvent("turn.failed", () => {
+      if (getThread(deps.db, threadId)?.status !== "error") return null;
+      const event = buildTurnFailedEvent(deps.db, threadId);
+      return event?.requestId === requestId ? event : null;
+    });
   const marketplaceManifestCache = new Map<
     string,
     { manifestJson: string; manifest: MarketplaceManifest | null }
@@ -852,6 +876,7 @@ export function createPluginService(deps: PluginServiceDeps): PluginService {
   }
 
   function notifyPluginsChanged(): void {
+    invalidateCommandCatalog();
     const changes: SystemChangeKind[] = ["plugins-changed"];
     const providerRegistrationRevision =
       deps.providerRegistry?.getRegistrationRevision();
@@ -980,6 +1005,30 @@ export function createPluginService(deps: PluginServiceDeps): PluginService {
     return capabilities;
   }
 
+  function isOfficialBuiltinPlugin(
+    row: Pick<InstalledPluginRow, "id" | "sourceKind" | "sourceBuiltinName">,
+  ): boolean {
+    const match = bundledPlugins.find(
+      (bundled) =>
+        bundled.pluginId === row.id ||
+        (row.sourceKind === "builtin" &&
+          bundled.name === row.sourceBuiltinName),
+    );
+    return match?.official !== false;
+  }
+
+  function isAlwaysEnabledPlugin(
+    row: Pick<InstalledPluginRow, "id" | "sourceKind" | "sourceBuiltinName">,
+  ): boolean {
+    return bundledPlugins.some(
+      (bundled) =>
+        bundled.alwaysEnabled === true &&
+        (bundled.pluginId === row.id ||
+          (row.sourceKind === "builtin" &&
+            bundled.name === row.sourceBuiltinName)),
+    );
+  }
+
   function list(): InstalledPlugin[] {
     const scheduleRows = listPluginSchedules(deps.db);
     const rows = listInstalledPlugins(deps.db);
@@ -1015,6 +1064,7 @@ export function createPluginService(deps: PluginServiceDeps): PluginService {
             provenance: row.provenance,
             catalogMarketplaceName: row.catalogMarketplaceName,
             labels: catalogData.publisherLabels,
+            officialBuiltin: isOfficialBuiltinPlugin(row),
           }),
           isOrphanedBuiltin:
             row.sourceKind === "builtin" &&
@@ -1024,6 +1074,8 @@ export function createPluginService(deps: PluginServiceDeps): PluginService {
           sourceDisplay: sourceDisplayForRow(row),
           updateState: updateStateForRow(row),
           enabled: row.enabled,
+          changedAt: row.changedAt ?? row.installedAt,
+          alwaysEnabled: isAlwaysEnabledPlugin(row),
           description:
             loadedPlugin?.manifest.description ??
             identity?.manifest.description ??
@@ -1286,6 +1338,12 @@ export function createPluginService(deps: PluginServiceDeps): PluginService {
           thread: buildThreadDto(thread),
         }));
       },
+      emitThreadParentChanged(thread, previousParentThreadId) {
+        emitThreadEvent("experimental_thread.parentChanged", () => ({
+          thread: buildThreadDto(thread),
+          previousParentThreadId,
+        }));
+      },
       emitThreadDeleted(thread) {
         emitThreadEvent("thread.deleted", () => ({
           thread: buildThreadDto(thread),
@@ -1302,12 +1360,14 @@ export function createPluginService(deps: PluginServiceDeps): PluginService {
         buildQueuedMessageEventEmitter("message.dispatched"),
       emitMessageCancelled: buildQueuedMessageEventEmitter("message.cancelled"),
       emitTurnFailed(threadId) {
-        // Built lazily inside the emitter: with no listener the failure path
-        // pays one map lookup and never touches the database.
-        emitThreadEvent("turn.failed", () =>
-          buildTurnFailedEvent(deps.db, threadId),
-        );
+        if (heldTurnFailures) {
+          heldTurnFailures.set(
+            threadId,
+            loadFailedTurn(deps.db, threadId)?.request.requestId ?? null,
+          );
+        } else void announceTurnFailed(threadId);
       },
+      turnFailuresSettled: () => heldTurnFailuresSettled,
     },
 
     hooks: {
@@ -1343,17 +1403,33 @@ export function createPluginService(deps: PluginServiceDeps): PluginService {
     bindSdk: bindRuntimeSdk,
 
     async start() {
-      await backfillNormalizedPluginRegistrations();
-      await withPluginOperationLock(REGISTRATION_MUTATION_KEY, async () => {
-        for (const artifact of listPendingGitPluginArtifacts(deps.db)) {
-          await withArtifactLock(artifact.path, () =>
-            recoverInterruptedGitPluginPromotion(artifact.path),
-          );
-        }
-        await recoverIncompletePluginRollbacks();
-      });
-      await reconcileBundled();
-      await loadAll();
+      heldTurnFailures = new Map();
+      let settle = () => {};
+      heldTurnFailuresSettled = new Promise((resolve) => (settle = resolve));
+      try {
+        await backfillNormalizedPluginRegistrations();
+        await withPluginOperationLock(REGISTRATION_MUTATION_KEY, async () => {
+          for (const artifact of listPendingGitPluginArtifacts(deps.db)) {
+            await withArtifactLock(artifact.path, () =>
+              recoverInterruptedGitPluginPromotion(artifact.path),
+            );
+          }
+          await recoverIncompletePluginRollbacks();
+        });
+        await reconcileBundled();
+        await loadAll();
+      } finally {
+        const held = [...(heldTurnFailures ?? [])];
+        heldTurnFailures = null;
+        void Promise.all(
+          held.map(([threadId, requestId]) =>
+            announceHeldTurnFailure(threadId, requestId),
+          ),
+        ).then(() => {
+          heldTurnFailuresSettled = null;
+          settle();
+        });
+      }
       await withPluginOperationLock(REGISTRATION_MUTATION_KEY, runArtifactGc);
       if (deps.watchBuiltinPluginSources) {
         for (const bundled of bundledPlugins) {
@@ -1603,6 +1679,12 @@ export function createPluginService(deps: PluginServiceDeps): PluginService {
 
     async setEnabled(id, enabled) {
       return withPluginOperationLock(REGISTRATION_MUTATION_KEY, async () => {
+        if (!enabled) {
+          const existing = getInstalledPlugin(deps.db, id);
+          if (existing && isAlwaysEnabledPlugin(existing)) {
+            throw new Error(ALWAYS_ENABLED_PLUGIN_ERROR);
+          }
+        }
         if (!setInstalledPluginEnabled(deps.db, id, enabled)) return undefined;
         if (enabled) {
           const row = getInstalledPlugin(deps.db, id);
@@ -1803,6 +1885,7 @@ export function createPluginService(deps: PluginServiceDeps): PluginService {
       await writePluginSettingsUpdate({ ...storeArgs, values });
       const next = await readPluginSettingsValues(storeArgs);
       if (JSON.stringify(next) !== JSON.stringify(prev)) {
+        markInstalledPluginChanged(deps.db, id);
         for (const listener of plugin.handle.settings.listeners) {
           try {
             listener(next, prev);

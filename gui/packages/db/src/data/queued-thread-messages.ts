@@ -5,6 +5,7 @@ import {
   desc,
   eq,
   exists,
+  getTableColumns,
   inArray,
   isNotNull,
   isNull,
@@ -87,6 +88,8 @@ export type QueuedThreadMessageRow = typeof queuedThreadMessages.$inferSelect;
 export interface ClaimedQueuedThreadMessageRow extends QueuedThreadMessageRow {
   claimedAt: number;
   claimToken: string;
+  /** The thread a system notice is about, read with the claim (#2281). */
+  subjectThread: { parentThreadId: string | null; projectId: string } | null;
 }
 
 export interface QueuedMessageThreadRow {
@@ -223,7 +226,7 @@ function isQueuedThreadMessageClaimed(row: QueuedThreadMessageRow): boolean {
 }
 
 function requireClaimedQueuedThreadMessage(
-  row: QueuedThreadMessageRow | null,
+  row: (QueuedThreadMessageRow & { subjectThread: string | null }) | null,
 ): ClaimedQueuedThreadMessageRow | null {
   if (!row || row.claimedAt === null || row.claimToken === null) {
     return null;
@@ -232,6 +235,8 @@ function requireClaimedQueuedThreadMessage(
     ...row,
     claimedAt: row.claimedAt,
     claimToken: row.claimToken,
+    subjectThread:
+      row.subjectThread === null ? null : JSON.parse(row.subjectThread),
   };
 }
 
@@ -379,12 +384,12 @@ export function createQueuedThreadMessage(
 }
 
 /**
- * A notice the user edited or sent is theirs: drop its interaction ID so the
- * drain never discards it as stale (#2452). Unreadable JSON stays as it is.
+ * A notice the user edited or sent is theirs: drop what lets the drain
+ * discard it as stale (#2452, F#5952). Unreadable JSON stays as it is.
  */
 function noticeKeptForUser() {
   const notice = queuedThreadMessages.systemNotice;
-  return sql`CASE WHEN json_valid(${notice}) THEN json_remove(${notice}, '$.interactionId') ELSE ${notice} END`;
+  return sql`CASE WHEN json_valid(${notice}) THEN json_remove(${notice}, '$.interactionId', '$.toldRequest', '$.childReport') ELSE ${notice} END`;
 }
 
 export function keepQueuedThreadNoticeForUser(db: DbConnection, id: string) {
@@ -455,6 +460,47 @@ export function hasQueuedThreadMessages(
       .select({ id: queuedThreadMessages.id })
       .from(queuedThreadMessages)
       .where(eq(queuedThreadMessages.threadId, threadId))
+      .limit(1)
+      .get() !== undefined
+  );
+}
+
+/**
+ * Whether a system notice still waits in the thread's queue for a turn to
+ * end, so a fresh one joining the running turn would pass it (#2253). A
+ * notice on another wait (an interaction, the host) is released in order
+ * with a fresh one, which queues on the same wait. `orTurnStart` also counts
+ * one waiting for a turn to start: with no turn running, it waits too.
+ * Claimed rows count, as in {@link hasQueuedRetryOfTurnRequest}: a drain
+ * still preparing one hasn't sent it yet. A held repeat of a tell (#2671)
+ * doesn't: the parent already has its words.
+ */
+export function hasQueuedThreadNoticeWaitingForTurnEnd(
+  db: DbQueryConnection,
+  threadId: string,
+  orTurnStart: boolean,
+): boolean {
+  return (
+    db
+      .select({ id: queuedThreadMessages.id })
+      .from(queuedThreadMessages)
+      .where(
+        and(
+          eq(queuedThreadMessages.threadId, threadId),
+          isNotNull(queuedThreadMessages.systemNotice),
+          sql`json_extract(${queuedThreadMessages.systemNotice}, '$.toldRequest') IS NULL`,
+          isNull(queuedThreadMessages.failureReason),
+          or(
+            isNull(queuedThreadMessages.waitingOn),
+            inArray(
+              sql<string>`json_extract(${queuedThreadMessages.waitingOn}, '$.kind')`,
+              orTurnStart
+                ? ["thread-busy", "stopping", "turn-starting"]
+                : ["thread-busy", "stopping"],
+            ),
+          ),
+        ),
+      )
       .limit(1)
       .get() !== undefined
   );
@@ -604,7 +650,16 @@ function claimQueuedThreadMessageInTransaction(
         isNull(queuedThreadMessages.claimToken),
       ),
     )
-    .returning()
+    .returning({
+      ...getTableColumns(queuedThreadMessages),
+      // In the claim itself, so its delivery check reads nothing more.
+      subjectThread: sql<string | null>`(
+        select json_object('parentThreadId', ${threads.parentThreadId}, 'projectId', ${threads.projectId})
+        from ${threads}
+        where ${threads.id} = case when json_valid(${queuedThreadMessages.systemNotice})
+          then json_extract(${queuedThreadMessages.systemNotice}, '$.subject.threadId') end
+      )`,
+    })
     .get();
   return requireClaimedQueuedThreadMessage(updated ?? null);
 }
@@ -1157,6 +1212,35 @@ export function setQueuedThreadMessageWaitingOn(
     notifier.notifyThread(args.threadId, ["queue-changed"]);
   }
   return updated;
+}
+
+/**
+ * Live rows waiting for the thread's turn to start wait for a turn end
+ * instead, as a Stop or failure means that start isn't coming (#821, #2253).
+ * Whether any changed.
+ */
+export function resetQueuedThreadMessageTurnStartWaits(
+  db: DbQueryConnection,
+  threadId: string,
+): boolean {
+  return (
+    db
+      .update(queuedThreadMessages)
+      .set({
+        waitingOn: JSON.stringify({ kind: "thread-busy" }),
+        sendAt: null,
+        updatedAt: Date.now(),
+      })
+      .where(
+        and(
+          eq(queuedThreadMessages.threadId, threadId),
+          sql`json_extract(${queuedThreadMessages.waitingOn}, '$.kind') = 'turn-starting'`,
+          automaticallyDrainableQueuedThreadMessage(),
+        ),
+      )
+      .returning({ id: queuedThreadMessages.id })
+      .all().length > 0
+  );
 }
 
 export interface SetQueuedThreadMessageFailureReasonArgs {

@@ -10,7 +10,6 @@ import {
 import { AppLayout } from "./components/layout/AppLayout";
 import { CloudroomAccountPanels } from "./components/CloudroomAccountPanels";
 import { Onboarding } from "./components/Onboarding";
-import { InviteOffer } from "./components/InviteOffer";
 import { StarPrompt } from "./components/StarPrompt";
 import { PlanLoops } from "./components/PlanLoops";
 import { Wrapped } from "./components/Wrapped";
@@ -119,14 +118,6 @@ function NavigatePreservingLocation({ pathname }: { pathname: string }) {
       replace
     />
   );
-}
-
-function LegacyProviderUsageSettings() {
-  const { search } = useLocation();
-  // The installed plugin details share this path with the former Usage tab.
-  return new URLSearchParams(search).get("view") === "installed"
-    ? <SettingsView />
-    : <Navigate to={CLOUD_CREDITS_SETTINGS_PATH} replace />;
 }
 
 function LegacyProjectSettingsRedirect() {
@@ -290,10 +281,6 @@ export function AppRoutes() {
           <Route
             path="/settings/usage"
             element={<Navigate to={CLOUD_CREDITS_SETTINGS_PATH} replace />}
-          />
-          <Route
-            path="/settings/plugins/provider-usage"
-            element={<LegacyProviderUsageSettings />}
           />
           <Route path={SETTINGS_ROUTE_PATH} element={<SettingsView />} />
           <Route
@@ -463,7 +450,6 @@ export function App() {
               <ActivationChecklist />
               <Onboarding />
               <MoveToApplicationsPrompt />
-              <InviteOffer />
               <CreditsExplainer />
               <PlanLoops />
               <StarPrompt />

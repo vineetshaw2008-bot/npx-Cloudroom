@@ -1,6 +1,6 @@
 import { join } from "node:path";
 import { personalProjectAllowsEnvironment } from "@cloudroom/domain";
-import type { BbPluginApi } from "@get-bb/plugin-sdk";
+import type { RoomPluginApi } from "@cloudroom/plugin-sdk";
 import { z } from "zod";
 import {
   createAutomation,
@@ -20,6 +20,7 @@ import {
   getThreadReportRun,
   linkRunThread,
   recoverFailedRun,
+  settleSkippedRun,
   setAutomationEnabled,
   THREAD_ARCHIVED_ERROR,
   setReviewed,
@@ -31,6 +32,7 @@ import {
   type AutomationRunRow,
   type Db,
 } from "./data.js";
+import { waitsForSignIn } from "../lib/paused.js";
 import { createAutomationId } from "./ids.js";
 import {
   providerRoutingForEnvironment,
@@ -76,16 +78,16 @@ import {
 import { currentTurnSentIds, errorMessage, executeAgentRun, executeScriptRun, signedOut } from "./run.js";
 import { listLiveProjects } from "./sweep.js";
 
-type ServiceApi = Pick<BbPluginApi, "realtime" | "log"> & {
+type ServiceApi = Pick<RoomPluginApi, "realtime" | "log"> & {
   sdk: {
-    projects: Pick<BbPluginApi["sdk"]["projects"], "get" | "list"> &
-      Partial<Pick<BbPluginApi["sdk"]["projects"], "defaultExecutionOptions">>;
-    providers: Pick<BbPluginApi["sdk"]["providers"], "list">;
-    threads: Pick<BbPluginApi["sdk"]["threads"], "get" | "send" | "spawn"> &
-      Partial<Pick<BbPluginApi["sdk"]["threads"], "output">>;
+    projects: Pick<RoomPluginApi["sdk"]["projects"], "get" | "list"> &
+      Partial<Pick<RoomPluginApi["sdk"]["projects"], "defaultExecutionOptions">>;
+    providers: Pick<RoomPluginApi["sdk"]["providers"], "list">;
+    threads: Pick<RoomPluginApi["sdk"]["threads"], "get" | "send" | "spawn"> &
+      Partial<Pick<RoomPluginApi["sdk"]["threads"], "output">>;
     // Webhook loops' URLs live on the website (ADR 0262).
-    cloudroom?: Pick<BbPluginApi["sdk"]["cloudroom"], "automations"> &
-      Partial<Pick<BbPluginApi["sdk"]["cloudroom"], "status">>;
+    cloudroom?: Pick<RoomPluginApi["sdk"]["cloudroom"], "automations"> &
+      Partial<Pick<RoomPluginApi["sdk"]["cloudroom"], "status">>;
   };
 };
 
@@ -271,7 +273,7 @@ function withStoredScriptPath(
 }
 
 type ProjectExecutionDefaults = Awaited<
-  ReturnType<BbPluginApi["sdk"]["projects"]["defaultExecutionOptions"]>
+  ReturnType<RoomPluginApi["sdk"]["projects"]["defaultExecutionOptions"]>
 >;
 
 async function overviewScriptAgents(
@@ -1012,9 +1014,10 @@ export function createAutomationService(args: {
         enabled: false,
         nextRunAt: null,
         // Paused by hand, a loop its failures paused stays off: it no longer tries again on its own.
-        // An archive-paused one no longer resumes when its thread is unarchived.
+        // An archive-paused one no longer resumes when its thread is unarchived, nor one waiting for sign-in at a login.
         ...(current.lastError === THREAD_ARCHIVED_ERROR ||
-        current.lastError?.endsWith("consecutive failures)")
+        current.lastError?.endsWith("consecutive failures)") ||
+        waitsForSignIn(current.lastError)
           ? { lastError: null }
           : {}),
       });
@@ -1181,11 +1184,18 @@ export function createAutomationService(args: {
         actions: input.actions,
       });
       // A failed run's thread that came back to report did the run's work, so the run gets no retry, unless it
-      // reports that it failed (#1443).
+      // reports that it failed (#1443). A skipped agent run, such as a plan limit's that a retry resumed, takes its
+      // report's outcome, so Review shows it (#2763).
       if (
-        run.status === "failed" &&
-        input.outcome !== "failed" &&
-        recoverFailedRun(db, run.id, Date.now())
+        (run.status === "failed" &&
+          input.outcome !== "failed" &&
+          recoverFailedRun(db, run.id, Date.now())) ||
+        (run.status === "skipped" &&
+          settleSkippedRun(
+            db,
+            run,
+            input.outcome === "failed" ? "failed" : "succeeded",
+          ))
       )
         publishAutomationChange(bb, automation.projectId, [
           "automations-changed",

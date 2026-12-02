@@ -68,7 +68,10 @@ import {
   restartSystemModelDiscovery,
 } from "../services/system/execution-options.js";
 import { getProviderStates } from "../services/system/provider-states.js";
-import { runProviderAutoUpdates } from "../services/system/provider-auto-update.js";
+import {
+  forgetProviderChecks,
+  runProviderAutoUpdates,
+} from "../services/system/provider-auto-update.js";
 import { getProviderUsageLimits } from "../services/system/usage-limits.js";
 import {
   listCustomThemeNames,
@@ -82,6 +85,7 @@ import {
   listInstallableMachineIds,
   readGlobalCliSkillStatus,
 } from "../services/skills/global-skill-install.js";
+import { invalidateCommandCatalog } from "../services/skills/skill-catalog.js";
 import { DEFAULT_APP_KEYBINDINGS } from "../services/system/app-keybindings.js";
 import { resolvePrimaryHostId } from "../services/hosts/primary-host.js";
 import {
@@ -323,11 +327,11 @@ export function registerSystemRoutes(
         deps.hub.notifyHost(hostId, ["provider-cli-status-changed"]);
       }
     }
-    if (
-      updatedSettings.providerAutoUpdate.some(
-        (provider) => !current.providerAutoUpdate.includes(provider),
-      )
-    ) {
+    const enabled = updatedSettings.providerAutoUpdate.filter(
+      (provider) => !current.providerAutoUpdate.includes(provider),
+    );
+    if (enabled.length) {
+      forgetProviderChecks(deps, enabled);
       void runProviderAutoUpdates(deps);
     }
     return context.json(compatibleGeneralSettings());
@@ -394,7 +398,7 @@ export function registerSystemRoutes(
 
   post(routes.reloadConfig, async (context) => {
     try {
-      await deps.bbAppManagedConfig.reload({ notify: true });
+      await deps.roomAppManagedConfig.reload({ notify: true });
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       throw new ApiError(422, "invalid_config", message);
@@ -422,9 +426,11 @@ export function registerSystemRoutes(
     ),
   );
 
-  post(routes.installCliSkills, async (context, body) =>
-    context.json(await installGlobalCliSkills(deps, { hostIds: body.hostIds })),
-  );
+  post(routes.installCliSkills, async (context, body) => {
+    const result = await installGlobalCliSkills(deps, { hostIds: body.hostIds });
+    invalidateCommandCatalog();
+    return context.json(result);
+  });
 
   get(routes.environmentProviders, async (context, query) => {
     const project =
@@ -665,12 +671,12 @@ export function registerSystemRoutes(
 
   post(routes.voiceTranscription, async (context) => {
     const form = await readVoiceForm(context);
-    return context.json({
-      text: await transcribeVoiceInput(deps, {
+    return context.json(
+      await transcribeVoiceInput(deps, {
         ...form,
         relayed: getGateAuthKind(context) !== null,
       }),
-    });
+    );
   });
 
   post(routes.startVoiceTranscriptionJob, async (context) => {

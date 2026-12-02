@@ -4,7 +4,7 @@ import {
   experimental_killPortableProcess,
   experimental_recordProviderChildIo,
   experimental_spawnPortableProcess,
-} from "@get-bb/plugin-sdk/provider-bridge";
+} from "@cloudroom/plugin-sdk/provider-bridge";
 import type { z } from "zod";
 
 const STDERR_TAIL_MAX_CHUNKS = 40;
@@ -99,6 +99,16 @@ function parseChildLine(line: string): ParsedChildMessage | null {
   return parsed as ParsedChildMessage;
 }
 
+// Every app-server until it has exited, wherever it was started, so the
+// bridge's exit waits for each (#607). They stay in the bridge's process group:
+// the runtime signals that group however the bridge dies, even by SIGKILL.
+const live = new Set<() => Promise<void>>();
+
+/** Stops every app-server and resolves once each has exited. */
+export function killAllCodexAppServers(): Promise<void> {
+  return Promise.all([...live].map((kill) => kill())).then(() => undefined);
+}
+
 function isClosedChildStdinError(error: Error): boolean {
   return (
     "code" in error &&
@@ -128,6 +138,7 @@ export function createCodexAppServerConnection(
   experimental_recordProviderChildIo(child, {
     threadId: options.recordThreadId,
   });
+  live.add(killChild);
 
   const pending = new Map<number, PendingChildRequest>();
   const stderrChunks: string[] = [];
@@ -220,6 +231,7 @@ export function createCodexAppServerConnection(
       clearTimeout(closeGraceTimer);
       closeGraceTimer = null;
     }
+    live.delete(killChild);
     stdoutLines?.close();
     child.stdout?.destroy();
     child.stderr?.destroy();

@@ -18,13 +18,14 @@ const searchResult = {
   iconUrl: null,
   iconTinted: false,
   category: "Developer tools",
+  tags: [],
   screenshots: [],
   collections: [],
   source: "builtin:linear",
   repositoryUrl: null,
-  marketplace: "bb-official",
+  marketplace: "room-official",
   marketplaceDisplayName: "Cloudroom Official",
-  publisherKey: "bb-official",
+  publisherKey: "room-official",
   publisherLabel: "Cloudroom Official",
   official: true,
   author: null,
@@ -81,6 +82,7 @@ const installedPlugin = {
   sourceDisplay: "builtin · linear",
   updateState: {},
   enabled: true,
+  alwaysEnabled: false,
   description: "Linear issue tools",
   name: "Linear",
   screenshots: [],
@@ -465,12 +467,12 @@ describe("room-cli plugin catalog", () => {
       .mockResolvedValueOnce(json({ ok: true, plugin: installedPlugin }));
 
     await runCommand(
-      ["plugin", "install", "linear@bb-official", "--yes"],
+      ["plugin", "install", "linear@room-official", "--yes"],
       register,
     );
 
     expect(fetchMock.mock.calls[0]?.[0]).toBe(
-      "http://server/api/v1/plugin-catalog/install-plan?entryId=linear&marketplace=bb-official",
+      "http://server/api/v1/plugin-catalog/install-plan?entryId=linear&marketplace=room-official",
     );
   });
 

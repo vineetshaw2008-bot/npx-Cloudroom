@@ -1,25 +1,32 @@
 import {
   createContext,
+  startTransition,
   useCallback,
   useContext,
   useEffect,
   useLayoutEffect,
   useMemo,
   useRef,
+  useState,
   useTransition,
   type ComponentPropsWithoutRef,
   type MouseEvent as ReactMouseEvent,
   type ReactNode,
 } from "react";
-import { useNavigate, type NavigateOptions } from "react-router";
+import {
+  matchPath,
+  Router,
+  UNSAFE_createBrowserHistory as createBrowserHistory,
+  useNavigate,
+  type NavigateOptions,
+} from "react-router";
 import { useStore } from "jotai";
 import { useIsCompactViewport } from "@cloudroom/shared-ui/hooks/use-compact-viewport";
 import { isRoutePath, resolveRouteHref } from "@/lib/route-paths";
+import { markThreadNavigation } from "@/lib/perf";
 import { getDesktopBrowserApi } from "@/lib/room-desktop";
 import { openPaneContentInSplit } from "@/lib/split-layout/openPaneContentInSplit";
 import { paneContentForPathname } from "@/views/thread-detail/splitThreadNavigation";
-import { useOptionalPaneContext } from "@/views/thread-detail/PaneContext";
-import { usePublishPluginDetailOpener } from "@/components/plugin/plugin-detail-opener";
 
 interface RouteNavigationProviderProps {
   children: ReactNode;
@@ -45,10 +52,49 @@ interface RouteNavigation {
   openInSplit: (path: string) => boolean;
 }
 
+/**
+ * BrowserRouter where thread route switches commit at default priority instead
+ * of inside a transition: thread views are preloaded and must not stall or get
+ * starved by sync store ticks. Non-thread routes (Settings, Tools, etc.) stay
+ * in a transition so lazy chunks never flash a blank Suspense fallback.
+ */
+export function AppBrowserRouter({ children }: { children: ReactNode }) {
+  const [history] = useState(() => createBrowserHistory({ v5Compat: true }));
+  const [route, setRoute] = useState({
+    action: history.action,
+    location: history.location,
+  });
+  useLayoutEffect(() => {
+    return history.listen(({ action, location }) => {
+      const next = { action, location };
+      const content = paneContentForPathname(location.pathname);
+      const threadId =
+        content?.kind === "thread"
+          ? content.threadId
+          : (matchPath(
+              { path: "/threads/:threadId", end: false },
+              location.pathname,
+            )?.params.threadId ?? null);
+      markThreadNavigation(threadId);
+      if (threadId !== null) {
+        setRoute(next);
+        return;
+      }
+      startTransition(() => setRoute(next));
+    });
+  }, [history]);
+  return (
+    <Router
+      location={route.location}
+      navigationType={route.action}
+      navigator={history}
+    >
+      {children}
+    </Router>
+  );
+}
+
 const RouteNavigationContext = createContext<RouteNavigation | null>(null);
-const PluginDetailRouteNavigationContext = createContext<
-  ((pluginId: string) => boolean) | null
->(null);
 
 const RouteNavigationPendingContext = createContext(false);
 
@@ -154,30 +200,10 @@ export function RouteNavigationProvider({
   );
 }
 
-export function PluginDetailRouteNavigationProvider({
-  children,
-  onOpenPluginDetail,
-}: {
-  children: ReactNode;
-  onOpenPluginDetail: (pluginId: string) => boolean;
-}) {
-  const pane = useOptionalPaneContext();
-  usePublishPluginDetailOpener(
-    ({ pluginId }) => onOpenPluginDetail(pluginId),
-    pane?.isFocused ?? true,
-  );
-  return (
-    <PluginDetailRouteNavigationContext.Provider value={onOpenPluginDetail}>
-      {children}
-    </PluginDetailRouteNavigationContext.Provider>
-  );
-}
-
 export function useRouteAnchorDelegate(): (
   event: ReactMouseEvent<HTMLElement>,
 ) => void {
   const navigation = useContext(RouteNavigationContext);
-  const openPluginDetail = useContext(PluginDetailRouteNavigationContext);
   return useCallback(
     (event) => {
       if (navigation === null || event.defaultPrevented) return;
@@ -196,26 +222,14 @@ export function useRouteAnchorDelegate(): (
         href: anchor.getAttribute("href") ?? "",
       });
       if (route === null) return;
-      const content = paneContentForPathname(
-        route.path.split(/[?#]/)[0] ?? route.path,
-      );
-      if (
-        content?.kind === "plugin-detail" &&
-        openPluginDetail?.(content.pluginId)
-      ) {
-        event.preventDefault();
-        return;
-      }
-      const opensBeside =
-        event.metaKey || event.ctrlKey || content?.kind === "plugin-detail";
-      if (opensBeside) {
+      if (event.metaKey || event.ctrlKey) {
         if (navigation.openInSplit(route.path)) event.preventDefault();
         return;
       }
       event.preventDefault();
       navigation.navigate(route.path);
     },
-    [navigation, openPluginDetail],
+    [navigation],
   );
 }
 

@@ -28,7 +28,7 @@ interface PluginSourceDetail {
   resolved: string;
   integrity: string | null;
   registry: string | null;
-  engines: { bb: string | null; bbPluginSdk: string | null };
+  engines: { room: string | null; roomPluginSdk: string | null };
   installedAt: number | null;
   history: { version: string; activatedAt: number | null }[];
 }
@@ -42,8 +42,9 @@ function toPluginSourceDetail(
     integrity: source.integrity ?? null,
     registry: source.registry ?? null,
     engines: {
-      bb: source.engines.bb ?? null,
-      bbPluginSdk: source.engines.bbPluginSdk ?? null,
+      room: source.engines.room ?? source.engines.bb ?? null,
+      roomPluginSdk:
+        source.engines.roomPluginSdk ?? source.engines.bbPluginSdk ?? null,
     },
     installedAt: toEpochMs(source.installedAt),
     history: source.history.map((entry) => ({
@@ -219,6 +220,7 @@ export interface PluginCatalogSearchEntry {
   iconTinted: boolean;
   categoryId?: string;
   category?: string;
+  tags?: readonly string[];
   screenshots: string[];
   overview?: string;
   collections: PluginCatalogCollectionMembership[];
@@ -250,6 +252,7 @@ function toPluginCatalogSearchEntry(
     iconTinted: data.iconTinted,
     ...(data.categoryId === undefined ? {} : { categoryId: data.categoryId }),
     ...(data.category === undefined ? {} : { category: data.category }),
+    tags: data.tags,
     screenshots: data.screenshots,
     ...(data.overview === undefined ? {} : { overview: data.overview }),
     collections: data.collections,

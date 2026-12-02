@@ -163,9 +163,10 @@ class Json(BaseHTTPRequestHandler):
         pass
 
     def do_POST(self):
-        body = json.dumps({'echo': json.loads(self.rfile.read(int(self.headers['Content-Length'])))}).encode()
+        echo = json.loads(self.rfile.read(int(self.headers['Content-Length'])))
+        body = json.dumps({'echo': echo}).encode()
         self.send_response(200)
-        self.send_header('Content-Length', str(len(body)))
+        self.send_header('Content-Length', str(len(body) + ('cut' in echo)))  # A `cut` answer ends one byte early.
         self.end_headers(); self.wfile.write(body)
 
 
@@ -177,6 +178,8 @@ class ControlTests(unittest.TestCase):
         self.addCleanup(server.server_close); self.addCleanup(server.shutdown)
         url = f'http://127.0.0.1:{server.server_address[1]}/api/desktop/sandboxes'
         self.assertEqual(preview.control(url, {'action': 'awake'}, 'POST', {}), {'echo': {'action': 'awake'}})
+        with self.assertRaises(OSError):  # A cut-off answer is a network failure, retried (#2059).
+            preview.control(url, {'cut': True}, 'POST', {})
 
     def test_malformed_sandbox_entries_do_not_crash_the_helper(self):
         account = str(uuid.uuid4())
@@ -351,6 +354,7 @@ class WindowsPathTests(unittest.TestCase):
         self.assertEqual(env['MSYSTEM'], 'MINGW64')
         self.assertEqual(env['CHERE_INVOKING'], '1')
         self.assertEqual(env['CLOUDROOM_COMMAND'], 'echo hi')
+        self.assertEqual(env['ROOM_PYTHON'], sys.executable)
         for stripped in ('NODE_ENV', 'ELECTRON_RUN_AS_NODE', 'ROOM_CLI', 'ROOM_DATA_DIR',
                          'BB_SERVER_PORT', 'BB_SERVER_HEADERS', 'CLOUDROOM_SERVER_URL',
                          'CLOUDROOM_ROOM_CLI', 'CLOUDROOM_PREVIEW_START'):
@@ -393,6 +397,19 @@ class SetupTests(unittest.TestCase):
             self.assertEqual(sign_in(first), a)
             self.assertEqual(sign_in(second), b)
 
+    def test_a_set_changed_or_cleared_extra_ca_restarts_the_helper(self):
+        # #3118: without --restart, the running service kept the CA it started with, so a new private CA still failed TLS.
+        with tempfile.TemporaryDirectory() as root:
+            folder, connection, restarts = Path(root) / 'preview', Path(root) / 'cloudroom.json', []
+            connection.write_text(json.dumps({'account': {'id': str(uuid.uuid4())}, 'sandboxToken': 'token'})); connection.chmod(0o600)
+            with mock.patch.object(preview, 'launch', lambda folder, stop=False: stop or restarts.append(1)), \
+                    mock.patch.object(preview, 'running', lambda folder: True), mock.patch.object(preview, 'identity', lambda folder: None), \
+                    mock.patch.object(preview.subprocess, 'run', return_value=subprocess.CompletedProcess([], 0)):
+                for ca in ['', '', '/a.pem', '/a.pem', '/b.pem', '']:
+                    with mock.patch.dict(os.environ, {'NODE_EXTRA_CA_CERTS': ca}):
+                        preview.configure(folder, connection, True, None)
+            self.assertEqual(len(restarts), 4)  # First setup, set, changed, cleared; never for an unchanged one.
+
 
 class MacJobTests(unittest.TestCase):
     def test_job_core_gave_up_on_never_runs(self):
@@ -417,18 +434,41 @@ class MacJobTests(unittest.TestCase):
             connection, folder, results = root / 'cloudroom.json', root / 'cloudroom-preview', []
             connection.write_text('{}'); connection.chmod(0o600)
             for profile in ('.profile', '.zprofile'):
-                (root / profile).write_text('export ROOM_SERVER_URL=http://127.0.0.1:2\n')
+                (root / profile).write_text('export ROOM_SERVER_URL=http://127.0.0.1:2 ROOM_THREAD_ID=thr_stale\n')
             with mock.patch.dict(os.environ, {'HOME': str(root), 'ROOM_SERVER_URL': 'http://127.0.0.1:1',
+                                              'ROOM_THREAD_ID': 'thr_env',
                                               'CLOUDROOM_SERVER_URL': 'http://127.0.0.1:41000'}), \
                     mock.patch.object(preview, 'review', lambda *_: None):
                 preview.configure(folder, connection, False, None, 'full')
-                core = SimpleNamespace(url='http://core', headers={}, key='vm', sandbox=False, connection={},
+                core = SimpleNamespace(url='http://core', headers={}, key='vm', sandbox=False, thread='thr_cloud1', connection={},
                                        config=preview.private_json(folder / 'config.json'),
                                        fetch=lambda url, body, *_: results.append(body) if body['state'] == 'done' else None)
                 jobs = preview.MacJobs(folder)
                 jobs.wanted = {'vm'}
-                jobs.execute(core, 'mac', {'id': 'job', 'command': 'printf %s "$ROOM_SERVER_URL"', 'write': True})
-            self.assertEqual(bytes.fromhex(results[-1]['stdout']).decode(), 'http://127.0.0.1:41000')
+                jobs.execute(core, 'mac', {'id': 'job', 'command': 'printf "%s|%s" "$ROOM_SERVER_URL" "$ROOM_THREAD_ID"', 'write': True})
+            self.assertEqual(bytes.fromhex(results[-1]['stdout']).decode(), 'http://127.0.0.1:41000|thr_cloud1')
+
+    def test_no_route_on_macos_points_to_local_network_access(self):
+        # #2764: macOS Local Network privacy failed LAN commands with only "No route to host", and no word on where to allow it.
+        with tempfile.TemporaryDirectory() as folder:
+            folder, results = Path(folder), []
+            preview.save(folder / 'config.json', {'macAccess': 'full'})
+            core = SimpleNamespace(url='http://core', headers={}, key='vm', sandbox=False, connection={},
+                                   config={'connectionFile': str(folder / 'cloudroom.json')},
+                                   fetch=lambda url, body, *_: results.append(body) if body['state'] == 'done' else None)
+            jobs = preview.MacJobs(folder)
+            jobs.wanted = {'vm'}
+            def stderr(command, os_name='macos'):
+                with mock.patch.object(preview, 'MAC_OS', os_name), mock.patch.object(preview, 'review', lambda *_: None):
+                    jobs.execute(core, 'mac', {'id': command, 'command': command, 'write': True})
+                return bytes.fromhex(results[-1]['stderr'])
+            for sign in ('ping: sendto: No route to host', 'Error: connect EHOSTUNREACH 192.168.12.5:21'):
+                self.assertTrue(stderr(f"echo '{sign}' >&2; exit 1").endswith(sign.encode() + b'\n' + preview.LOCAL_NETWORK_HINT))
+            self.assertTrue(preview.LOCAL_NETWORK_HINT.startswith(b'\nCloudroom: on macOS 15 or later, '))  # Older macOS has no such setting.
+            # Only a failed command, only this error, only on macOS.
+            for command, os_name in (("echo 'No route to host' >&2", 'macos'), ("echo 'Connection refused' >&2; exit 1", 'macos'),
+                                     ("echo 'No route to host' >&2; exit 1", 'linux')):
+                self.assertNotIn(b'Local Network', stderr(command, os_name))
 
     def test_sandbox_with_a_key_list_gets_no_mac_jobs(self):
         # Security fix: a Cloud loop's run with only its picked keys (ADR 0342) could read any file on the Mac.
@@ -449,16 +489,18 @@ class MacJobTests(unittest.TestCase):
                                        config={'connectionFile': str(folder / 'cloudroom.json')},
                                        connection={'account': {'id': '11111111-1111-4111-8111-111111111111'}, 'sandboxToken': 'a' * 64})
             jobs, downloads = preview.MacJobs(folder), []
-            jobs.wanted = {'run', 'next wake', 'vm'}
+            jobs.wanted = {'run', 'blip', 'next wake', 'vm'}
             def run(name, on):
                 jobs.execute(on, 'mac', {'id': name, 'command': f'touch {folder}/{name}', 'stdin_bytes': 5})
                 return results[-1]['code'], bytes.fromhex(results[-1]['stderr']).decode()
-            run_sandbox, next_wake, vm = core('run'), core('next wake'), core('vm', sandbox=False)
+            run_sandbox, blip, next_wake, vm = core('run'), core('blip'), core('next wake'), core('vm', sandbox=False)
             unconfirmed = "The Mac could not confirm this sandbox's API keys with Cloudroom, so the command did not run. Try again."
             with mock.patch.object(preview, 'control', control), mock.patch.object(preview, 'review', lambda *_: None), \
                     mock.patch.object(preview, 'mac_stdin', lambda core, device, job: downloads.append(job['id']) or ''):
-                # Failed, from an older website, without a sandbox row, or garbled: each refuses and asks again next time.
-                answers[:] = [preview.ControlError(503), {'secrets': None}, {'secrets': None, 'found': False}, {'secrets': '.env', 'found': True}]
+                # Failed three times (#2059), from an older website, without a sandbox row, or garbled: each refuses and asks
+                # again next time.
+                answers[:] = [TimeoutError(), preview.ControlError(503), TimeoutError(), {'secrets': None},
+                              {'secrets': None, 'found': False}, {'secrets': '.env', 'found': True}]
                 for name in ('failed', 'old', 'missing', 'garbled'):
                     self.assertEqual(run(name, run_sandbox), (126, unconfirmed))
                 # Parallel first jobs ask once. Any list refuses, also one with .env, at every level and before any popup.
@@ -475,12 +517,15 @@ class MacJobTests(unittest.TestCase):
                 # A sandbox the website found without a list, and the paired VM, run as before.
                 answers[:] = [{'secrets': None, 'found': True}]
                 self.assertEqual(run('allowed', next_wake)[0], 0)
+                # One network blip is asked again before the job (#2059).
+                answers[:] = [TimeoutError(), {'secrets': None, 'found': True}]
+                self.assertEqual(run('blip', blip)[0], 0)
                 self.assertEqual(run('vm', vm)[0], 0)
-            self.assertEqual([body for _, body in asked], [{'action': 'secrets', 'thread': 'thr_run'}] * 6)
+            self.assertEqual([body for _, body in asked], [{'action': 'secrets', 'thread': 'thr_run'}] * 10)
             self.assertTrue(all(url == 'https://www.cloudroom.dev/api/desktop/sandboxes' for url, _ in asked))
-            self.assertEqual(sorted(path.name for path in folder.iterdir() if path.suffix != '.json'), ['allowed', 'vm'])
+            self.assertEqual(sorted(path.name for path in folder.iterdir() if path.suffix != '.json'), ['allowed', 'blip', 'vm'])
             # A sandbox refused for its key list never makes the Mac download a job's input.
-            self.assertEqual(downloads, ['allowed', 'vm'])
+            self.assertEqual(downloads, ['allowed', 'blip', 'vm'])
 
     def test_a_fake_core_gets_no_more_kept_than_core_sends(self):
         # Security fix: a sandbox's agent has root, so it can answer the helper in place of Core, with jobs, input, and
@@ -548,22 +593,36 @@ class MacJobTests(unittest.TestCase):
         # Security fix: a Read-only command could read the relay key of the Mac this Mac runs threads for.
         with tempfile.TemporaryDirectory() as home:
             home = Path(home).resolve()
-            data, machines, disk = home / 'data', home / '.bb-machines', home / 'disk'
+            data, machines, legacy_machines, disk = (
+                home / 'data', home / '.cloudroom-machines', home / '.bb-machines', home / 'disk'
+            )
             (machines / 'pro.cloudroom.run').mkdir(parents=True)
+            (legacy_machines / 'legacy.cloudroom.run').mkdir(parents=True)
             (disk / 'air').mkdir(parents=True)
             (machines / 'air.cloudroom.run').symlink_to(disk / 'air')
             agents = home / 'Library' / 'LaunchAgents'
             agents.mkdir(parents=True)
+            (agents / 'dev.cloudroom.host-daemon.new.plist').write_bytes(
+                plistlib.dumps({'EnvironmentVariables': {'ROOM_DATA_DIR': str(home / 'new-machine')}}))
             (agents / 'app.getbb.host-daemon.old.plist').write_bytes(
                 plistlib.dumps({'EnvironmentVariables': {'BB_DATA_DIR': str(home / 'old-machine')}}))
             (agents / 'app.getbb.host-daemon.broken.plist').write_text('<?xml version="1.0"?><plist><dict>')
             with mock.patch.dict(os.environ, {'HOME': str(home)}):
-                args = preview.read_only(data, 'helper.read-only', 'helper.read-only.job')
+                args = preview.read_only(data, home / 'temp', 'helper.read-only', 'helper.read-only.job')
         params = dict(args[n + 1].split('=', 1) for n, arg in enumerate(args) if arg == '-D')
         group = lambda name: {Path(path) for key, path in params.items() if key.startswith(name)}
         self.assertEqual(group('FOLDER_'), {data, home / '.gui-cloudroom', home / '.gui-cloudroom-dev'})
-        self.assertEqual(group('MACHINE_'), {machines, machines / 'pro.cloudroom.run', disk / 'air', home / 'old-machine'})
+        self.assertEqual(group('MACHINE_'), {
+            machines, machines / 'pro.cloudroom.run', legacy_machines, legacy_machines / 'legacy.cloudroom.run',
+            disk / 'air', home / 'new-machine', home / 'old-machine',
+        })
         profile = args[args.index('-p') + 1]
+        # #1933: writes only in its own temp folder and copy staging, not other programs' temp files or sockets.
+        self.assertEqual(params['TEMP'], str(home / 'temp'))
+        self.assertIn('(allow file-write* (subpath (param "TEMP")) (regex #"^/private/tmp/cloudroom\\.") (regex #"^/private/tmp/cloudroom-copy-") (literal "/dev/null")', profile)
+        # bash 3.2's own here-documents in /tmp, never written into once they exist; Unix listening only in its own folder.
+        self.assertIn('(allow file-write-create file-write-unlink (regex #"^/private/tmp/sh-thd-[0-9]+$"))(allow file-write-data (literal "/private/tmp"))', profile)
+        self.assertIn('(deny network-bind (local unix-socket (path-regex #"^/")))(allow network-bind (subpath (param "TEMP")))', profile)
         self.assertTrue(all(f'(subpath (param "{key}"))' in profile for key in params if key.startswith(('FOLDER_', 'MACHINE_'))))
         # The tools exception reopens only this app's tools. Machine installs and old key copies come last, so neither the
         # tools nor the temp-folder write exception can reopen them, and they can't be rewritten either.
@@ -582,7 +641,8 @@ class MacJobTests(unittest.TestCase):
         # theirs (dev servers), and other sandboxes and other helpers' commands run on. Linux has no macOS sandbox, so
         # there the marks travel in an environment variable.
         mac, started = sys.platform == 'darwin', []
-        with tempfile.TemporaryDirectory(dir='/tmp') as folder, tempfile.TemporaryDirectory(dir='/tmp') as beats, contextlib.ExitStack() as stack:
+        # Beats live in copy staging, the only shared place read-only commands may write (#1933).
+        with tempfile.TemporaryDirectory(dir='/tmp') as folder, tempfile.TemporaryDirectory(dir='/tmp', prefix='cloudroom.') as beats, contextlib.ExitStack() as stack:
             folder, beats = Path(os.path.realpath(folder)), Path(os.path.realpath(beats))
             if not mac:
                 def covered(pid, names):
@@ -593,7 +653,7 @@ class MacJobTests(unittest.TestCase):
                     return False
                 listing = lambda: [int(entry) for entry in os.listdir('/proc') if entry.isdigit()]
                 stack.enter_context(mock.patch.object(preview, 'sandbox_checks', lambda: (listing, covered)))
-                stack.enter_context(mock.patch.object(preview, 'read_only', lambda data, *marks: ['/usr/bin/env', 'CLOUDROOM_TEST_MARKS=' + ' '.join(marks)]))
+                stack.enter_context(mock.patch.object(preview, 'read_only', lambda data, temp, *marks: ['/usr/bin/env', 'CLOUDROOM_TEST_MARKS=' + ' '.join(marks)]))
                 stack.enter_context(mock.patch.object(preview.MacJobs, 'refusal', lambda *_: None))
                 stack.enter_context(mock.patch.object(preview.MacJobs, 'containable', lambda *_: True))
             stack.enter_context(mock.patch.object(preview, 'review', lambda *_: None))
@@ -638,7 +698,7 @@ class MacJobTests(unittest.TestCase):
                 # command (a dev build), and on a Mac another sandbox.
                 other = f"perl -e '{loop}' {beats}/"
                 for marks, name in (((jobs.mark, jobs.mark + '.0', jobs.mark + '.0.job'), 'old'), (('other.read-only', 'other.read-only.job'), 'other')):
-                    started.append(subprocess.Popen([*preview.read_only(folder, *marks), 'sh', '-c', other + name]))
+                    started.append(subprocess.Popen([*preview.read_only(folder, beats, *marks), 'sh', '-c', other + name]))
                 if mac:
                     started.append(subprocess.Popen(['/usr/bin/sandbox-exec', '-p', '(version 1)(allow default)(deny mach-lookup)', 'sh', '-c', other + 'denies-all']))
                 # Full keeps what it leaves running; read-only ends it all with the command.
@@ -646,6 +706,10 @@ class MacJobTests(unittest.TestCase):
                 self.assertEqual(running('full-group', 'full-left'), [True, True])
                 self.assertEqual(run(leaves('read', 'chain')), 0)
                 self.assertEqual(running('read-group', 'read-left', 'read-chain'), [False] * 3)
+                # #1933: each read-only command writes in its own temp folder, removed once it ends.
+                self.assertEqual(run(f'touch "$TMPDIR/x" && echo "$TMPDIR" > {beats}/temp'), 0)
+                temp = (beats / 'temp').read_text().strip()
+                self.assertTrue(temp.startswith(f"{Path('/tmp').resolve()}/cloudroom-tmp.") and not os.path.exists(temp))
                 # A running read-only command survives another one's end and the check that ends what earlier runs left.
                 first = start('first')
                 self.assertEqual(run('true'), 0)
@@ -710,7 +774,7 @@ class MacJobTests(unittest.TestCase):
         jobs, job = preview.MacJobs(Path('/unused')), {'id': 'job', 'command': 'make', 'write': True,
                                                      'cwd': '~/code/' + './' * 100 + '../' * 30 + str(home).lstrip('/') + '/temp/b'}
         jobs.wanted = {'core'}
-        with mock.patch.dict(os.environ, HOME=str(home)), mock.patch.object(preview, 'TEMP_FOLDERS', (str(home / 'temp-link'),)), \
+        with mock.patch.dict(os.environ, HOME=str(home)), mock.patch.object(preview, 'PRIVATE_TMP', str(home / 'temp-link')), \
                 mock.patch.object(preview.sys, 'platform', 'darwin'), mock.patch.object(preview.subprocess, 'Popen', popup), \
                 mock.patch.object(jobs, 'closed', return_value=('ask', None)), mock.patch.object(preview, 'mac_level', return_value='ask'):
             self.assertIsNone(jobs.refusal(SimpleNamespace(key='core'), job))
@@ -815,11 +879,12 @@ class MacJobTests(unittest.TestCase):
                 return results[-1]['code'], out.splitlines()[-1] if out else '', bytes.fromhex(results[-1]['stderr']).decode()
             with mock.patch.dict(os.environ, {'HOME': str(home)}), mock.patch.object(preview, 'review', lambda *_: None):
                 # Other files, a hard link that carries data, and a file through a link: none of it lands.
-                self.assertIn('held other files', push(archive(('notes.txt', b'mine'), ('.zshrc', b'x'), ('Library/LaunchAgents/x.plist', b'x')), 'notes.txt', '~')[2])
+                self.assertEqual(sorted(push(archive(('notes.txt', b'mine'), ('.zshrc', b'x'), ('Library/LaunchAgents/x.plist', b'x')), 'notes.txt', '~')[2]
+                                        .split('held other files, so nothing was copied: ')[1].split()), ['.zshrc', 'Library', 'notes.txt'])
                 self.assertNotEqual(push(archive(('notes', None), ('notes/h', b'x', (tarfile.LNKTYPE, '.zshrc'))), 'notes', '~')[0], 0)
                 self.assertNotEqual(push(archive(('link', None, (tarfile.SYMTYPE, str(outside))), ('link/x', b'x')), 'link', '~')[0], 0)
-                # Two items, one of them named like a line of the other's name, are two items.
-                self.assertIn('held other files', push(archive(('a', b'x'), ('b', b'x')), 'a\nb', '~')[2])
+                # Two items, one of them named like a line of the other's name, hold no item by that name.
+                self.assertIn('did not hold a\nb', push(archive(('a', b'x'), ('b', b'x')), 'a\nb', '~')[2])
                 self.assertEqual(((home / '.zshrc').read_text(), sorted(path.name for path in outside.iterdir())), ('mine', ['victim']))
                 self.assertFalse((folder / 'ran').exists() or (home / 'Library/LaunchAgents/x.plist').exists() or (home / 'notes.txt').exists())
                 # Into the home folder, again (a file replaces), under a new name, and that name again.
@@ -889,16 +954,19 @@ class MacJobTests(unittest.TestCase):
                 mock.patch.object(preview.subprocess, 'Popen', Popup):
             real, jobs, core = os.path.realpath(folder), preview.MacJobs(Path('/unused')), SimpleNamespace(key='core')
             copy = {'id': 'copy', 'command': 'touch ~/.zshrc', 'cwd': '/', 'stdin': '1f8b', 'copy': {'name': 'a\nb', 'to': '~'}}
-            with mock.patch.object(preview, 'TEMP_FOLDERS', ()):  # On macOS this test's folder is a temp folder.
+            with mock.patch.object(preview, 'PRIVATE_TMP', ''):  # On macOS this test's folder can be in /tmp.
                 self.assertIsNone(preview.as_copy(copy))
             self.assertEqual((copy['cwd'], copy['write'], copy['sandbox']), (None, True, False))
             self.assertTrue(copy['command'].startswith(f"b={real}; n='a\nb'; to='{real}/a\nb'; s=; "))
             self.assertTrue(jobs.approve(core, copy))
             self.assertTrue(jobs.approve(core, {'id': 'raw', 'command': 'cat /tmp/x/* | tar -xzf - -C ~', 'write': True, 'stdin': '1f8b00'}))
-            with mock.patch.object(preview, 'TEMP_FOLDERS', (real,)):
+            with mock.patch.object(preview, 'PRIVATE_TMP', real):
                 temp = {'copy': {'name': 'x', 'to': folder + '/'}}
                 self.assertIsNone(preview.as_copy(temp))
                 self.assertTrue(temp['write'] and temp['sandbox'])
+                self.assertIn('mktemp -d "$b/cloudroom.XXXXXX"', temp['command'])  # Where READ_ONLY lets it unpack (#1933).
+                odd = {'copy': {'name': 'x', 'to': folder + '/ſh-thd-1/new/'}}  # By identity, never by name (#1933).
+                self.assertTrue(preview.as_copy(odd) is None and odd['sandbox'])
             self.assertEqual(preview.as_copy({'copy': {'name': 'x', 'to': '~', 'staged': '/tmp/cloudroom.a/..'}}),
                              'This copy has a name or place the Mac cannot use, so nothing was copied.')
         self.assertEqual(shown[0], 'A cloud agent wants to copy a file or folder to your Mac.\n\nCopy to: ~/a\\nb\n\nOnly this one item is copied. '

@@ -8,7 +8,6 @@ import {
   type ReactNode,
 } from "react";
 import {
-  useIsMutating,
   useMutationState,
   useQueryClient,
 } from "@tanstack/react-query";
@@ -43,6 +42,7 @@ import {
   type PluginComposerHost,
 } from "@/components/plugin/plugin-composer-host";
 import { ThreadPendingInteractionBanner } from "@/components/thread/pending-interactions/ThreadPendingInteractionBanner";
+import { isChatCardPluginInteraction } from "@/lib/plugin-slot-resolvers";
 import {
   QueuedMessagesList,
   type QueuedMessageInlineEditor,
@@ -100,7 +100,8 @@ import { plainError } from "@/lib/fix-prompts";
 import { reasoningLevelLabel } from "@/lib/reasoning-labels";
 import { useThreadReadTracking } from "@/hooks/useThreadReadTracking";
 import { useComposerTextEffects } from "@/lib/composer-text-effects";
-import { showMutationErrorToast } from "@/lib/mutation-errors";
+import { isDefiniteRejection, showMutationErrorToast } from "@/lib/mutation-errors";
+import { FailedMessageNotice } from "@/components/promptbox/banner/FailedMessageNotice";
 import type { PromptDraftScope } from "@/hooks/usePromptDraftStorage";
 import { appToast } from "@/components/ui/app-toast";
 import {
@@ -292,9 +293,16 @@ function EmbeddedThreadChatWithComposer({
   const activePendingInteraction = getLatestPendingInteraction(
     pendingInteractionsQuery.data,
   );
+  // Like the main thread: a plugin request (the Secrets form) replaces the composer; chat cards (GPU, browser setup) keep it.
   const hasComposerBlockingPendingInteraction =
     activePendingInteraction !== null &&
-    activePendingInteraction.payload.kind !== "plugin";
+    !(
+      activePendingInteraction.origin?.kind === "plugin" &&
+      isChatCardPluginInteraction(
+        activePendingInteraction.origin.pluginId,
+        activePendingInteraction.origin.rendererId,
+      )
+    );
   const pendingInteractionsInitialLoading = isPendingInteractionStateUnknown(
     pendingInteractionsQuery.data,
     pendingInteractionsQuery.isFetching,
@@ -329,24 +337,35 @@ function EmbeddedThreadChatWithComposer({
     errorMessage: "Failed to save thread execution settings.",
     reasoning: true,
   });
-  const pendingSwitch = useMutationState({
+  const pendingSwitchEntry = useMutationState({
     filters: {
       mutationKey: ["thread-update", threadId],
       exact: true,
       status: "pending",
     },
-    select: (mutation) =>
-      mutation.state.variables as UpdateThreadRequest | undefined,
+    select: (mutation) => ({
+      variables: mutation.state.variables as UpdateThreadRequest | undefined,
+      submittedAt: mutation.state.submittedAt,
+    }),
   })
-    .filter((variables) => typeof variables?.model === "string")
+    .filter((entry) => typeof entry.variables?.model === "string")
     .at(-1);
-  const isExecutionUpdatePending =
-    useIsMutating({ mutationKey: ["thread-update", threadId] }) > 0;
+  const pendingSwitch = pendingSwitchEntry?.variables;
+  const isHarnessSwitchPending =
+    pendingSwitch?.providerId !== undefined &&
+    pendingSwitch.providerId !== threadProviderId;
+  const pendingCloudReasoning = setCloudReasoning.isPending
+    ? setCloudReasoning.variables
+    : undefined;
   const cloudReasoning =
-    pendingSwitch?.reasoningLevel ??
-    (setCloudReasoning.isPending ? setCloudReasoning.variables : undefined) ??
-    cloudState.data?.reasoning ??
-    "medium";
+    pendingCloudReasoning !== undefined &&
+    (setCloudReasoning.submittedAt ?? 0) >=
+      (pendingSwitchEntry?.submittedAt ?? 0)
+      ? pendingCloudReasoning
+      : (pendingSwitch?.reasoningLevel ??
+        pendingCloudReasoning ??
+        cloudState.data?.reasoning ??
+        "medium");
   const cloudModel = pendingSwitch?.model ?? cloudState.data?.model;
   const cloudSessionId = cloudState.data?.sessionId ?? null;
 
@@ -593,7 +612,8 @@ function EmbeddedThreadChatWithComposer({
   );
   const [composerFocusNonce, setComposerFocusNonce] = useState(0);
   const [inlineComposerFocusNonce, setInlineComposerFocusNonce] = useState(0);
-  const [isTurnSubmitting, setIsTurnSubmitting] = useState(false);
+  const [pendingTurnSubmitCount, setPendingTurnSubmitCount] = useState(0);
+  const isTurnSubmitting = pendingTurnSubmitCount > 0;
   const isMountedRef = useRef(false);
   useEffect(() => {
     isMountedRef.current = true;
@@ -749,17 +769,17 @@ function EmbeddedThreadChatWithComposer({
     const submittedDraft = promptDraft.getCurrent();
     const submittedInput = promptDraftToInput(submittedDraft);
     if (runCopyCommand(submittedDraft)) return false;
-    if (submittedInput.length === 0 || isTurnSubmitting) {
+    if (submittedInput.length === 0) {
       return false;
     }
-    promptDraft.clearIfCurrentMatches(submittedDraft);
+    const cleared = promptDraft.clearIfCurrentMatches(submittedDraft);
     dismissBottomAttachmentFailures();
-    setIsTurnSubmitting(true);
+    setPendingTurnSubmitCount((count) => count + 1);
     try {
       await defaultSendOrQueueInput(submittedInput);
       return true;
     } catch (error) {
-      promptDraft.restoreIfEmpty(submittedDraft);
+      promptDraft.restoreFailedSend(submittedDraft, { cleared, refused: isDefiniteRejection(error) });
       showMutationErrorToast({
         error,
         fallbackMessage: "Failed to send message",
@@ -770,13 +790,12 @@ function EmbeddedThreadChatWithComposer({
       return false;
     } finally {
       if (isMountedRef.current) {
-        setIsTurnSubmitting(false);
+        setPendingTurnSubmitCount((count) => Math.max(0, count - 1));
       }
     }
   }, [
     defaultSendOrQueueInput,
     displayStatus,
-    isTurnSubmitting,
     promptDraft,
     runCopyCommand,
     dismissBottomAttachmentFailures,
@@ -797,7 +816,7 @@ function EmbeddedThreadChatWithComposer({
   const hasPromptDraftInput = currentPromptDraftInput.length > 0;
   const canSubmitModifierShortcut = canSubmitFollowUpShortcut({
     hasPromptDraftInput,
-    isFollowUpSubmitting: isTurnSubmitting,
+    isFollowUpSubmitting: false,
     isQueueMutationPending,
     queuedMessageCount: queuedMessages.length,
     runtimeDisplayStatus: displayStatus,
@@ -822,9 +841,9 @@ function EmbeddedThreadChatWithComposer({
       return;
     }
 
-    promptDraft.clearIfCurrentMatches(submittedDraft);
+    const cleared = promptDraft.clearIfCurrentMatches(submittedDraft);
     dismissBottomAttachmentFailures();
-    setIsTurnSubmitting(true);
+    setPendingTurnSubmitCount((count) => count + 1);
     void sendThreadMessage
       .mutateAsync({
         id: threadId,
@@ -836,10 +855,10 @@ function EmbeddedThreadChatWithComposer({
         reportQueuedSendDelivery(result.delivery);
       })
       .catch((error) => {
+        promptDraft.restoreFailedSend(submittedDraft, { cleared, refused: isDefiniteRejection(error) });
         if (!isMountedRef.current) {
           return;
         }
-        promptDraft.restoreIfEmpty(submittedDraft);
         showMutationErrorToast({
           error,
           fallbackMessage: "Failed to send message",
@@ -848,7 +867,7 @@ function EmbeddedThreadChatWithComposer({
       })
       .finally(() => {
         if (isMountedRef.current) {
-          setIsTurnSubmitting(false);
+          setPendingTurnSubmitCount((count) => Math.max(0, count - 1));
         }
       });
   }, [
@@ -1061,7 +1080,7 @@ function EmbeddedThreadChatWithComposer({
         entries: [],
         onSelectEntry: promptDraft.setDraft,
       } satisfies HistoryConfig,
-      isFollowUpSubmitting: isTurnSubmitting,
+      isFollowUpSubmitting: false,
       message: currentPromptDraft.text,
       mentionRanges: currentPromptDraft.mentions,
       onChangeMessage: promptDraft.setTextAndMentions,
@@ -1082,7 +1101,6 @@ function EmbeddedThreadChatWithComposer({
       displayStatus,
       handleModifierSubmit,
       handleSubmit,
-      isTurnSubmitting,
       promptDraft.setDraft,
       promptDraft.setTextAndMentions,
       steerActiveThreadOnEnter,
@@ -1172,7 +1190,7 @@ function EmbeddedThreadChatWithComposer({
   const bottomExecutionConfig = useMemo(
     () => ({
       providerRouting: executionOptionsRouting,
-      disabled: isExecutionUpdatePending || Boolean(pendingModel),
+      disabled: isHarnessSwitchPending,
       onSelectModel: handleSelectModel,
       selectModel: ({
         providerId: shortcutProviderId,
@@ -1218,13 +1236,12 @@ function EmbeddedThreadChatWithComposer({
       handleReasoningChange,
       handleSelectModel,
       hasMultipleProviders,
-      isExecutionUpdatePending,
+      isHarnessSwitchPending,
       isLoadingModels,
       modelLoadFailed,
       modelLoadError,
       modelOptions,
       moreModelOptions,
-      pendingModel,
       pendingSwitch?.providerId,
       providerOptions,
       reasoningOptions,
@@ -1416,8 +1433,7 @@ function EmbeddedThreadChatWithComposer({
     />
   ) : pendingInteractionsInitialLoading ? (
     <PendingInteractionsQueryBanner state="loading" />
-  ) : activePendingInteraction !== null &&
-    activePendingInteraction.payload.kind !== "plugin" ? (
+  ) : hasComposerBlockingPendingInteraction ? (
     <ThreadPendingInteractionBanner
       interaction={activePendingInteraction}
       threadId={threadId}
@@ -1457,7 +1473,7 @@ function EmbeddedThreadChatWithComposer({
               : undefined
           }
           attachments={bottomAttachmentsConfig}
-          stack={queuedMessagesStack}
+          stack={<><FailedMessageNotice storageKey={promptDraft.storageKey} />{queuedMessagesStack}</>}
           pendingInteraction={pendingInteractionBanner}
           composer={bottomComposerConfig}
           pluginComposerHost={bottomPluginComposerHost}

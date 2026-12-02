@@ -3,14 +3,16 @@ import {
   useCallback,
   useEffect,
   useMemo,
+  useRef,
   useState,
+  type CSSProperties,
   type ReactNode,
 } from "react";
 import {
   experimental_ProviderIcon as ProviderIcon,
   experimental_useProviders as useProviders,
   type PluginProvidersState,
-} from "@get-bb/plugin-sdk/app";
+} from "@cloudroom/plugin-sdk/app";
 import type {
   AutomationAgentSummary,
   AutomationReadProblem,
@@ -67,6 +69,7 @@ import {
   LoopSideMenu,
   type LoopMenuItem,
 } from "./templates-view.js";
+import { EmptyLoopsOverview } from "./empty-overview.js";
 import {
   LoopLimitSwitch,
   type CloudAutomation,
@@ -485,6 +488,8 @@ function NeedsYouBadge({ count }: { count: number }) {
 }
 
 type OrbitTick = RunTick | null;
+/** One loop: its last runs, oldest first, and when the newest one finished. */
+type OrbitRingData = { key: string; last: number; ticks: OrbitTick[] };
 
 const ORBIT_SIZE = 236;
 const ORBIT_TICKS = 40;
@@ -566,6 +571,195 @@ function OrbitStat({
   );
 }
 
+function OrbitRing({
+  ring,
+  radius,
+  ready,
+}: {
+  ring: OrbitRingData;
+  radius: number;
+  /** Run history has loaded. Until then, `last` isn't news. */
+  ready: boolean;
+}) {
+  const center = ORBIT_SIZE / 2;
+  const span = 360 / ORBIT_TICKS;
+  const group = useRef<SVGGElement>(null);
+  const newest = useRef<SVGPathElement>(null);
+  const ripple = useRef<SVGCircleElement>(null);
+  const seen = useRef<number | null>(null);
+  // A run just finished: the ring steps forward one tick and the new tick pops in white.
+  // The first history the ring sees, and a run that disappears, never pop.
+  useEffect(() => {
+    if (!ready) return;
+    const previous = seen.current;
+    seen.current = Math.max(previous ?? 0, ring.last);
+    if (previous === null || ring.last <= previous) return;
+    if (
+      typeof group.current?.animate !== "function" ||
+      window.matchMedia("(prefers-reduced-motion: reduce)").matches
+    ) {
+      return;
+    }
+    const white = { stroke: "var(--loop-orbit-pop)", strokeOpacity: 1 };
+    const glow = (blur: number) =>
+      `drop-shadow(0 0 ${blur}px var(--loop-orbit-pop))`;
+    group.current.animate(
+      [{ transform: `rotate(${span}deg)` }, { transform: "rotate(0deg)" }],
+      { duration: 520, easing: "cubic-bezier(0.2, 0.9, 0.2, 1)" },
+    );
+    newest.current?.animate(
+      [
+        { ...white, strokeWidth: 0, filter: glow(0) },
+        { ...white, strokeWidth: 15, filter: glow(5), offset: 0.22 },
+        { ...white, strokeWidth: 8, filter: glow(3), offset: 0.6 },
+        { filter: "drop-shadow(0 0 0 transparent)" },
+      ],
+      { duration: 1000, easing: "ease-out" },
+    );
+    ripple.current?.animate(
+      [
+        { opacity: 0.9, transform: "scale(0.1)" },
+        { opacity: 0, transform: "scale(1)" },
+      ],
+      { duration: 900, easing: "ease-out" },
+    );
+  }, [ready, ring.last, span]);
+  const radians = (((ORBIT_TICKS - 0.5) * span - 90) * Math.PI) / 180;
+  return (
+    <>
+      <g ref={group} style={{ transformOrigin: `${center}px ${center}px` }}>
+        {ring.ticks.map((tick, index) => {
+          const opacity =
+            tick === null ? 0.08 : 0.3 + (0.7 * index) / (ORBIT_TICKS - 1);
+          const color =
+            tick === null ? "var(--foreground)" : ORBIT_TICK_COLOR[tick];
+          return (
+            <path
+              key={index}
+              ref={index === ORBIT_TICKS - 1 ? newest : undefined}
+              className="loop-orbit-tick"
+              d={orbitArc(radius, index * span + 1.5, (index + 1) * span - 1.5)}
+              fill="none"
+              strokeWidth={6}
+              stroke={color}
+              strokeOpacity={opacity}
+              style={
+                {
+                  // The sweep lights an empty tick lime, so a circle with no runs still moves in colour.
+                  "--loop-orbit-rest": opacity,
+                  "--loop-orbit-rest-stroke": color,
+                  "--loop-orbit-lit": tick === null ? 0.8 : 1,
+                  "--loop-orbit-lit-stroke":
+                    tick === null ? "var(--primary)" : color,
+                  "--loop-orbit-at": (index + 0.5) / ORBIT_TICKS,
+                } as CSSProperties
+              }
+            />
+          );
+        })}
+      </g>
+      <circle
+        ref={ripple}
+        cx={center + radius * Math.cos(radians)}
+        cy={center + radius * Math.sin(radians)}
+        r={30}
+        opacity={0}
+        fill="none"
+        stroke="var(--loop-orbit-pop)"
+        strokeWidth={1.5}
+        vectorEffect="non-scaling-stroke"
+        style={{ transformBox: "fill-box", transformOrigin: "center" }}
+      />
+    </>
+  );
+}
+
+function OrbitDial({
+  rings,
+  runsPerDay,
+  ready,
+}: {
+  rings: OrbitRingData[];
+  runsPerDay: number;
+  ready: boolean;
+}) {
+  const center = ORBIT_SIZE / 2;
+  const svg = useRef<SVGSVGElement>(null);
+  // Off screen, the CSS pauses the sweep. Set on the element, so scrolling never re-renders.
+  useEffect(() => {
+    const element = svg.current;
+    if (!element || typeof IntersectionObserver === "undefined") return;
+    const observer = new IntersectionObserver(([entry]) =>
+      element.toggleAttribute("data-offscreen", !entry?.isIntersecting),
+    );
+    observer.observe(element);
+    return () => observer.disconnect();
+  }, []);
+  return (
+    <div className="relative mx-auto size-[168px] shrink-0">
+      <svg
+        ref={svg}
+        viewBox={`0 0 ${ORBIT_SIZE} ${ORBIT_SIZE}`}
+        className="loop-orbit size-full overflow-visible"
+        aria-hidden
+      >
+        {[
+          ...rings,
+          // Always five tracks, so one loop doesn't sit alone in the circle.
+          ...Array.from(
+            { length: Math.max(0, 5 - rings.length) },
+            (_, index) => ({
+              key: `empty-${index}`,
+              last: 0,
+              ticks: Array<OrbitTick>(ORBIT_TICKS).fill(null),
+            }),
+          ),
+        ].map((ring, index) => (
+          <OrbitRing
+            key={ring.key}
+            ring={ring}
+            radius={center - 12 - index * 13}
+            ready={ready}
+          />
+        ))}
+        <g
+          className="loop-orbit-comet"
+          style={{ transformOrigin: `${center}px ${center}px` }}
+        >
+          {Array.from({ length: 14 }, (_, index) => (
+            <path
+              key={index}
+              className="loop-orbit-tail"
+              d={orbitArc(center - 2, -(index + 1) * 5, -index * 5 + 0.4)}
+              fill="none"
+              strokeWidth={2.5}
+              stroke="var(--primary)"
+              strokeOpacity={0.75 * (1 - index / 14) ** 1.6}
+            />
+          ))}
+          <circle
+            cx={center}
+            cy={2}
+            r={4}
+            fill="var(--primary)"
+            style={{ filter: "drop-shadow(0 0 6px var(--primary))" }}
+          />
+        </g>
+      </svg>
+      <div className="absolute inset-0 grid place-items-center text-center">
+        <div>
+          <div className="font-mono text-[18px] font-semibold tabular-nums">
+            {Math.round(runsPerDay).toLocaleString("en-US")}
+          </div>
+          <div className="mt-0.5 text-[9px] uppercase tracking-[0.06em] text-muted-foreground">
+            Runs a day
+          </div>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 function LoopOrbit({
   rings,
   running,
@@ -577,9 +771,10 @@ function LoopOrbit({
   failedToday,
   next,
   now,
+  ready,
   onReview,
 }: {
-  rings: OrbitTick[][];
+  rings: OrbitRingData[];
   running: number;
   cloud: number;
   runsPerDay: number;
@@ -589,72 +784,15 @@ function LoopOrbit({
   failedToday: number;
   next: { name: string; at: number } | null;
   now: number;
+  ready: boolean;
   onReview?: () => void;
 }) {
-  const center = ORBIT_SIZE / 2;
-  const span = 360 / ORBIT_TICKS;
   return (
     <section
       aria-label="Loops at a glance"
       className="relative flex items-center gap-7 overflow-hidden rounded-[14px] border border-foreground/10 bg-linear-to-b from-foreground/[0.035] to-foreground/[0.012] px-6 pt-[18px] pb-9 @max-lg:flex-col @max-lg:items-stretch"
     >
-      <div className="relative mx-auto size-[168px] shrink-0">
-        <svg
-          viewBox={`0 0 ${ORBIT_SIZE} ${ORBIT_SIZE}`}
-          className="size-full overflow-visible"
-          aria-hidden
-        >
-          <defs>
-            <radialGradient id="loop-orbit-glow">
-              <stop offset="0" stopColor="var(--primary)" stopOpacity="0.16" />
-              <stop offset="1" stopColor="var(--primary)" stopOpacity="0" />
-            </radialGradient>
-          </defs>
-          <circle
-            cx={center}
-            cy={center}
-            r={center}
-            fill="url(#loop-orbit-glow)"
-          />
-          {rings.map((ticks, ring) =>
-            ticks.map((tick, index) => (
-              <path
-                key={`${ring}-${index}`}
-                d={orbitArc(
-                  center - 12 - ring * 13,
-                  index * span + 1.5,
-                  (index + 1) * span - 1.5,
-                )}
-                fill="none"
-                strokeWidth={6}
-                stroke={
-                  tick === null ? "var(--foreground)" : ORBIT_TICK_COLOR[tick]
-                }
-                strokeOpacity={
-                  tick === null ? 0.08 : 0.3 + (0.7 * index) / (ORBIT_TICKS - 1)
-                }
-              />
-            )),
-          )}
-          <circle
-            cx={center}
-            cy={2}
-            r={4}
-            fill="var(--primary)"
-            style={{ filter: "drop-shadow(0 0 6px var(--primary))" }}
-          />
-        </svg>
-        <div className="absolute inset-0 grid place-items-center text-center">
-          <div>
-            <div className="font-mono text-[18px] font-semibold tabular-nums">
-              {Math.round(runsPerDay).toLocaleString("en-US")}
-            </div>
-            <div className="mt-0.5 text-[9px] uppercase tracking-[0.06em] text-muted-foreground">
-              Runs a day
-            </div>
-          </div>
-        </div>
-      </div>
+      <OrbitDial rings={rings} runsPerDay={runsPerDay} ready={ready} />
       <div className="min-w-0 flex-1">
         <div className="flex items-center gap-2 text-[11px] font-semibold tracking-[0.08em] text-primary-text">
           <span className="size-1.5 rounded-full bg-primary shadow-[0_0_10px_var(--primary)]" />
@@ -812,6 +950,21 @@ function LoopBadges({
   );
 }
 
+export type FixLoopTarget = {
+  key: string;
+  id: string;
+  name: string;
+  cloud: boolean;
+  projectId: string | null;
+  reason: string;
+};
+
+type PausedCardActions = FailurePause & {
+  onResume: () => void;
+  onFix?: () => void;
+  fixing?: boolean;
+};
+
 function LoopCard({
   name,
   cloud,
@@ -843,8 +996,8 @@ function LoopCard({
   actions?: ReactNode;
   toggle: ReactNode;
   onOpen: () => void;
-  /** Its own failures paused it: the card shows only its name, why, and the one button that fixes it. */
-  paused?: FailurePause & { onResume: () => void };
+  /** Its own failures paused it: the card shows its name, full-width error, and Resume / Fix (or Reconnect). */
+  paused?: PausedCardActions;
 }) {
   if (paused) {
     return (
@@ -924,8 +1077,8 @@ function LoopCard({
   );
 }
 
-/** A paused loop: name, why it stopped, and one button. A loop Cloud refused for an agent's login gets Reconnect, which
- *  fixes every loop waiting on it; Resume can't. No agent, schedule, runs, or retry time (David, 2026-11-09). */
+/** A paused loop (Design 1, David 2026-11-27): name, full-width 2-line error, and footer actions. A loop Cloud refused
+ *  for an agent's login keeps Reconnect; every other paused loop shows quiet Resume and lime Fix. */
 function PausedLoopCard({
   name,
   cloud,
@@ -935,7 +1088,7 @@ function PausedLoopCard({
 }: {
   name: string;
   cloud: boolean;
-  paused: FailurePause & { onResume: () => void };
+  paused: PausedCardActions;
   actions?: ReactNode;
   onOpen: () => void;
 }) {
@@ -944,7 +1097,9 @@ function PausedLoopCard({
   // The line under the name: a device code to enter, why the last Reconnect failed, or why the loop paused.
   const line = waiting && code ? `Enter code ${code} on OpenAI's page` : error ?? (login ? cloudLoginTitle(login) : paused.reason);
   const button =
-    "relative flex h-[26px] shrink-0 items-center gap-1.5 rounded-md border border-primary/35 px-2.5 text-xs font-medium text-primary hover:border-primary/70 hover:bg-primary/15 disabled:opacity-60";
+    "relative flex h-[26px] shrink-0 cursor-pointer items-center gap-1.5 rounded-md border border-primary/35 px-2.5 text-xs font-medium text-primary hover:border-primary/70 hover:bg-primary/15 disabled:cursor-default disabled:opacity-60";
+  const quietButton =
+    "relative flex h-[26px] shrink-0 cursor-pointer items-center gap-1.5 rounded-md border border-foreground/15 px-2.5 text-xs font-medium text-muted-foreground hover:border-foreground/30 hover:bg-state-hover hover:text-foreground disabled:cursor-default disabled:opacity-60";
   return (
     <div
       data-loop-card=""
@@ -964,13 +1119,13 @@ function PausedLoopCard({
           </span>
         ) : null}
       </div>
-      <div className="mt-2.5 flex min-w-0 items-center gap-2.5">
-        <p
-          className={cn("min-w-0 flex-1 truncate text-[12.5px] font-medium", waiting && code ? "text-foreground" : "text-destructive-text")}
-          title={error ?? paused.reason}
-        >
-          {line}
-        </p>
+      <p
+        className={cn("mt-1.5 line-clamp-2 text-[12.5px] font-medium leading-snug", waiting && code ? "text-foreground" : "text-destructive-text")}
+        title={error ?? paused.reason}
+      >
+        {line}
+      </p>
+      <div className="mt-auto flex items-center justify-end gap-2 pt-3">
         {login ? (
           <button type="button" disabled={waiting} onClick={() => reconnect(login)} className={button}>
             {waiting ? (
@@ -983,10 +1138,17 @@ function PausedLoopCard({
             )}
           </button>
         ) : (
-          <button type="button" onClick={paused.onResume} className={button}>
-            <Icon name="Play" className="size-2.5 fill-current" aria-hidden />
-            Resume
-          </button>
+          <>
+            <button type="button" onClick={paused.onResume} className={paused.onFix ? quietButton : button}>
+              <Icon name="Play" className="size-2.5 fill-current" aria-hidden />
+              Resume
+            </button>
+            {paused.onFix ? (
+              <button type="button" disabled={paused.fixing} onClick={paused.onFix} className={button}>
+                {paused.fixing ? "Starting…" : "Fix"}
+              </button>
+            ) : null}
+          </>
         )}
       </div>
     </div>
@@ -1004,6 +1166,8 @@ export function OverviewRow({
   runs = [],
   report = null,
   paused,
+  onFix,
+  fixing = false,
   onNavigate,
   onEnabledChange,
 }: {
@@ -1017,6 +1181,8 @@ export function OverviewRow({
   runs?: readonly RunTick[];
   report?: string | null;
   paused?: FailurePause | null;
+  onFix?: () => void;
+  fixing?: boolean;
   onNavigate: (route: AutomationDetailRoute) => void;
   onEnabledChange: (
     enabled: boolean,
@@ -1045,7 +1211,11 @@ export function OverviewRow({
       cloud={false}
       paused={
         paused
-          ? { ...paused, onResume: () => setEnabled(true) }
+          ? {
+              ...paused,
+              onResume: () => setEnabled(true),
+              ...(onFix ? { onFix, fixing } : {}),
+            }
           : undefined
       }
       agent={
@@ -1101,6 +1271,8 @@ export function CloudAutomationRow({
   runs = [],
   report = null,
   paused,
+  onFix,
+  fixing = false,
   actions,
 }: {
   automation: CloudAutomation;
@@ -1112,6 +1284,8 @@ export function CloudAutomationRow({
   runs?: readonly RunTick[];
   report?: string | null;
   paused?: FailurePause | null;
+  onFix?: () => void;
+  fixing?: boolean;
   actions: CloudAutomationActions;
 }) {
   const nextRunAt =
@@ -1122,7 +1296,11 @@ export function CloudAutomationRow({
       cloud
       paused={
         paused
-          ? { ...paused, onResume: () => actions.onEnabledChange(automation, true) }
+          ? {
+              ...paused,
+              onResume: () => actions.onEnabledChange(automation, true),
+              ...(onFix ? { onFix, fixing } : {}),
+            }
           : undefined
       }
       agent={
@@ -1423,6 +1601,8 @@ export function AutomationOverviewView({
   onOpenDetail,
   onEnabledChange,
   onPriorityChange,
+  onFixLoop,
+  fixingKey = null,
   onCreateViaChat,
   activeMode,
   onModeChange,
@@ -1447,6 +1627,8 @@ export function AutomationOverviewView({
     route: AutomationDetailRoute,
     priority: LoopPriority,
   ) => Promise<void>;
+  onFixLoop?: (target: FixLoopTarget) => void;
+  fixingKey?: string | null;
   onCreateViaChat: (prompt?: string) => void;
   activeMode: AutomationCollectionMode;
   onModeChange: (mode: AutomationCollectionMode) => void;
@@ -1695,6 +1877,10 @@ export function AutomationOverviewView({
   );
   const activeScope =
     scope === "all" || scope === "off" || repos.has(scope) ? scope : "all";
+  // A picked repo that left the menu stays on All, so turning its loop back on doesn't hide the rest (#2869).
+  useEffect(() => {
+    if (entries !== null && scope !== activeScope) setScope(activeScope);
+  }, [activeScope, entries, scope]);
   const inScope = (projectId: string | null | undefined) =>
     activeScope === "all" ||
     activeScope === "off" ||
@@ -1728,6 +1914,7 @@ export function AutomationOverviewView({
       needsYou.set(key, (needsYou.get(key) ?? 0) + 1);
     }
     const history = new Map<string, RunTick[]>();
+    const lastRun = new Map<string, number>();
     const reports = new Map<string, string>();
     for (const item of [...reviewItems].sort((a, b) => a.at - b.at)) {
       const key = reviewKey(item);
@@ -1736,6 +1923,7 @@ export function AutomationOverviewView({
       const runs = history.get(key) ?? [];
       runs.push(item.status);
       history.set(key, runs);
+      lastRun.set(key, item.at);
     }
     const showRepo = repoItems.length > 1 && !activeScope.startsWith("repo:");
     const repoTag = (
@@ -1749,15 +1937,20 @@ export function AutomationOverviewView({
       automation,
       project,
       scriptAgents,
-    }: OverviewEntry) =>
-      "problem" in automation ? (
-        <AutomationProblemRow
-          key={automation.id}
-          automation={automation}
-          project={project}
-          onNavigate={onOpenDetail}
-        />
-      ) : (
+    }: OverviewEntry) => {
+      if ("problem" in automation) {
+        return (
+          <AutomationProblemRow
+            key={automation.id}
+            automation={automation}
+            project={project}
+            onNavigate={onOpenDetail}
+          />
+        );
+      }
+      const pause = localPause(automation);
+      const fixKey = `local:${automation.id}`;
+      return (
         <OverviewRow
           key={automation.id}
           automation={automation}
@@ -1767,7 +1960,21 @@ export function AutomationOverviewView({
           needsYou={needsYou.get(automation.id) ?? 0}
           runs={history.get(automation.id)}
           report={reports.get(automation.id) ?? null}
-          paused={localPause(automation)}
+          paused={pause}
+          {...(pause && onFixLoop
+            ? {
+                onFix: () =>
+                  onFixLoop({
+                    key: fixKey,
+                    id: automation.id,
+                    name: automation.name,
+                    cloud: false,
+                    projectId: automation.projectId,
+                    reason: pause.reason,
+                  }),
+                fixing: fixingKey === fixKey,
+              }
+            : {})}
           repo={repoTag(project.id, project.name)}
           leading={
             <LoopPriorityMenu
@@ -1791,6 +1998,7 @@ export function AutomationOverviewView({
           onEnabledChange={onEnabledChange}
         />
       );
+    };
     const localItem = (entry: OverviewEntry): ListItem => ({
       name: entry.automation.name,
       nextRunAt:
@@ -1805,36 +2013,54 @@ export function AutomationOverviewView({
       }),
       node: renderEntry(entry),
     });
-    const cloudItem = (automation: CloudAutomation): ListItem => ({
-      name: automation.name,
-      nextRunAt: cloudNextRunAt(automation),
-      rank: cloudLifecycleSortRank(automation),
-      priority: cloudPriority(automation),
-      node: cloud ? (
-        <CloudAutomationRow
-          key={automation.id}
-          automation={automation}
-          providers={providers}
-          now={now}
-          needsYou={needsYou.get(cloudKey(automation)) ?? 0}
-          runs={history.get(cloudKey(automation))}
-          report={reports.get(cloudKey(automation)) ?? null}
-          paused={cloudPause(automation)}
-          repo={repoTag(automation.project_id)}
-          leading={
-            <LoopPriorityMenu
-              priority={cloudPriority(automation)}
-              name={automation.name}
-              onChange={(priority) => setCloudPriority(automation, priority)}
-            />
-          }
-          actions={{
-            ...cloud.actions,
-            onOpen: (a) => setOpenCloudId(a.id),
-          }}
-        />
-      ) : null,
-    });
+    const cloudItem = (automation: CloudAutomation): ListItem => {
+      const pause = cloudPause(automation);
+      const fixKey = `cloud:${automation.id}`;
+      return {
+        name: automation.name,
+        nextRunAt: cloudNextRunAt(automation),
+        rank: cloudLifecycleSortRank(automation),
+        priority: cloudPriority(automation),
+        node: cloud ? (
+          <CloudAutomationRow
+            key={automation.id}
+            automation={automation}
+            providers={providers}
+            now={now}
+            needsYou={needsYou.get(cloudKey(automation)) ?? 0}
+            runs={history.get(cloudKey(automation))}
+            report={reports.get(cloudKey(automation)) ?? null}
+            paused={pause}
+            {...(pause && onFixLoop
+              ? {
+                  onFix: () =>
+                    onFixLoop({
+                      key: fixKey,
+                      id: automation.id,
+                      name: automation.name,
+                      cloud: true,
+                      projectId: automation.project_id ?? null,
+                      reason: pause.reason,
+                    }),
+                  fixing: fixingKey === fixKey,
+                }
+              : {})}
+            repo={repoTag(automation.project_id)}
+            leading={
+              <LoopPriorityMenu
+                priority={cloudPriority(automation)}
+                name={automation.name}
+                onChange={(priority) => setCloudPriority(automation, priority)}
+              />
+            }
+            actions={{
+              ...cloud.actions,
+              onOpen: (a) => setOpenCloudId(a.id),
+            }}
+          />
+        ) : null,
+      };
+    };
     const grid = (items: readonly ListItem[]) => (
       <div className="grid grid-cols-1 gap-2.5 @xl:grid-cols-2">
         {items.map((item) => item.node)}
@@ -1939,18 +2165,26 @@ export function AutomationOverviewView({
         })),
       ];
       const rings = orbitLoops
-        .map((loop) => history.get(loop.key)?.slice(-ORBIT_TICKS) ?? [])
-        .sort((a, b) => b.length - a.length)
+        .map((loop) => ({
+          key: loop.key,
+          last: lastRun.get(loop.key) ?? 0,
+          ticks: history.get(loop.key)?.slice(-ORBIT_TICKS) ?? [],
+        }))
+        .sort((a, b) => b.ticks.length - a.ticks.length)
         .slice(0, 5)
-        .map((ticks) => [
-          ...Array<OrbitTick>(ORBIT_TICKS - ticks.length).fill(null),
-          ...ticks,
-        ]);
+        .map((ring) => ({
+          ...ring,
+          ticks: [
+            ...Array<OrbitTick>(ORBIT_TICKS - ring.ticks.length).fill(null),
+            ...ring.ticks,
+          ],
+        }));
       const nextItem = activeItems.find((item) => item.nextRunAt === nextRunAt);
       content = (
         <>
           <LoopOrbit
             rings={rings}
+            ready={review?.data != null}
             running={activeItems.length}
             cloud={activeCloud.length}
             runsPerDay={orbitLoops.reduce((sum, loop) => sum + loop.perDay, 0)}
@@ -2063,8 +2297,8 @@ export function AutomationOverviewView({
       </div>
     );
   }
-  // With no loops at all, Overview shows the templates. Only after both lists loaded without an error.
-  const templatesInOverview =
+  // With no loops at all, Overview shows the Orbit starter view. Only after both lists loaded without an error.
+  const emptyOverview =
     activeMode === "installed" &&
     error === null &&
     entries !== null &&
@@ -2094,7 +2328,7 @@ export function AutomationOverviewView({
       onModeChange={onModeChange}
       actions={
         <>
-          {activeMode === "installed" && !templatesInOverview ? (
+          {activeMode === "installed" && !emptyOverview ? (
             <>
               <div className="relative w-44 sm:w-56">
                 <Icon
@@ -2166,7 +2400,7 @@ export function AutomationOverviewView({
             onMark={review.onMark}
           />
         </ResourceCollectionViewport>
-      ) : (activeMode === "templates" || templatesInOverview) && templates ? (
+      ) : activeMode === "templates" && templates ? (
         <ResourceCollectionViewport scrollId="automations-templates">
           <LoopTemplatesView
             entries={entries}
@@ -2179,6 +2413,22 @@ export function AutomationOverviewView({
                 compact
               />
             )}
+          />
+        </ResourceCollectionViewport>
+      ) : emptyOverview && templates ? (
+        <ResourceCollectionViewport scrollId="automations-empty-overview">
+          <EmptyLoopsOverview
+            orbit={<OrbitDial rings={[]} runsPerDay={0} ready={false} />}
+            templates={templates}
+            renderAgent={(agent) => (
+              <AutomationAgentLine
+                agents={[agent]}
+                providers={providers}
+                compact
+              />
+            )}
+            onOpenTemplates={() => onModeChange("templates")}
+            onOpenScans={() => onModeChange("scans")}
           />
         </ResourceCollectionViewport>
       ) : (
@@ -2196,6 +2446,24 @@ export function AutomationOverviewView({
           priority={cloudPriority(openCloud)}
           onPriorityChange={(priority) => setCloudPriority(openCloud, priority)}
           actions={cloud.actions}
+          {...(cloudPause(openCloud) && onFixLoop
+            ? {
+                onFix: () => {
+                  const pause = cloudPause(openCloud);
+                  if (!pause) return;
+                  setOpenCloudId(null);
+                  onFixLoop({
+                    key: `cloud:${openCloud.id}`,
+                    id: openCloud.id,
+                    name: openCloud.name,
+                    cloud: true,
+                    projectId: openCloud.project_id ?? null,
+                    reason: pause.reason,
+                  });
+                },
+                fixing: fixingKey === `cloud:${openCloud.id}`,
+              }
+            : {})}
           onClose={() => setOpenCloudId(null)}
         />
       ) : null}

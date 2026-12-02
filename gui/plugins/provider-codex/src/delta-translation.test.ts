@@ -3,9 +3,9 @@ import { threadScope, turnScope, type ThreadEvent } from "@cloudroom/domain";
 import {
   experimental_COMPACTION_PRESENTATION as COMPACTION_PRESENTATION,
   experimental_REASONING_PRESENTATION as REASONING_PRESENTATION,
-} from "@get-bb/plugin-sdk/provider-bridge";
-import { experimental_createDeltaAssembler as createDeltaAssembler } from "@get-bb/plugin-sdk/provider-bridge/testing";
-import type { DeltaAssembler } from "@get-bb/plugin-sdk/provider-bridge/testing";
+} from "@cloudroom/plugin-sdk/provider-bridge";
+import { experimental_createDeltaAssembler as createDeltaAssembler } from "@cloudroom/plugin-sdk/provider-bridge/testing";
+import type { DeltaAssembler } from "@cloudroom/plugin-sdk/provider-bridge/testing";
 import type { ServerNotification as CodexServerNotification } from "./generated/codex-app-server/schema/ServerNotification.js";
 import type { RateLimitSnapshot } from "./generated/codex-app-server/schema/v2/RateLimitSnapshot.js";
 import type { Turn } from "./generated/codex-app-server/schema/v2/Turn.js";
@@ -1007,7 +1007,7 @@ describe("codex item translation", () => {
     const harness = createHarness();
     harness.translator.configureInjectedTools([
       {
-        name: "bb_workflow_run",
+        name: "room_workflow_run",
         presentation: {
           label: {
             pending: "Starting workflow",
@@ -1026,7 +1026,7 @@ describe("codex item translation", () => {
           type: "dynamicToolCall",
           id: "dyn-bb-1",
           namespace: null,
-          tool: "bb_workflow_run",
+          tool: "room_workflow_run",
           arguments: { name: "review" },
           status: "inProgress",
           contentItems: null,
@@ -1042,7 +1042,7 @@ describe("codex item translation", () => {
           type: "toolCall",
           id: harness.itemId("dyn-bb-1"),
           server: "bb",
-          tool: "bb_workflow_run",
+          tool: "room_workflow_run",
           arguments: { name: "review" },
           status: "pending",
           presentation: {
@@ -1995,6 +1995,80 @@ describe("codex error and warning translation", () => {
     });
     const unauthorized = "workspace routing discovery unauthorized (401)";
     expect(final(unauthorized)).toMatchObject({ detail: unauthorized });
+  });
+
+  it("explains a settings load failure, with file advice only for a local reason (#2888)", () => {
+    const fail = (reason: string) =>
+      createHarness().translate(
+        codexEvent("turn/completed", {
+          threadId: "t1",
+          turn: codexTurn({
+            id: "turn-1",
+            status: "failed",
+            error: {
+              message: `failed to load workspace requirements: ${reason}`,
+              codexErrorInfo: "other",
+              additionalDetails: null,
+            },
+          }),
+        }),
+      );
+    const [shown, failed] = fail("invalid data");
+    expect(shown).toMatchObject({
+      detail: expect.stringContaining(".codex/config.toml"),
+    });
+    if (failed?.type !== "turn/completed") throw new Error("no failed turn");
+    expect(failed.error?.message).toMatch(
+      /^Codex failed to load its settings.*\nfailed to load workspace requirements: invalid data\nCheck your/u,
+    );
+    const [managed] = fail("cloud config: request timed out");
+    if (managed?.type !== "provider/error") throw new Error("no error");
+    expect(managed.detail).toContain("cloud config: request timed out");
+    expect(managed.detail).not.toContain("config.toml");
+    const [parse] = fail("cloud config: could not parse response");
+    if (parse?.type !== "provider/error") throw new Error("no error");
+    expect(parse.detail).not.toContain("config.toml");
+    const [quoted] = createHarness().translate(
+      codexEvent("turn/completed", {
+        threadId: "t1",
+        turn: codexTurn({
+          id: "turn-1",
+          status: "failed",
+          error: {
+            message:
+              "tool failed: failed to load workspace requirements: invalid data",
+            codexErrorInfo: "other",
+            additionalDetails: null,
+          },
+        }),
+      }),
+    );
+    if (quoted?.type !== "provider/error") throw new Error("no error");
+    expect(quoted.detail).toBe(
+      "tool failed: failed to load workspace requirements: invalid data",
+    );
+  });
+
+  it("gives a parent the routing retry hint with the failed turn (#2771)", () => {
+    const message =
+      "Error running remote compact task: workspace routing discovery timed out";
+    const events = createHarness().translate(
+      codexEvent("turn/completed", {
+        threadId: "t1",
+        turn: codexTurn({
+          id: "turn-1",
+          status: "failed",
+          error: { message, codexErrorInfo: "other", additionalDetails: null },
+        }),
+      }),
+    );
+    const failed = events.at(-1);
+    if (failed?.type !== "turn/completed") throw new Error("no failed turn");
+    expect(failed.error?.message).toContain(message);
+    // A batched parent notice keeps under 300 characters, with its marker.
+    expect(failed.error?.message.slice(0, 250)).toContain(
+      "The chat is kept: send again to retry.",
+    );
   });
 
   it("says plainly when Codex sends only a bare Bad Request", () => {

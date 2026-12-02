@@ -2,7 +2,9 @@ import {
   memo,
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
+  useRef,
   useState,
   type PointerEventHandler,
   type ReactNode,
@@ -59,14 +61,11 @@ import { useRenderedSectionThreadDnd } from "./useRenderedSectionThreadDnd";
 import { getRootComposeRoutePath } from "@/lib/route-paths";
 import { getThreadDisplayTitle } from "@/lib/thread-title";
 import { getMutationErrorMessage } from "@/lib/mutation-errors";
-import { BbHttpError } from "@cloudroom/sdk/browser";
+import { RoomHttpError } from "@cloudroom/sdk/browser";
 import { useSetRootComposeProjectId } from "@/lib/root-compose-selection";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
 import { Button } from "@cloudroom/shared-ui/button";
-import {
-  AppCommandShortcutHint,
-  AppCommandShortcutPill,
-} from "@/components/commands/AppCommandShortcutHint";
+import { AppCommandShortcutPill } from "@/components/commands/AppCommandShortcutHint";
 import {
   ThreadSectionRenameDialog,
   type ThreadSectionRenameDialogTarget,
@@ -128,6 +127,7 @@ import {
   sidebarCollapsedHarnessesAtom,
   revealedSelectedThreadKeyAtom,
   sidebarOrganizationModeAtom,
+  sidebarProjectRevealRequestAtom,
   type SidebarChronologicalSort,
   type CollapsibleSidebarSectionId,
   type SidebarOrganizationMode,
@@ -482,7 +482,7 @@ function getSectionMutationErrorMessage(
   error: unknown,
   fallbackMessage: string,
 ): string {
-  if (error instanceof BbHttpError && error.code === "section_name_conflict") {
+  if (error instanceof RoomHttpError && error.code === "section_name_conflict") {
     return "Section name already exists.";
   }
   return getMutationErrorMessage({ error, fallbackMessage });
@@ -536,7 +536,10 @@ export function ProjectListNewThreadAction({
       type="button"
       size="sm"
       variant="ghost"
-      className={cn(PROJECT_LIST_ACTION_BUTTON_CLASS, "w-full")}
+      className={cn(
+        PROJECT_LIST_ACTION_BUTTON_CLASS,
+        "w-full bg-transparent pl-2 pr-1.5 font-semibold text-[color-mix(in_oklab,var(--sidebar-foreground)_75%,black)] hover:bg-sidebar-accent dark:text-[color-mix(in_oklab,var(--sidebar-foreground)_30%,white)]",
+      )}
       onPointerDown={newThreadSplit?.onPointerDown}
       onClick={(event) => {
         if (event.metaKey || event.ctrlKey) {
@@ -562,7 +565,14 @@ export function ProjectListNewThreadAction({
             label="New thread — open in split"
           />
         ) : null}
-        <AppCommandShortcutHint shortcut={newThreadShortcut} />
+        {newThreadShortcut ? (
+          <kbd
+            aria-hidden="true"
+            className="shrink-0 whitespace-nowrap pr-1 font-sans text-xs font-normal tabular-nums text-sidebar-foreground/45 max-md:pointer-coarse:hidden"
+          >
+            {newThreadShortcut.label.replaceAll(" ", "")}
+          </kbd>
+        ) : null}
       </span>
     </Button>
   );
@@ -610,11 +620,35 @@ export function ProjectListSearchThreadsAction({
 }
 
 export function ProjectListShell({ children }: ProjectListShellProps) {
+  const stackRef = useRef<HTMLDivElement>(null);
+  const slotRef = useRef<HTMLDivElement>(null);
+  // The sticky labels and rows pin below the plugin row, so they need its height.
+  useLayoutEffect(() => {
+    const stack = stackRef.current;
+    const slot = slotRef.current;
+    if (!stack || !slot) return;
+    const observer = new ResizeObserver(() =>
+      stack.style.setProperty(
+        "--room-sidebar-sticky-top-slot-height",
+        `${slot.offsetHeight}px`,
+      ),
+    );
+    observer.observe(slot);
+    return () => observer.disconnect();
+  }, []);
+
   return (
-    <SidebarStickyStack data-sidebar-sticky-density="compact-actions">
+    <SidebarStickyStack
+      ref={stackRef}
+      data-sidebar-sticky-density="compact-actions"
+    >
       <SidebarGroupContent>
-        {/* A plugin's own row above Pinned (the Director draws into it). */}
-        <div data-sidebar-top-slot="" />
+        {/* A plugin's own row above Pinned (the Director draws into it). It stays on top while the list scrolls. */}
+        <div
+          ref={slotRef}
+          data-sidebar-top-slot=""
+          data-sidebar-sticky-tier="top-slot"
+        />
         {children}
       </SidebarGroupContent>
     </SidebarStickyStack>
@@ -1781,6 +1815,38 @@ function ProjectListComponent({
     threadById,
     uiPreferencesReady,
   ]);
+  const projectRevealRequest = useAtomValue(sidebarProjectRevealRequestAtom);
+  const handledProjectRevealIdRef = useRef<number | null>(null);
+  useEffect(() => {
+    if (
+      projectRevealRequest === null ||
+      handledProjectRevealIdRef.current === projectRevealRequest.id ||
+      !uiPreferencesReady ||
+      isPlaceholderNavigation
+    ) {
+      return;
+    }
+    handledProjectRevealIdRef.current = projectRevealRequest.id;
+    if (organizationMode !== "project") {
+      return;
+    }
+    if (projectRevealRequest.projectId === PERSONAL_PROJECT_ID) {
+      setCollapsedSidebarSectionIdList((current) =>
+        removeCollapsedIds(current, new Set(["threads"])),
+      );
+      return;
+    }
+    setCollapsedProjectIdList((current) =>
+      removeCollapsedIds(current, new Set([projectRevealRequest.projectId])),
+    );
+  }, [
+    isPlaceholderNavigation,
+    organizationMode,
+    projectRevealRequest,
+    setCollapsedProjectIdList,
+    setCollapsedSidebarSectionIdList,
+    uiPreferencesReady,
+  ]);
   const toggleSidebarSectionCollapsed =
     useCallback<ToggleCollapsedSidebarSectionId>(
       (sectionId) => {
@@ -1796,7 +1862,12 @@ function ProjectListComponent({
   const pinnedSectionContent = (
     <PinnedThreadTree
       rootNodes={pinnedSidebarState.rootNodes}
-      selectedThreadId={selectedThreadId}
+      selectedThreadId={
+        selectedThreadId &&
+        pinnedSidebarState.effectivePinnedThreadIds.has(selectedThreadId)
+          ? selectedThreadId
+          : undefined
+      }
       collapsedThreadIds={collapsedThreadIds}
       onProjectSelect={onProjectSelect}
       onToggleThreadCollapsed={toggleThreadCollapsed}

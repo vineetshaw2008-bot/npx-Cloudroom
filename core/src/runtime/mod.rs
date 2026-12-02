@@ -28,7 +28,7 @@ mod devin;
 mod droid;
 mod files;
 mod fx;
-mod hermes;
+pub(crate) mod hermes;
 mod kimi;
 pub(crate) mod linux;
 mod openclaw;
@@ -82,6 +82,18 @@ impl Kind {
         let name = name.strip_prefix("acp-").unwrap_or(name);
         serde_json::from_value(json!(name.strip_suffix("-agent").unwrap_or(name))).ok()
     }
+    /// Whether this harness is an ACP agent whose GUI default sentinel is `acp-default`.
+    pub fn is_acp(self) -> bool {
+        !matches!(self, Kind::Codex | Kind::Pi | Kind::Claude)
+    }
+    /// Translates the GUI's `acp-default` sentinel to Core's `default` for ACP harnesses.
+    pub fn normalize_model(self, model: &str) -> &str {
+        if self.is_acp() && model == "acp-default" {
+            "default"
+        } else {
+            model
+        }
+    }
     /// Harnesses that accept a per-turn `fast` service tier. Claude Fast stays off (ADR 0133).
     pub fn fast(self) -> bool {
         matches!(self, Kind::Codex | Kind::Cursor)
@@ -112,8 +124,8 @@ pub struct Model {
 /// accepts what Local accepts (ADR 0133) and Claude itself reports an unknown model.
 pub fn reasoning_levels<'a>(kind: Kind, models: &'a [Model], model: &str) -> Option<Vec<&'a str>> {
     let model = match kind {
-        Kind::Cursor => cursor_models::catalog_name(model),
-        _ => model,
+        Kind::Cursor => cursor_models::catalog_name(kind.normalize_model(model)),
+        _ => kind.normalize_model(model),
     };
     if let Some(entry) = models.iter().find(|entry| entry.model == model) {
         return Some(entry.reasoning_levels.iter().map(String::as_str).collect());
@@ -180,7 +192,7 @@ pub use openclaw::REASONING_LEVELS as OPENCLAW_REASONING_LEVELS;
 pub use opencode::REASONING_LEVELS as OPENCODE_REASONING_LEVELS;
 pub use opencode::import as import_opencode;
 
-/// Readies what a harness shares between sessions before one starts: OpenClaw's Gateway.
+/// Readies what a harness shares between sessions before one starts (OpenClaw, Hermes v0.23+ gateways).
 pub async fn prepare(
     config: &Config,
     kind: Kind,
@@ -188,6 +200,7 @@ pub async fn prepare(
 ) -> io::Result<()> {
     match kind {
         Kind::OpenClaw => openclaw::prepare(config, storage).await,
+        Kind::Hermes => hermes::prepare(config, storage).await,
         Kind::Antigravity => antigravity::prepare(config, storage).await,
         _ => Ok(()),
     }
@@ -196,8 +209,10 @@ pub async fn prepare(
 /// Stops what `prepare` started, once every session has closed.
 pub async fn shutdown() {
     openclaw::stop().await;
+    hermes::stop().await;
 }
 
+pub use hermes::gateway_pid as hermes_gateway_pid;
 pub use openclaw::gateway_pid as openclaw_gateway_pid;
 
 pub async fn claude_auth_ready(config: &Config) -> io::Result<bool> {
@@ -344,9 +359,12 @@ pub enum Event {
     Compacted {
         status: String,
     },
-    /// Whether Claude lists a background Bash task as running (#1216).
+    /// Whether Claude lists a background Bash task as running (#1216), and its Bash and Monitor task IDs (#2268).
     Background {
-        running: bool,
+        bash: bool,
+        tasks: Vec<String>,
+        /// Core asked this process to stop: Claude is killing its tasks, which all end with it.
+        closing: bool,
     },
     Exited {
         reason: &'static str,
@@ -379,6 +397,7 @@ impl ExitDetails {
 #[derive(Clone, Default)]
 struct Progress {
     native: Option<String>,
+    native_path: Option<PathBuf>,
     request: Option<String>,
     native_turn: Option<String>,
     started: bool,
@@ -423,7 +442,14 @@ trait Adapter: Send {
     fn validate(&self, _method: &str, _params: &Value) -> io::Result<()> {
         Ok(())
     }
-    fn encode(&mut self, id: u64, method: &str, params: Value, request: Option<&str>) -> Value;
+    fn encode(
+        &mut self,
+        id: u64,
+        method: &str,
+        params: Value,
+        request: Option<&str>,
+        progress: &mut Progress,
+    ) -> Value;
     fn receive(
         &mut self,
         value: &Value,
@@ -432,6 +458,10 @@ trait Adapter: Send {
     ) -> io::Result<Vec<Event>>;
     fn response(&self, value: &Value) -> Option<(u64, io::Result<Value>)>;
     fn respond(&self, _value: &Value) -> Vec<Value> {
+        Vec::new()
+    }
+    /// Runs every 250 ms: ends a turn the agent started itself once it goes quiet.
+    fn tick(&mut self, _progress: &mut Progress) -> Vec<Event> {
         Vec::new()
     }
     fn capture(&mut self) -> io::Result<Vec<Event>>;
@@ -446,6 +476,10 @@ trait Adapter: Send {
     }
     fn clean_exit(&self, code: Option<i32>) -> bool {
         code == Some(0)
+    }
+    /// ACP harnesses can leak plain-text diagnostics onto stdout; skip non-JSON lines instead of killing the turn.
+    fn ignores_non_json_stdout(&self) -> bool {
+        false
     }
 }
 
@@ -515,6 +549,8 @@ pub struct Handle {
     login: Option<u64>,
     /// Claude's cloud MCP sign-ins when it started; it connects MCP servers only then.
     mcp_login: Option<u64>,
+    /// Added to Claude's "started or resumed" note: the background tasks the last process's exit ended (#2268).
+    start_note: Option<String>,
 }
 impl Handle {
     pub fn spawn(
@@ -613,6 +649,10 @@ impl Handle {
             if saved.provider.is_some() {
                 profile.provider = saved.provider.clone();
             }
+        }
+        // Older desktop apps sent the GUI sentinel `acp-default` verbatim for ACP harnesses (e.g. Hermes).
+        if kind.normalize_model(&profile.model) != profile.model {
+            profile.model = "default".into();
         }
         let file_identity = config.storage.as_ref().map(|p| (p.agent_uid, p.agent_gid));
         // Read before the command does, so a login saved in between causes a restart, never a miss.
@@ -798,6 +838,7 @@ impl Handle {
                 controls: Arc::new(tokio::sync::Mutex::new(())),
                 login,
                 mcp_login,
+                start_note: None,
                 resume,
                 session_file,
                 context_file,
@@ -807,6 +848,10 @@ impl Handle {
     }
     pub fn with_reasoning(mut self, reasoning: Option<String>) -> Self {
         self.reasoning = reasoning;
+        self
+    }
+    pub fn with_start_note(mut self, note: Option<String>) -> Self {
+        self.start_note = note;
         self
     }
     pub(super) fn remember_baseline(&self, level: &str) {
@@ -825,6 +870,10 @@ impl Handle {
     pub fn pid(&self) -> u32 {
         self.process.pid()
     }
+    /// Snapshot of recent harness stderr for classifying opaque startup errors. Never emit raw.
+    pub(super) fn stderr_tail(&self) -> String {
+        self.process.stderr_tail()
+    }
     /// A new Claude sign-in or API key was saved after this agent started.
     pub fn login_changed(&self, config: &Config) -> bool {
         self.login
@@ -837,6 +886,9 @@ impl Handle {
     }
     pub fn process_count(&self) -> Option<usize> {
         self.process.process_count()
+    }
+    pub async fn clear(&self) -> io::Result<()> {
+        self.process.clear().await
     }
     pub fn same_process(&self, other: &Self) -> bool {
         self.process.progress.same_channel(&other.process.progress)
@@ -915,6 +967,9 @@ impl Handle {
         if self.kind == Kind::OpenClaw {
             return openclaw::refresh(self).await;
         }
+        if self.kind == Kind::Hermes {
+            return hermes::refresh(self).await;
+        }
         if self.kind == Kind::Fx {
             return fx::prepare_turn(self).await;
         }
@@ -939,9 +994,11 @@ impl Handle {
             Kind::Codex => codex::send(self, request, input).await.map(|()| Vec::new()),
             Kind::Pi => pi::send(self, request, input).await.map(|()| Vec::new()),
             Kind::Claude => claude::send(self, request, input).await,
+            Kind::Hermes => hermes::send(self, request, input)
+                .await
+                .map(|()| Vec::new()),
             Kind::Cursor
             | Kind::OpenCode
-            | Kind::Hermes
             | Kind::Devin
             | Kind::Droid
             | Kind::Kimi
@@ -982,6 +1039,7 @@ impl Handle {
             Kind::Codex => codex::compact(self).await,
             Kind::Pi => pi::compact(self).await,
             Kind::Claude => claude::compact(self).await,
+            Kind::Antigravity => cursor::compact(self).await,
             Kind::Cursor
             | Kind::Fx
             | Kind::OpenCode
@@ -989,7 +1047,6 @@ impl Handle {
             | Kind::Devin
             | Kind::Droid
             | Kind::Kimi
-            | Kind::Antigravity
             | Kind::OpenClaw
             | Kind::AgentZero => Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
@@ -1034,26 +1091,56 @@ impl Handle {
         config: &Config,
         input: &Value,
     ) -> io::Result<Option<(Self, mpsc::Receiver<Event>)>> {
-        if self.kind != Kind::Claude {
+        if self.kind == Kind::Claude {
+            let (saved, parent) = match input["before"].as_str() {
+                Some(before) => claude::fork_source(self, before)?,
+                None if input["fork"] == true => claude::fork_tip(self)?,
+                None => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        "Claude requires a user-message checkpoint",
+                    ));
+                }
+            };
+            return Self::spawn_inner(
+                config,
+                self.kind,
+                Some(saved),
+                (self.command_guard_enabled, self.strip_ai_co_authors),
+                (self.system_prompt.clone(), self.room_env.clone()),
+                Some(&parent),
+                false,
+            )
+            .map(|(handle, events)| Some((handle.with_reasoning(self.reasoning.clone()), events)));
+        }
+        if !self.kind.is_acp() {
             return Ok(None);
         }
-        let (saved, parent) = match input["before"].as_str() {
-            Some(before) => claude::fork_source(self, before)?,
-            None if input["fork"] == true => claude::fork_tip(self)?,
-            None => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "Claude requires a user-message checkpoint",
-                ));
-            }
-        };
+        if input["fork"] == true {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "ACP native fork is not supported",
+            ));
+        }
+        if input["before"]
+            .as_str()
+            .filter(|id| !id.is_empty())
+            .is_none()
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "ACP rewind requires a message checkpoint",
+            ));
+        }
+        let mut next = config.clone();
+        next.harnesses.insert(self.kind, self.profile.clone());
         Self::spawn_inner(
-            config,
+            &next,
             self.kind,
-            Some(saved),
+            None,
             (self.command_guard_enabled, self.strip_ai_co_authors),
             (self.system_prompt.clone(), self.room_env.clone()),
-            Some(&parent),
+            None,
             false,
         )
         .map(|(handle, events)| Some((handle.with_reasoning(self.reasoning.clone()), events)))
@@ -1061,6 +1148,13 @@ impl Handle {
     pub fn native_location(&self) -> io::Result<PathBuf> {
         match self.kind {
             Kind::Claude => claude::transcript(&self.profile, &self.native()?),
+            kind if kind.is_acp() => self
+                .process
+                .progress
+                .borrow()
+                .native_path
+                .clone()
+                .ok_or_else(|| io::Error::other("ACP session path not yet recorded")),
             _ => Err(io::Error::other(
                 "native location is delivered by the adapter",
             )),
@@ -1451,10 +1545,16 @@ fn plan_credits(harness: &str, resets: Option<u64>) -> Event {
     }
 }
 
+/// Claude Code's login file paths (API key, then token).
+pub(crate) fn claude_login_paths(config: &Config) -> [PathBuf; 2] {
+    [claude::key_path(config), claude::token_path(config)]
+}
+
 /// Claude Code's login files (API key, then token), so a credits hold can tell its login changed (ADR 0292).
 pub(crate) fn claude_login(config: &Config) -> Vec<u8> {
-    let mut bytes = std::fs::read(claude::key_path(config)).unwrap_or_default();
-    bytes.extend(std::fs::read(claude::token_path(config)).unwrap_or_default());
+    let [key, token] = claude_login_paths(config);
+    let mut bytes = std::fs::read(key).unwrap_or_default();
+    bytes.extend(std::fs::read(token).unwrap_or_default());
     bytes
 }
 

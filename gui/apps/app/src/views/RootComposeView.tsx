@@ -154,6 +154,11 @@ import {
 } from "@/components/right-panel/store/use-panel-tabs";
 import { isSecondaryFileTab } from "@/components/right-panel/store/tab-ops";
 import { buildSecondaryPanelTabs } from "@/components/right-panel/shell/buildSecondaryPanelTabs";
+import { useAtom } from "jotai";
+import { appSlashRow } from "@/components/promptbox/app-slash-commands";
+import { NEW_THREAD_CARD, NewThreadCards, threadCardAtom } from "@/components/thread/ThreadCards";
+import { createThreadInfoFixedPanelTab } from "@/components/right-panel/store/tab-model";
+import type { SecondaryPanelFixedTab } from "@/components/right-panel/shell/panel-chrome";
 import {
   DEFAULT_TERMINAL_COLS,
   DEFAULT_TERMINAL_ROWS,
@@ -178,10 +183,6 @@ import {
 } from "@/components/commands/AppCommandProvider";
 import { useOptionalPaneContext } from "./thread-detail/PaneContext";
 import { useNewThreadPinCommand } from "./thread-detail/ThreadPinCommandHandler";
-import {
-  PluginDetailPanelContext,
-  usePluginDetailPanelState,
-} from "@/components/plugin/plugin-detail-navigation";
 import { RootComposePanelCommandHandlers } from "./RootComposePanelCommandHandlers";
 import {
   ROOT_COMPOSE_FIXED_PANEL_STATE_ID,
@@ -580,6 +581,7 @@ export function RootComposeView() {
               ...(rootComposeSectionId && !pinNewThread
                 ? { sectionId: rootComposeSectionId }
                 : {}),
+              ...(pinNewThread ? { pinned: true } : {}),
             }
           : buildForkThreadRequest({
               ...forkSeed,
@@ -620,7 +622,7 @@ export function RootComposeView() {
                 ...(sendAt === undefined ? {} : { sendAt }),
               },
         );
-        pinIfRequested(thread.id, pinNewThread);
+        await pinIfRequested(thread.id, pinNewThread, thread.pinnedAt !== null);
         setLastCreatedThreadId(thread.id);
         setForkSeed(null);
         setRootComposeSectionId(null);
@@ -750,10 +752,6 @@ function RootComposeSurface({
 }: RootComposeSurfaceProps) {
   const paneContext = useOptionalPaneContext();
   const isFocusedPane = paneContext?.isFocused ?? true;
-  const pluginDetails = usePluginDetailPanelState(
-    ROOT_COMPOSE_FIXED_PANEL_STATE_ID,
-    isFocusedPane,
-  );
   const location = useLocation();
   const navigate = useNavigate();
   const isPointerCoarse = usePointerCoarse();
@@ -1031,11 +1029,9 @@ function RootComposeSurface({
       isCompactViewport,
       threadId: ROOT_COMPOSE_FIXED_PANEL_STATE_ID,
     });
-  const isWorkspacePanelOpen = isCompactViewport
+  const isSecondaryPanelOpen = isCompactViewport
     ? secondaryPanelDrawerVisibility.isDrawerVisible
     : isPersistedSecondaryPanelOpen;
-  const isSecondaryPanelOpen =
-    isWorkspacePanelOpen || pluginDetails.activePluginId !== null;
   const touchFixedPanelTabsState = useTouchFixedPanelTabsState(
     ROOT_COMPOSE_FIXED_PANEL_STATE_ID,
     null,
@@ -1261,7 +1257,7 @@ function RootComposeSurface({
     openTab({ kind: "new-tab" });
   }, [closeRootSecondaryPanel, isPersistedSecondaryPanelOpen, openTab]);
   const {
-    closePanel: closeWorkspacePanel,
+    closePanel: closeSecondaryPanel,
     openCompactDrawer,
     openHostFile,
     openStorageFile,
@@ -1280,11 +1276,6 @@ function RootComposeSurface({
     openPersistedWorkspaceFile,
     togglePersistedPanel: toggleRootPersistedSecondaryPanel,
   });
-  const dismissPluginDetails = pluginDetails.dismiss;
-  const closeSecondaryPanel = useCallback(() => {
-    dismissPluginDetails();
-    closeWorkspacePanel();
-  }, [dismissPluginDetails, closeWorkspacePanel]);
   const handleOpenLiveFilePreview = useCallback(
     (intent: AppFilePreviewIntent): boolean => {
       const normalized = normalizeExperimentalFileOpenOptions(intent);
@@ -1633,10 +1624,6 @@ function RootComposeSurface({
     ],
   );
   const handleCloseWindowRequest = useCallback(() => {
-    if (pluginDetails.activePluginId !== null) {
-      pluginDetails.close(pluginDetails.activePluginId);
-      return true;
-    }
     if (!isSecondaryPanelOpen) {
       return false;
     }
@@ -1659,7 +1646,6 @@ function RootComposeSurface({
     closeTab,
     handleCloseTerminalTab,
     isSecondaryPanelOpen,
-    pluginDetails,
   ]);
   const [openLinksInAppBrowser] = useOpenLinksInAppBrowserPreference();
   const desktopBrowserAvailable = isDesktopBrowserAvailable();
@@ -1701,6 +1687,7 @@ function RootComposeSurface({
         onAutoFocusNewTabHandled={handleNewTabAutoFocusHandled}
         onAutoFocusTerminalHandled={handleTerminalAutoFocusHandled}
         onOpenBrowser={openBrowserTabAndReveal}
+        onOpenFileTab={openTab}
         onOpenPanelLink={handleOpenPanelLink}
         onSelectFileSearchResult={handleSelectFileSearchResult}
         onSelectionAddToChat={handleRootPanelSelectionAddToChat}
@@ -1733,6 +1720,7 @@ function RootComposeSurface({
       isProjectless,
       isSecondaryPanelOpen,
       openBrowserTabAndReveal,
+      openTab,
       projectId,
       primaryHostId,
       projectSources,
@@ -1769,15 +1757,49 @@ function RootComposeSurface({
       terminalsById,
     ],
   );
+  // /status and /usage open the Status card in this view's right panel, with what is known before the thread exists.
+  const [threadCard, setThreadCard] = useAtom(threadCardAtom);
+  const newThreadCardOpen = threadCard?.threadId === NEW_THREAD_CARD;
+  const statusRows = useMemo(() => {
+    const open = () => {
+      setThreadCard({ threadId: NEW_THREAD_CARD, kind: "status" });
+      setRootSecondaryPanel("thread-info");
+    };
+    return [appSlashRow("usage", open), appSlashRow("status", open, { alias: true })];
+  }, [setRootSecondaryPanel, setThreadCard]);
+  // The panel has no Info tab of its own; the card brings one while it is open, and closing the card closes the panel.
+  const statusFixedTabs = useMemo<readonly SecondaryPanelFixedTab[]>(
+    () =>
+      newThreadCardOpen
+        ? [{
+            ariaLabel: "Show status",
+            label: "Status",
+            leadingVisual: <Icon name="Info" />,
+            onSelect: () => setRootSecondaryPanel("thread-info"),
+            tab: createThreadInfoFixedPanelTab(),
+            title: "Status",
+          }]
+        : [],
+    [newThreadCardOpen, setRootSecondaryPanel],
+  );
+  const handleCloseSecondaryPanel = useCallback(() => {
+    setThreadCard((current) => (current?.threadId === NEW_THREAD_CARD ? null : current));
+    closeSecondaryPanel();
+  }, [closeSecondaryPanel, setThreadCard]);
   const rootPanelMetadataContent = useMemo(
-    () => (
-      <div className="flex min-h-0 flex-1 flex-col overflow-hidden px-4 pt-1">
-        <EmptyStatePanel className="rounded-lg">
-          No thread details available.
-        </EmptyStatePanel>
-      </div>
-    ),
-    [],
+    () =>
+      newThreadCardOpen ? (
+        <div className="flex min-h-0 flex-1 flex-col overflow-y-auto pt-1">
+          <NewThreadCards onClose={() => { setThreadCard(null); setRootSecondaryPanel(null); }} />
+        </div>
+      ) : (
+        <div className="flex min-h-0 flex-1 flex-col overflow-hidden px-4 pt-1">
+          <EmptyStatePanel className="rounded-lg">
+            No thread details available.
+          </EmptyStatePanel>
+        </div>
+      ),
+    [newThreadCardOpen, setRootSecondaryPanel, setThreadCard],
   );
   const handleOpenFilePreview = useCallback(
     (relativePath: string) => {
@@ -1934,6 +1956,7 @@ function RootComposeSurface({
 
   const promptBox = renderPromptBox({
     id: "root-compose-prompt",
+    appCommands: statusRows,
     autoFocus: !isProviderCliVersionBlocked,
     allowSoftKeyboardAutoFocus: isCompactViewport,
     banner: promptBanner ?? <DesktopUpdateCard attached={false} />,
@@ -1960,7 +1983,7 @@ function RootComposeSurface({
   });
 
   return (
-    <PluginDetailPanelContext.Provider value={pluginDetails}>
+    <>
       <RootComposePanelCommandHandlers
         isFocused={isFocusedPane}
         onClose={handleCloseWindowRequest}
@@ -2007,10 +2030,10 @@ function RootComposeSurface({
                 splitPanelStateId: ROOT_COMPOSE_FIXED_PANEL_STATE_ID,
                 renderBrowserDeck,
                 isOpen: isSecondaryPanelOpen,
-                fixedTabs: [],
+                fixedTabs: statusFixedTabs,
                 showConversationCollapseControl: false,
-                onClose: closeSecondaryPanel,
-                onCollapse: closeSecondaryPanel,
+                onClose: handleCloseSecondaryPanel,
+                onCollapse: handleCloseSecondaryPanel,
                 onTabReorder: reorderTab,
                 onOpenNewTab: handleOpenNewTab,
                 onOpenFilePreview: handleOpenFilePreview,
@@ -2033,6 +2056,6 @@ function RootComposeSurface({
           </AppNavigationHostProvider>
         </UrlOpenRoutingProvider>
       </PluginComposerHostProvider>
-    </PluginDetailPanelContext.Provider>
+    </>
   );
 }

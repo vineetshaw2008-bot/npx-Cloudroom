@@ -99,7 +99,7 @@ calls it for each matching session and turn with the thread, project, and host
 ids, and with only the host id for helper inference (thread naming, purposes), validates at most 32 environment entries, resolves registration conflicts
 in plugin load order, and sends the winning values to the host. A value may be
 a literal string or a server-relative path that the host expands against its
-authenticated `BB_SERVER_URL`. Contributions override the shell environment and
+authenticated `ROOM_SERVER_URL`. Contributions override the shell environment and
 their values are reported as-is in provider environment events. The resolver
 receives `ExperimentalPluginProviderEnvContext` and returns
 `ExperimentalPluginProviderEnvEntry` values.
@@ -553,7 +553,8 @@ removal. The six policy defaults are 5 minutes/60 seconds/30 seconds/3/
 per-thread/null; nullable retirement and create timeout disable those policies.
 EnvironmentStatus remains provisioning/ready/error/destroyed;
 retiring and teardown are lifecycle phases, not restored statuses. A ready
-worktree whose folder was removed after archiving reports the parked phase.
+worktree whose folder was removed after archiving reports the parked phase,
+restoring while it is rebuilt, and restoreError when that rebuild failed.
 Audit availability message ownership, create-time error presentation, the
 interaction between the `requires` floor and provider decisions, and whether
 the current decision timeout is appropriate before stabilizing it.
@@ -905,6 +906,25 @@ third-party agent's layouts; decide whether the contract should accept a
 relative path the daemon resolves (so a plugin need not know the host home)
 and whether the 256-root cap per side is right.
 
+## `experimental_nativeCommandsHostContract` (`@cloudroom/plugin-sdk/host`)
+
+**What it does.** Two host RPCs a provider plugin serves so the "/" menu can
+list the harness's own commands and `/mcp` can show live MCP status
+(docs/scopes/skills.md, "Harness commands in the "/" menu").
+`listNativeCommands({ providerId, cwd })` returns `{ commands: [{ name,
+description, argumentHint }] }` as the harness reports them (Claude's
+`initialize`, Pi's `get_commands`); core drops the names Cloudroom owns or
+hides, keeps one answer a minute per project, provider and host, and never
+fails the listing on an error. `listMcpServers` returns `{ servers: [{ name,
+status, toolCount, error }] | null }`, `null` when the harness reports none.
+Server configs never cross: they can hold keys.
+
+**Audit before stabilizing.** Decide whether a plugin should declare these
+(like `experimental_resolvesNativeRoots`) instead of core calling and caching
+a refusal; whether the command list should carry the harness's own
+terminal-only flag; and whether MCP status belongs to a thread's live session
+rather than a fresh probe.
+
 ## `experimental_filterResolvedNativeRoots` (`@get-bb/plugin-sdk/host`)
 
 **What it does.** Checks a `resolveNativeRoots` answer root by root against
@@ -1018,7 +1038,7 @@ the server, so no client older than this field is served.
 **Kept experimental (2026-08-22).** a sunset member: its only consumer is the ACP plugin's reader of the deprecated `customAcpAgents` array, and it is deleted with that window (`LEGACY_CUSTOM_AGENTS_REMOVED_IN`). A bare data-directory path does not stabilize.
 
 **What it does.** The server's data directory — the one holding `config.json`,
-`bb.db` and `plugins/<id>/`. Added because a plugin cannot compute it: a dev
+`cloudroom.db` and `plugins/<id>/`. Added because a plugin cannot compute it: a dev
 server derives its data dir from its repo root and instance id
 (`~/.bb-dev/<instance>`), so the ACP plugin's own `~/.bb` fallback made a dev
 server read the production `config.json` while the server read another one.
@@ -1048,11 +1068,11 @@ origin.
 ## `bb.server.experimental_appUrl`
 
 **What it does.** This value gives plugins the operator-configured public app
-URL from `BB_APP_URL`. It is `null` when the operator did not configure that
+URL from `ROOM_APP_URL`. It is `null` when the operator did not configure that
 value. Plugins can read it before the server starts to listen.
 
-**Audit before stabilizing.** Decide whether `BB_EXTERNAL_URL` or the bb
-connect URL should supply this value when `BB_APP_URL` is empty. Confirm that
+**Audit before stabilizing.** Decide whether `ROOM_EXTERNAL_URL` or the bb
+connect URL should supply this value when `ROOM_APP_URL` is empty. Confirm that
 one public URL has clear behavior when a server has several access paths.
 
 ## `bb.server.experimental_claudeSetupToken`
@@ -1071,7 +1091,7 @@ into one server-side runner, then delete this member instead of stabilizing it.
 **Kept experimental (2026-08-22).** the recording entry shape is now consumed by the public testing kit, so it is a de-facto fixture format that must be frozen together with `experimental_readBridgeRecording` / `replayRecording`; the `{ threadId | null }` scope is untested against a multiplexing bridge.
 
 **What it does.** `experimental_recordProviderChildIo` tees a provider
-child's stdio into the bridge record mode (`BB_PROVIDER_BRIDGE_RECORD_DIR`),
+child's stdio into the bridge record mode (`ROOM_PROVIDER_BRIDGE_RECORD_DIR`),
 scoped to the bb thread the child serves. It is a no-op when record mode is
 off, so a bridge calls it unconditionally after `spawn()`.
 `experimental_isProviderBridgeRecording` reports whether record mode is on,
@@ -1161,8 +1181,8 @@ dist-tag and `doctor` parsing) beside them.
 2. **`compareVersions` uses `semver` precedence.** Numeric prerelease
    identifiers compare numerically, text identifiers use ASCII order, and
    build metadata does not affect precedence. Invalid inputs throw
-   `TypeError`. The comparison subpath is bundled into the SDK and plugins;
-   no consumer dependency is required. Confirm the throwing contract before
+   `TypeError`. Our semver port (`@cloudroom/domain/semver`) is bundled into
+   the SDK and plugins; no consumer dependency is required. Confirm the throwing contract before
    stabilization.
 3. **The npm helpers assume a global install.** `probeNpmGlobalPackage` and
    `npmGlobalInstallSource` model one layout (npm's global prefix); pnpm,
@@ -1186,6 +1206,19 @@ fixed names plus a scan of each plugin's `secrets/`, account profiles, and
 preview folders when it is called. A new kind of credential file must be added
 there. It names files, not the whole folder, because worktrees and attachments
 live in it too.
+
+## Process limit counters (`experimental_readProcessLimitCounters`, `experimental_describeProcessLimitHits`) (`@get-bb/plugin-sdk/provider-bridge`)
+
+**What it does.** Reads the bridge's Linux cgroup v2 `pids.events` and
+`memory.events` counters. The Claude and Codex bridges read them when their
+CLI starts. When it dies by a signal, the error says whether the process limit
+or the OOM killer stopped processes since (#2432). Empty off Linux, on cgroup
+v1, or when unreadable.
+
+**Audit before stabilizing.** It reads this process's cgroup files and its
+parents' `pids.events.local`, synchronously. It relies on what the kernel
+counts in each file (`pids.events` changed in Linux 6.13), so recheck that on
+new kernels.
 
 ## Presentation builders (`experimental_presentationTitle`, `experimental_presentationDetail`, `experimental_withTitle`, `experimental_presentationFileName`, `experimental_COMPACTION_PRESENTATION`, `experimental_REASONING_PRESENTATION`, `experimental_fileReadPresentation`, `experimental_searchPresentation`, `experimental_webSearchPresentation`, `experimental_webFetchPresentation`, `experimental_planStepsPresentation`, `experimental_toolPresentation`) (`@get-bb/plugin-sdk/provider-bridge`)
 
@@ -2371,7 +2404,7 @@ structured value out; `reasoningEffort` is `none`, `low`, `medium`, or `high`, w
 service during the factory and lands it when the load commits; the host entry
 implements `experimental_aiServicesHostContract` (`ai.inference.complete`,
 `ai.voice.transcribe`), both carrying `serviceId`. Core routes the user's
-`BB_INFERENCE` / `BB_TRANSCRIPTION` (`<serviceId>/<model>`) to the plugin
+`ROOM_INFERENCE` / `ROOM_TRANSCRIPTION` (`<serviceId>/<model>`) to the plugin
 through the generic host RPC call on the primary host; failures ride the result
 (`{ ok: false, code }`) so core's retry/fallback policy stays generic. Ids the
 server serves itself (`openai` transcription, the builtin inference providers)
@@ -2382,10 +2415,14 @@ call. The
 codex plugin is the first registrant (its ChatGPT client moved out of the
 daemon); `GET /system/config` and `bb settings ai-services` list the registered
 options.
+`bb.experimental_aiServices.complete({ prompt, outputSchema, model?, reasoningEffort?, timeoutMs? })`
+(added 2026-11-28, #2803) lets a plugin run the same no-folder helper inference
+for text-only jobs instead of a hidden thread: no tools, hooks, MCP servers,
+project instructions, or saved transcript. `model` defaults to `BB_INFERENCE`.
 
 **Audit before stabilizing.**
 
-1. **Chooser.** Confirm `BB_INFERENCE` / `BB_TRANSCRIPTION` strings stay the
+1. **Chooser.** Confirm `ROOM_INFERENCE` / `ROOM_TRANSCRIPTION` strings stay the
    setting, or move to a structured core setting whose options are the
    registered services (a picker needs per-service model lists, which the
    contract does not carry yet).
@@ -2544,8 +2581,11 @@ is temporarily unavailable renders BB's renderer without erasing the pin.
 the actions that mutate it. The read hook wraps the host's own
 `useSidebarNavigation` query — the same cache and realtime subscriptions the
 built-in sidebar uses — so a plugin list costs no extra request and updates on
-exactly the same events. The action hook routes to the host's own mutations, so
-optimistic updates, toasts, and cache invalidation are identical.
+exactly the same events. It also observes the hosts query for host names, so a
+mount after that cache went stale reads hosts again; a plugin that needs only
+IDs uses `experimental_useSidebarThreadIds`, a cache-only read (#1136). The
+action hook routes to the host's own mutations, so optimistic updates, toasts,
+and cache invalidation are identical.
 
 `PluginSidebarThread` is a deliberate copy of the fields a sidebar needs, not a
 re-export of the internal `ThreadListEntry`. `indicator` is
@@ -2868,7 +2908,7 @@ Machines attach these optional headers to enrollment, HTTP, WebSocket and runtim
 requests. A direct grant omits headers; access providers own credential redemption.
 Core chooses the configured access provider and retains it for the machine. Core persists only
 provider id and grant id per host; credentials travel in bootstrap delivery.
-Direct access reads machineServerUrl with BB_EXTERNAL_URL fallback.
+Direct access reads machineServerUrl with ROOM_EXTERNAL_URL fallback.
 defaultMachineAccess selects a provider; otherwise core uses the first registered
 provider, or direct when none are registered. Access covers account-pool and other
 runtime requests after enrolment. Connect redeems Cloud codes server-side and persists connectMachineId with the
@@ -2914,6 +2954,10 @@ allocations using vendor tags, names or metadata; the callback must never alloca
 Return removed only after cleanup is settled (including no submitted allocation), or
 failed while the allocation is unresolved. Core persists the core cleanup retry deadline
 across sweeps and restarts, including subsequent access release failures.
+Core clears the checkpoint once remove succeeds, so a retry after a later failed
+stage (such as access release) calls this callback instead of removing twice.
+A removal whose provider is disabled shows a failed cleanup naming that provider;
+Forget refuses until it is back, since forgetting still removes provider compute.
 Stabilization requires crash/abort coverage before submission, after submission but
 before checkpoint, eventual vendor discovery, and access-release retry coverage for
 each shipped provider.
@@ -3055,8 +3099,8 @@ default. Explicit branch inputs still pass to the concrete provider.
 ## Experimental host SDK machine operations
 
 New host methods are experimental_create, experimental_getEnrollmentCommand,
-experimental_listProviders, experimental_suspend, experimental_resume and
-experimental_retryCleanup. There are no unprefixed aliases. Creation returns a
+experimental_listProviders, experimental_suspend, experimental_resume,
+experimental_retryCleanup and experimental_forget. There are no unprefixed aliases. Creation returns a
 reserved host immediately when `wait: false`; otherwise it polls that host until
 active. The enrollment-command method exists for the manual setup UI and CLI and
 returns a credential only while that host is creating.
@@ -3174,3 +3218,15 @@ First consumer: the Computer Use plugin (`computer_use_*` events).
 Stabilization requires deciding whether third-party plugins may ever send events,
 and whether a per-plugin event schema should be declared in the manifest.
 
+## `BbNavigate.experimental_openAddProject`
+
+`experimental_openAddProject()` opens the app's Add project flow, the same one
+as the sidebar's New project. It returns false when no machine can add a
+project. The frontend harness records the call and returns false.
+
+First consumer: the Loops plugin's Templates picker when the account has no
+project besides Personal (#997).
+
+Stabilization requires deciding whether plugins should learn the new project's
+id, and whether the flow should leave the plugin page for the new project's
+compose screen as it does today.

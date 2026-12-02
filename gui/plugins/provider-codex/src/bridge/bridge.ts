@@ -6,10 +6,13 @@ import { open } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
-import { prepareCodexGuard } from "@get-bb/plugin-sdk/internal/command-guard";
+import { prepareCodexGuard } from "@cloudroom/plugin-sdk/internal/command-guard";
 import {
   isRecord,
   isStandaloneBuiltinCompactCommand,
+  removeCommandMentionsFromPromptInput,
+  backgroundTaskItemStatus,
+  LOCAL_BASH_TASK_TYPE,
   approvalInteractionOutcomeSchema,
   type DynamicTool,
   type PromptInput,
@@ -57,8 +60,10 @@ import {
   experimental_findCliExecutable as findCliExecutable,
   experimental_compareVersions as compareVersions,
   experimental_versionFrom as versionFrom,
+  experimental_describeProcessLimitHits as describeProcessLimitHits,
+  experimental_readProcessLimitCounters as readProcessLimitCounters,
   type ProviderRecoveryHint,
-} from "@get-bb/plugin-sdk/provider-bridge";
+} from "@cloudroom/plugin-sdk/provider-bridge";
 import { z } from "zod";
 import {
   CODEX_MACOS_PERMISSION_EXTENSION_KIND,
@@ -72,7 +77,11 @@ import {
 } from "../interactive-requests.js";
 import { codexMcpStartupReason } from "../delta-translation.js";
 import { parseModelsResponse } from "../models.js";
-import { macOsPermissionPresentation } from "../presentation.js";
+import {
+  BACKGROUND_COMMAND_LABEL,
+  BACKGROUND_COMMAND_PRESENTATION,
+  macOsPermissionPresentation,
+} from "../presentation.js";
 import {
   codexManagedPolicyError,
   keepShellEnvironmentSetKeys,
@@ -80,6 +89,7 @@ import {
   resolveCodexInstructionOverrides,
   toCodexDynamicTools,
   toCodexPermissionSettings,
+  toCodexReasoningEffort,
   toCodexServiceTier,
   usesPrivateDataDenyProfile,
   toCodexThreadPermissionSettings,
@@ -89,18 +99,23 @@ import {
   type CodexSessionOptions,
 } from "../session-params.js";
 import type { ThreadResumeParams } from "../generated/codex-app-server/schema/v2/ThreadResumeParams.js";
+import type { CollaborationMode } from "../generated/codex-app-server/schema/CollaborationMode.js";
 import {
   createCodexEventTranslator,
   type CodexEventTranslator,
 } from "../translator.js";
 import {
   createCodexAppServerConnection,
+  killAllCodexAppServers,
   CodexAppServerExitedError,
   type CodexAppServerConnection,
   type CodexAppServerExitInfo,
   type CodexAppServerRequestResponder,
 } from "./app-server-connection.js";
-import { codexLinuxSandboxError } from "./linux-sandbox.js";
+import {
+  codexLinuxSandboxError,
+  codexLinuxThreadStartError,
+} from "./linux-sandbox.js";
 import {
   codexBrokenInstallHint,
   getCodexProviderHealth,
@@ -290,8 +305,8 @@ function sendRuntimeRequest(
   return responsePromise;
 }
 
-const CODEX_APP_SERVER_COMMAND_ENV = "BB_CODEX_BRIDGE_APP_SERVER_COMMAND";
-const CODEX_APP_SERVER_ARGS_ENV = "BB_CODEX_BRIDGE_APP_SERVER_ARGS";
+const CODEX_APP_SERVER_COMMAND_ENV = "ROOM_CODEX_BRIDGE_APP_SERVER_COMMAND";
+const CODEX_APP_SERVER_ARGS_ENV = "ROOM_CODEX_BRIDGE_APP_SERVER_ARGS";
 const CLOUDROOM_CODEX_ACCESS_TOKEN_ENV = "CLOUDROOM_CODEX_ACCESS_TOKEN";
 const CLOUDROOM_CODEX_ACCOUNT_ID_ENV = "CLOUDROOM_CODEX_ACCOUNT_ID";
 const CLOUDROOM_CODEX_PLAN_TYPE_ENV = "CLOUDROOM_CODEX_PLAN_TYPE";
@@ -336,7 +351,12 @@ const MCP_RELOAD_INTERVAL_MS = 60_000;
 // restarts only failed or changed ones (openai/codex #35204, #35213). On
 // 0.146.x the next turn still waits a hung server's full startup timeout.
 const CODEX_MCP_RELOAD_MINIMUM_VERSION = "0.147.0";
+// From 0.136.0, the oldest Codex Cloudroom starts, turn/start takes a
+// collaborationMode and fills a null developer_instructions with Codex's own
+// Plan or Default prompt (#3077).
+const CODEX_PLAN_MODE_MINIMUM_VERSION = "0.136.0";
 const INTERRUPT_SETTLEMENT_TIMEOUT_MS = 5_000;
+const NON_STEERABLE_SETTLEMENT_TIMEOUT_MS = 115_000;
 const CODEX_ARCHIVED_SESSION_ERROR_PATTERN =
   /\b(?:session|thread)\s+(\S+)\s+is archived\b/i;
 const CODEX_ALREADY_ARCHIVED_ERROR_PATTERN =
@@ -345,6 +365,8 @@ const CODEX_NOT_ARCHIVED_ERROR_PATTERN =
   /\bno archived rollout found for thread id\b/i;
 const CODEX_EMPTY_ROLLOUT_RENAME_ERROR_PATTERN = /\brollout at .+ is empty\b/i;
 const CODEX_NO_ACTIVE_TURN_ERROR_PATTERN = /\bno active turn to steer\b/i;
+const CODEX_NON_STEERABLE_TURN_ERROR_PATTERN =
+  /\bcannot steer a (?:compact|review) turn\b|activeTurnNotSteerable/i;
 const CODEX_RENAME_RETRY_DELAYS_MS = [50, 200] as const;
 // Codex lets one app-server write a thread. Another holder (often another
 // Codex app on the same ~/.codex) may let go soon, so retry for ~10 s.
@@ -493,6 +515,20 @@ interface CodexSessionConstruction {
   dynamicTools: DynamicTool[] | undefined;
 }
 
+/** Codex's collaboration mode for a thread, and whether it runs Plan mode (#3077). */
+interface CodexCollaborationState {
+  planSupported: boolean;
+  /** The mode Codex reported or a turn set; null when unknown, like a resume on older Codex. */
+  mode: string | null;
+  /** The model and effort Codex reported, for a mode's settings. */
+  model: string | null;
+  effort: string | null;
+}
+
+function unknownCollaboration(): CodexCollaborationState {
+  return { planSupported: false, mode: null, model: null, effort: null };
+}
+
 interface CodexBridgeSession {
   bbThreadId: string;
   codexThreadId: string | null;
@@ -507,10 +543,13 @@ interface CodexBridgeSession {
   identityAnnounced: boolean;
   pendingPreIdentityDeltas: ThreadDelta[];
   rebuildBeforeNextTurnReason: string | null;
+  collaboration: CodexCollaborationState;
   /** Failed MCP servers and the reason last shown for each (#1045). */
   mcpFailures: Map<string, string>;
   /** Codex reported a failed MCP server since the last reload. */
   mcpRetryPending: boolean;
+  /** A `/review` running: the turn ID Codex announced for it, once it has. */
+  review?: { announcedTurnId: string | null } | null;
   /** Infinity when this Codex's reload would reset healthy MCP servers. */
   nextMcpReloadAt: number;
   closing: boolean;
@@ -518,10 +557,19 @@ interface CodexBridgeSession {
   releasePromise: Promise<void> | null;
   /** Aborted when a Stop or Archive waits for this thread or it is released. */
   stopRequested: AbortController;
+  /** Running exec commands by Codex item ID; `shown` once their turn ended. */
+  runningExecs: Map<
+    string,
+    {
+      turnId: string | undefined;
+      /** Started with a processId: not waiting for approval. */
+      spawned: boolean;
+      shown: boolean;
+    }
+  >;
 }
 
 const sessionsByRoomThreadId = new Map<string, CodexBridgeSession>();
-const maintenanceConnections = new Set<CodexAppServerConnection>();
 let sessionSerialCounter = 0;
 let configuredSkillExtraRoots: string[] | null = null;
 let bridgeTempDir: string | null = null;
@@ -558,6 +606,11 @@ function releaseSession(session: CodexBridgeSession): Promise<void> {
   }
   session.closing = true;
   session.stopRequested.abort();
+  endShownExecs(
+    session,
+    "stopped",
+    "Cloudroom ended this Codex session, which stopped the command.",
+  );
   if (sessionsByRoomThreadId.get(session.bbThreadId) === session) {
     sessionsByRoomThreadId.delete(session.bbThreadId);
   }
@@ -613,12 +666,16 @@ function constructionSignature(
   sessionOptions: CodexSessionOptions,
 ): string {
   const permissionSettings = toCodexThreadPermissionSettings(sessionOptions);
-  const accountToken = sessionOptions.envVars?.[CLOUDROOM_CODEX_ACCESS_TOKEN_ENV];
+  const hash = (value: string | undefined) =>
+    value === undefined
+      ? null
+      : createHash("sha256").update(value).digest("hex");
   return JSON.stringify({
-    account:
-      accountToken === undefined
-        ? null
-        : createHash("sha256").update(accountToken).digest("hex"),
+    account: hash(sessionOptions.envVars?.[CLOUDROOM_CODEX_ACCESS_TOKEN_ENV]),
+    // Codex sets agent shells' env only at session start, but enrolled hosts get the account's DeepAPI key with
+    // each turn, so the key arriving, changing, or going (the switch) rebuilds the session (#3119).
+    deepapi: hash(sessionOptions.envVars?.DEEPAPI_API_KEY),
+    deepapiBaseUrl: sessionOptions.envVars?.DEEPAPI_API_BASE_URL ?? null,
     cwd,
     reasoningLevel: sessionOptions.reasoningLevel ?? null,
     memoryEnabled: sessionOptions.memoryEnabled ?? null,
@@ -712,6 +769,210 @@ function toProviderRuntimeEvent(
   } as ProviderRuntimeEvent;
 }
 
+// Codex keeps an exec_command process running after its turn ends and sends
+// item/completed when it exits, even between turns. Shown as a background
+// command, it keeps idle cleanup from ending its app-server, and its exit or
+// loss is recorded instead of a later "Unknown process id" (#1774).
+const codexExecEventSchema = z
+  .object({
+    threadId: z.string().optional(),
+    turnId: z.string().optional(),
+    turn: z
+      .object({ id: z.string().min(1), status: z.string().optional() })
+      .passthrough()
+      .optional(),
+    item: z
+      .object({
+        type: z.literal("commandExecution"),
+        id: z.string().min(1),
+        processId: z.string().nullish(),
+        exitCode: z.number().nullish(),
+      })
+      .passthrough()
+      .optional(),
+  })
+  .passthrough();
+
+function backgroundExecDelta(
+  itemId: string,
+  taskStatus: "running" | "completed" | "failed" | "stopped",
+  end: { providerTurnId: string } | { summary?: string; error?: string },
+): ThreadDelta {
+  const key = { providerItemId: `${itemId}:background` };
+  const item = {
+    type: "backgroundTask" as const,
+    familyId: itemId,
+    taskType: LOCAL_BASH_TASK_TYPE,
+    description: BACKGROUND_COMMAND_LABEL,
+    status: backgroundTaskItemStatus(taskStatus),
+    taskStatus,
+    skipTranscript: false,
+  };
+  const presentation = BACKGROUND_COMMAND_PRESENTATION;
+  return "providerTurnId" in end
+    ? { kind: "item.open", key, item, presentation, ...end }
+    : {
+        kind: "item.close",
+        key,
+        status: item.status,
+        item: { ...item, ...end },
+        presentation,
+      };
+}
+
+function trackCodexExecs(
+  session: CodexBridgeSession,
+  method: string,
+  params: unknown,
+): ThreadDelta[] {
+  if (!["turn/completed", "item/started", "item/completed"].includes(method)) {
+    return [];
+  }
+  const parsed = codexExecEventSchema.safeParse(params);
+  // Subagents share this app-server; only this thread's turns show its commands.
+  if (!parsed.success || parsed.data.threadId !== session.codexThreadId) {
+    return [];
+  }
+  const { turnId, turn, item } = parsed.data;
+  if (method === "turn/completed" && turn !== undefined) {
+    // Stop interrupts first, then cleans up its commands: nothing to show. One
+    // still waiting for approval never sends item/completed, so drop it here.
+    if (turn.status === "interrupted") {
+      for (const [itemId, exec] of session.runningExecs) {
+        if (!exec.shown && exec.turnId === turn.id) {
+          session.runningExecs.delete(itemId);
+        }
+      }
+      return [];
+    }
+    const shown: ThreadDelta[] = [];
+    const approved: string[] = [];
+    for (const [itemId, exec] of session.runningExecs) {
+      if (exec.shown) continue;
+      if (!exec.spawned) {
+        approved.push(itemId);
+        continue;
+      }
+      exec.shown = true;
+      shown.push(
+        backgroundExecDelta(itemId, "running", {
+          providerTurnId: turn.id,
+        }),
+      );
+    }
+    if (approved.length > 0) void showListedExecs(session, approved, turn.id);
+    return shown;
+  }
+  if (item === undefined) return [];
+  if (method === "item/started") {
+    // An approval-gated exec starts without a processId and gets no second
+    // item/started once approved: checked when its turn ends.
+    session.runningExecs.set(item.id, {
+      turnId,
+      spawned: Boolean(item.processId),
+      shown: false,
+    });
+    return [];
+  }
+  const exec = session.runningExecs.get(item.id);
+  if (exec === undefined) return [];
+  session.runningExecs.delete(item.id);
+  if (!exec.shown) return [];
+  const exitCode = item.exitCode ?? null;
+  return [
+    backgroundExecDelta(item.id, exitCode === 0 ? "completed" : "failed", {
+      summary: `Exited with code ${exitCode ?? "unknown"}`,
+    }),
+  ];
+}
+
+const backgroundTerminalsListResultSchema = z
+  .object({ data: z.array(z.object({ itemId: z.string() }).passthrough()) })
+  .passthrough();
+
+/**
+ * An approved exec never reports its processId, and one that then failed to
+ * start (say, a missing cwd) never sends item/completed. One check per turn
+ * end shows those Codex still runs and drops the rest. Codex before 0.140.0
+ * can't list them, so they're dropped too: unprotected, as before this fix,
+ * but never a row that stays open forever.
+ */
+async function showListedExecs(
+  session: CodexBridgeSession,
+  itemIds: readonly string[],
+  providerTurnId: string,
+): Promise<void> {
+  let listed = new Set<string>();
+  if (session.connection !== null && session.codexThreadId !== null) {
+    try {
+      const { data } = await session.connection.request({
+        method: "thread/backgroundTerminals/list",
+        params: { threadId: session.codexThreadId },
+        resultSchema: backgroundTerminalsListResultSchema,
+        timeoutMs: INTERRUPT_SETTLEMENT_TIMEOUT_MS,
+      });
+      listed = new Set(data.map((terminal) => terminal.itemId));
+    } catch {
+      // Unknown method on an older Codex, or Codex went away.
+    }
+  }
+  const shown: ThreadDelta[] = [];
+  for (const itemId of itemIds) {
+    const exec = session.runningExecs.get(itemId);
+    if (exec === undefined || exec.shown) continue;
+    if (!listed.has(itemId)) {
+      session.runningExecs.delete(itemId);
+      continue;
+    }
+    exec.shown = true;
+    shown.push(backgroundExecDelta(itemId, "running", { providerTurnId }));
+  }
+  sendThreadDeltas(session, shown);
+}
+
+/** Records shown commands as ended when their app-server goes away. */
+function endShownExecs(
+  session: CodexBridgeSession,
+  taskStatus: "failed" | "stopped",
+  error: string,
+): void {
+  const ended: ThreadDelta[] = [];
+  for (const [itemId, exec] of session.runningExecs) {
+    if (exec.shown) {
+      ended.push(backgroundExecDelta(itemId, taskStatus, { error }));
+    }
+  }
+  session.runningExecs.clear();
+  sendThreadDeltas(session, ended);
+}
+
+/** Codex 0.172 announces a review's `turn/started` under one turn ID, then sends its items and `turn/completed` under
+ *  another (the one `review/start` returns). This puts them all on the announced turn, so the timeline accepts them.
+ *  Items before the announcement are only the review-mode marker. */
+function mapReviewTurn(
+  review: { announcedTurnId: string | null },
+  method: string,
+  params: unknown,
+): unknown {
+  if (!isRecord(params)) return params;
+  const turn = isRecord(params.turn) ? params.turn : null;
+  if (method === "turn/started") {
+    if (review.announcedTurnId === null && typeof turn?.id === "string") {
+      review.announcedTurnId = turn.id;
+    }
+    return params;
+  }
+  const announced = review.announcedTurnId;
+  const turnId = typeof params.turnId === "string" ? params.turnId : typeof turn?.id === "string" ? turn.id : null;
+  if (turnId === null || turnId === announced) return params;
+  if (announced === null) return null;
+  return {
+    ...params,
+    ...(typeof params.turnId === "string" ? { turnId: announced } : {}),
+    ...(turn && typeof turn.id === "string" ? { turn: { ...turn, id: announced } } : {}),
+  };
+}
+
 function handleChildNotification(
   roomThreadId: string,
   serial: number,
@@ -722,6 +983,13 @@ function handleChildNotification(
   if (!session) {
     return;
   }
+  if (session.review) {
+    const mapped = mapReviewTurn(session.review, method, params);
+    if (method === "turn/completed") session.review = null;
+    if (mapped === null) return;
+    params = mapped;
+  }
+  const execDeltas = trackCodexExecs(session, method, params);
   if (method === "thread/started") {
     const parsed = codexThreadStartedNotificationSchema.safeParse(params);
     if (parsed.success) {
@@ -745,7 +1013,8 @@ function handleChildNotification(
   const deltas = session.translator.translateEvent(
     toProviderRuntimeEvent(method, params),
   );
-  sendThreadDeltas(session, deltas);
+  // Shown before its turn's boundary: a new item needs an open turn.
+  sendThreadDeltas(session, [...execDeltas, ...deltas]);
   for (const delta of deltas) {
     if (delta.kind === "provider.error" && delta.willRetry !== true) {
       emitTerminalAccountErrorHint(session, delta);
@@ -911,6 +1180,7 @@ function handleChildExit(
   roomThreadId: string,
   serial: number,
   info: CodexAppServerExitInfo,
+  limitsAtStart: ReturnType<typeof readProcessLimitCounters>,
 ): void {
   const session = currentSession(roomThreadId, serial);
   if (!session) {
@@ -919,7 +1189,18 @@ function handleChildExit(
   session.connection = null;
 
   const openTurnIds = [...session.openCodexTurnIds];
-  const message = `codex app-server exited unexpectedly (code ${info.code ?? "null"}, signal ${info.signal ?? "null"})${info.stderrTail ? `: ${info.stderrTail}` : ""}`;
+  endShownExecs(
+    session,
+    "failed",
+    `Codex exited unexpectedly (code ${info.code ?? "null"}, signal ${info.signal ?? "null"}), which stopped the command.`,
+  );
+  // Killed by a signal, directly or behind a shell (128 + n): name a process
+  // or memory limit that stopped processes since Codex started (#2432).
+  const limitHits =
+    info.signal !== null || (info.code ?? 0) > 128
+      ? describeProcessLimitHits(limitsAtStart, readProcessLimitCounters())
+      : null;
+  const message = `codex app-server exited unexpectedly (code ${info.code ?? "null"}, signal ${info.signal ?? "null"})${info.stderrTail ? `: ${info.stderrTail}` : ""}${limitHits ? `\n\n${limitHits}` : ""}`;
   sendThreadDeltas(
     session,
     openTurnIds.map((codexTurnId) => ({
@@ -978,6 +1259,49 @@ function spawnChildConnection(callbacks: {
 }
 
 const ignoredChildResultSchema = z.unknown();
+
+const CODEX_MCP_STATUS: Record<string, "connected" | "pending" | "needs-auth" | "failed" | "disabled"> = {
+  connected: "connected", starting: "pending", notStarted: "pending", authenticationRequired: "needs-auth",
+  failed: "failed", cancelled: "failed", disabled: "disabled",
+};
+
+/** Live MCP servers for `/mcp` (docs/scopes/skills.md): Codex's `mcpServerStatus/list`, without configs or tool schemas. */
+export async function listCodexMcpServers(cwd: string | null) {
+  const launch = resolveAppServerLaunch();
+  const connection = createCodexAppServerConnection({
+    command: launch.command,
+    args: launch.args,
+    cwd: cwd ?? process.cwd(),
+    env: buildAppServerEnv(),
+    recordThreadId: null,
+    onNotification: () => {},
+    onRequest: (_method, _params, responder) => responder.error(-32601, "Not supported"),
+    onExit: () => {},
+  });
+  try {
+    await initializeChild(connection);
+    const listed = await connection.request({
+      method: "mcpServerStatus/list",
+      params: { detail: "toolsAndAuthOnly" },
+      resultSchema: z.object({ data: z.array(z.record(z.string(), z.unknown())) }),
+      timeoutMs: 20_000,
+    });
+    return {
+      servers: listed.data.map((server) => {
+        const error = typeof server.toolsError === "string" ? server.toolsError.slice(0, 500) : null;
+        const tools = server.tools;
+        return {
+          name: String(server.name),
+          status: CODEX_MCP_STATUS[String(server.runtimeStatus)] ?? (server.authStatus === "notLoggedIn" ? "needs-auth" : error ? "failed" : "connected"),
+          toolCount: typeof tools === "object" && tools !== null ? Object.keys(tools).length : null,
+          error,
+        };
+      }),
+    };
+  } finally {
+    await connection.kill();
+  }
+}
 
 /** Returns the running Codex version from its user agent, e.g. "bb/0.167.1 (...)". */
 async function initializeChild(
@@ -1042,6 +1366,13 @@ const codexThreadIdentityResultSchema = z
         path: z.string().nullish().catch(null),
       })
       .passthrough(),
+    model: z.string().min(1).nullish().catch(null),
+    reasoningEffort: z.string().nullish().catch(null),
+    collaborationMode: z
+      .object({ mode: z.string() })
+      .passthrough()
+      .nullish()
+      .catch(null),
   })
   .passthrough();
 
@@ -1168,6 +1499,17 @@ async function constructThreadSession(
   args: ConstructThreadSessionArgs,
 ): Promise<ConstructedCodexSession> {
   const creationDeadline = Date.now() + THREAD_CREATION_BUDGET_MS;
+  // Seconds per startup step, appended to a new thread's startup timeout so a
+  // report shows which step stalled (#2881). Timings only: this text reaches
+  // telemetry. Resume is left out: the runtime gives up after 30 s, first.
+  const steps: string[] = [];
+  let step = "spawn";
+  let stepStartedAt = Date.now();
+  const nextStep = (name: string) => {
+    steps.push(`${step} ${((Date.now() - stepStartedAt) / 1000).toFixed(1)}s`);
+    step = name;
+    stepStartedAt = Date.now();
+  };
   const existing = sessionsByRoomThreadId.get(args.threadId);
   const decoded = decodeCodexOptions(args.options);
   sessionSerialCounter += 1;
@@ -1205,6 +1547,7 @@ async function constructThreadSession(
     identityAnnounced: false,
     pendingPreIdentityDeltas: [],
     rebuildBeforeNextTurnReason: null,
+    collaboration: unknownCollaboration(),
     mcpFailures: new Map(),
     mcpRetryPending: false,
     nextMcpReloadAt: 0,
@@ -1212,6 +1555,7 @@ async function constructThreadSession(
     previousChildExit: null,
     releasePromise: null,
     stopRequested: new AbortController(),
+    runningExecs: new Map(),
   };
   sessionsByRoomThreadId.set(args.threadId, session);
   if (existing) {
@@ -1236,6 +1580,7 @@ async function constructThreadSession(
 
   let spawned: CodexAppServerConnection | null = null;
   try {
+    const limitsAtStart = readProcessLimitCounters();
     const connection = spawnChildConnection({
       recordThreadId: args.threadId,
       threadEnv: decoded.sessionOptions.envVars,
@@ -1243,10 +1588,12 @@ async function constructThreadSession(
         handleChildNotification(args.threadId, serial, method, params),
       onRequest: (method, params, responder) =>
         handleChildRequest(args.threadId, serial, method, params, responder),
-      onExit: (info) => handleChildExit(args.threadId, serial, info),
+      onExit: (info) =>
+        handleChildExit(args.threadId, serial, info, limitsAtStart),
     });
     spawned = connection;
     session.connection = connection;
+    nextStep("initialize");
 
     const codexVersion = await initializeChild(
       connection,
@@ -1256,6 +1603,7 @@ async function constructThreadSession(
         sendThreadDeltas(session, translator.takeLateSeedDeltas());
       },
     );
+    nextStep("setup");
     if (
       codexVersion === null ||
       compareVersions(codexVersion, CODEX_MCP_RELOAD_MINIMUM_VERSION) < 0
@@ -1393,6 +1741,7 @@ async function constructThreadSession(
       }
     }
 
+    nextStep(method);
     const result = await retryOnCodexError(
       () =>
         connection.request({
@@ -1412,9 +1761,27 @@ async function constructThreadSession(
       (delayMs) =>
         `codex thread has another active writer; retrying ${method} in ${delayMs}ms.`,
       session.stopRequested.signal,
-    );
+    ).catch((error: unknown) => {
+      const guidance =
+        error instanceof Error
+          ? codexLinuxThreadStartError(error.message)
+          : null;
+      throw guidance === null ? error : new Error(guidance);
+    });
+    nextStep("finish");
     const codexThreadId = result.thread.id;
     session.codexThreadId = codexThreadId;
+    session.collaboration = {
+      planSupported:
+        codexVersion !== null &&
+        compareVersions(codexVersion, CODEX_PLAN_MODE_MINIMUM_VERSION) >= 0,
+      // A new thread starts in Default; a resumed one keeps its saved mode.
+      mode:
+        result.collaborationMode?.mode ??
+        (args.request.kind === "start" ? "default" : null),
+      model: result.model ?? null,
+      effort: result.reasoningEffort ?? null,
+    };
     if (args.request.kind !== "start") {
       const missing = await toolsMissingFromCodexThread(
         result.thread.path,
@@ -1458,6 +1825,16 @@ async function constructThreadSession(
       sessionsByRoomThreadId.delete(args.threadId);
     }
     session.closing = true;
+    if (
+      args.request.kind === "start" &&
+      error instanceof Error &&
+      error.message.startsWith("codex app-server did not answer ")
+    ) {
+      nextStep("");
+      error = new Error(
+        `${error.message} (startup steps: ${steps.join(", ")})`,
+      );
+    }
     await spawned?.kill();
     throw released ? new CodexSessionReleasedError(error) : error;
   }
@@ -1492,6 +1869,7 @@ function registerResumableSession(session: CodexBridgeSession): void {
     identityAnnounced: session.identityAnnounced,
     pendingPreIdentityDeltas: [],
     rebuildBeforeNextTurnReason: null,
+    collaboration: unknownCollaboration(),
     mcpFailures: new Map(),
     mcpRetryPending: false,
     nextMcpReloadAt: 0,
@@ -1499,6 +1877,7 @@ function registerResumableSession(session: CodexBridgeSession): void {
     previousChildExit: null,
     releasePromise: null,
     stopRequested: new AbortController(),
+    runningExecs: new Map(),
   });
 }
 
@@ -1554,12 +1933,10 @@ async function withMaintenanceChild<T>(
     },
     onExit: () => {},
   });
-  maintenanceConnections.add(connection);
   try {
     await initializeChild(connection);
     return await fn(connection);
   } finally {
-    maintenanceConnections.delete(connection);
     await connection.kill();
   }
 }
@@ -1750,6 +2127,98 @@ function scheduleZeroWorkTurnSettlement(args: {
   timer.unref?.();
 }
 
+const PLAN_COMMAND = { trigger: "/", name: "plan" } as const;
+const CODEX_PLAN_STEER_ERROR =
+  "Codex can't switch a running turn to Plan mode, so this /plan message was not sent. Send it again after the turn ends.";
+
+/**
+ * The built-in /plan runs in Codex's own Plan mode: Codex explores without
+ * editing and ends with a proposed plan. The server keeps sending Plan until
+ * the user exits it, then the first turn without it switches Codex back to
+ * Default (#3077). A turn on a thread already in Default sends none.
+ */
+function collaborationModeForTurn(
+  state: CodexCollaborationState,
+  options: BridgeExecutionOptions,
+): CollaborationMode | undefined {
+  const plan = options.promptMode === "plan";
+  if (!plan && state.mode === "default") return undefined;
+  // Codex names the thread's model in every thread/start|resume|fork reply.
+  const model = options.model ?? state.model;
+  if (plan && (!state.planSupported || model === null)) {
+    throw new Error(
+      `This Codex can't run /plan in its Plan mode, so the message was not sent. Update Codex to ${CODEX_PLAN_MODE_MINIMUM_VERSION} or newer, or send it without /plan.`,
+    );
+  }
+  if (model === null) return undefined;
+  return {
+    mode: plan ? "plan" : "default",
+    settings: {
+      model,
+      reasoning_effort:
+        options.reasoningLevel === undefined
+          ? state.effort
+          : toCodexReasoningEffort(options.reasoningLevel),
+      developer_instructions: null,
+    },
+  };
+}
+
+/** Codex's `/init` prompt, as its TUI sends it: Codex has no app-server call for it. */
+const CODEX_INIT_PROMPT = `Generate a file named AGENTS.md that serves as a contributor guide for this repository. Before writing, check whether AGENTS.md already exists in the current working directory. If it does, do not overwrite or modify it.
+Title the document "Repository Guidelines". Use Markdown headings, keep it concise (200-400 words), specific to this repository, with examples (commands, paths, naming patterns) and a professional, instructional tone.
+Cover what applies, and omit the rest: Project Structure & Module Organization; Build, Test, and Development Commands; Coding Style & Naming Conventions; Testing Guidelines; Commit & Pull Request Guidelines; and any other section that helps contributors (security, configuration, agent instructions).`;
+
+/** `/review [instructions]` or `/init` from the "/" menu (docs/scopes/skills.md); Codex's TUI handles them, its app-server doesn't. */
+function codexSlashCommand(
+  input: readonly PromptInput[],
+): { name: "review" | "init"; args: string } | null {
+  for (const item of input) {
+    if (item.type !== "text") continue;
+    const match = /^\s*\/(review|init)(?=\s|$)/u.exec(item.text);
+    if (!match) continue;
+    const tokenStart = item.text.indexOf("/");
+    const tokenEnd = match[0].length;
+    // Don't hijack a user/project skill or non-builtin command that happens to be named /review or /init.
+    const leadingMention = item.mentions.find(
+      (mention) => mention.start <= tokenStart && mention.end >= tokenEnd,
+    );
+    if (
+      leadingMention &&
+      (leadingMention.resource.kind !== "command" ||
+        leadingMention.resource.source !== "command" ||
+        leadingMention.resource.origin !== "builtin")
+    ) {
+      continue;
+    }
+    const name = match[1] as "review" | "init";
+    return { name, args: item.text.slice(tokenEnd).trim() };
+  }
+  return null;
+}
+
+function withInitPrompt(input: PromptInput[]): PromptInput[] {
+  return input.map((item) => {
+    if (item.type !== "text") return item;
+    const match = /^\s*\/init(?=\s|$)/u.exec(item.text);
+    if (!match) return item;
+    const tokenStart = item.text.indexOf("/");
+    const tokenEnd = match[0].length;
+    const delta = CODEX_INIT_PROMPT.length - tokenEnd;
+    return {
+      type: "text",
+      text: `${CODEX_INIT_PROMPT}${item.text.slice(tokenEnd)}`,
+      mentions: item.mentions
+        .filter((mention) => mention.end <= tokenStart || mention.start >= tokenEnd)
+        .map((mention) =>
+          mention.start >= tokenEnd
+            ? { ...mention, start: mention.start + delta, end: mention.end + delta }
+            : mention,
+        ),
+    };
+  });
+}
+
 async function handleTurnStart(
   id: string | number,
   params: TurnStartParamsShape,
@@ -1782,7 +2251,24 @@ async function handleTurnStart(
 
   try {
     let startedCodexTurnId: string | null = null;
-    if (isStandaloneBuiltinCompactCommand(input)) {
+    const slash = codexSlashCommand(input);
+    session.review = null;
+    if (slash?.name === "review") {
+      session.review = { announcedTurnId: null };
+      const result = await connection.request({
+        method: "review/start",
+        params: {
+          threadId: codexThreadId,
+          target: slash.args
+            ? { type: "custom", instructions: slash.args }
+            : { type: "uncommittedChanges" },
+          delivery: "inline",
+        },
+        resultSchema: turnStartResultSchema,
+        timeoutMs: CHILD_REQUEST_TIMEOUT_MS,
+      });
+      startedCodexTurnId = result.turn?.id ?? null;
+    } else if (isStandaloneBuiltinCompactCommand(input)) {
       await connection.request({
         method: "thread/compact/start",
         params: { threadId: codexThreadId },
@@ -1797,6 +2283,10 @@ async function handleTurnStart(
         ),
         options: decoded.sessionOptions,
       });
+      const collaborationMode = collaborationModeForTurn(
+        session.collaboration,
+        params.options,
+      );
       if (session.mcpRetryPending && Date.now() >= session.nextMcpReloadAt) {
         // Codex keeps a failed MCP server down for the thread. Reloading makes
         // this turn retry it, so a sign-in or config fix takes effect. A server
@@ -1814,20 +2304,32 @@ async function handleTurnStart(
             session.mcpRetryPending = true;
           });
       }
+      // A failed turn/start may still have switched the mode.
+      if (collaborationMode) session.collaboration.mode = null;
       const result = await connection.request({
         method: "turn/start",
         params: {
           threadId: codexThreadId,
-          input: toCodexUserInput(input),
+          input: toCodexUserInput(
+            slash?.name === "init"
+              ? withInitPrompt(input)
+              : collaborationMode?.mode === "plan"
+                ? removeCommandMentionsFromPromptInput(input, PLAN_COMMAND)
+                : input,
+          ),
           approvalPolicy: permissionSettings.approvalPolicy,
           approvalsReviewer: permissionSettings.approvalsReviewer,
           sandboxPolicy: permissionSettings.sandboxPolicy,
           model: decoded.sessionOptions.model ?? undefined,
           serviceTier: toCodexServiceTier(decoded.sessionOptions.serviceTier),
+          ...(collaborationMode ? { collaborationMode } : {}),
         },
         resultSchema: turnStartResultSchema,
         timeoutMs: CHILD_REQUEST_TIMEOUT_MS,
       });
+      if (collaborationMode) {
+        session.collaboration.mode = collaborationMode.mode;
+      }
       startedCodexTurnId = result.turn?.id ?? null;
     }
     sendResult(id, { threadId: params.threadId });
@@ -1840,6 +2342,7 @@ async function handleTurnStart(
     }
   } catch (error) {
     prepared?.rollback();
+    session.review = null;
     sendError(
       id,
       BRIDGE_JSON_RPC_ERRORS.BRIDGE_ERROR,
@@ -1867,6 +2370,14 @@ async function handleTurnSteer(
     );
     return;
   }
+  // A message to a turn already in Plan mode joins it; another can't switch.
+  if (
+    params.options.promptMode === "plan" &&
+    session.collaboration.mode !== "plan"
+  ) {
+    sendError(id, BRIDGE_JSON_RPC_ERRORS.BRIDGE_ERROR, CODEX_PLAN_STEER_ERROR);
+    return;
+  }
   try {
     await session.connection.request({
       method: "turn/steer",
@@ -1888,6 +2399,26 @@ async function handleTurnSteer(
     sendResult(id, { threadId: params.threadId });
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
+    if (CODEX_NON_STEERABLE_TURN_ERROR_PATTERN.test(message)) {
+      // Codex refuses steers while a compact/review turn runs. Wait for that
+      // turn to finish cleanly, then return staleTurn so host-daemon starts
+      // this message as the next turn instead of failing it.
+      const stop = session.stopRequested.signal;
+      const settled = await waitForCodexTurnSettlement(
+        session,
+        params.expectedTurnId,
+        NON_STEERABLE_SETTLEMENT_TIMEOUT_MS,
+        stop,
+      );
+      if (settled && !stop.aborted && !session.closing) {
+        sendError(id, BRIDGE_JSON_RPC_ERRORS.NO_ACTIVE_TURN, message, {
+          recovery: { kind: "staleTurn", message, retryable: false },
+        });
+        return;
+      }
+      rejectWithCodexError(id, error);
+      return;
+    }
     if (!CODEX_NO_ACTIVE_TURN_ERROR_PATTERN.test(message)) {
       rejectWithCodexError(id, error);
       return;
@@ -1991,6 +2522,7 @@ async function handleThreadStop(
     INTERRUPT_SETTLEMENT_TIMEOUT_MS,
   );
   if (!settled) {
+    session.review = null;
     sendThreadDeltas(session, [
       {
         kind: "turn.boundary",
@@ -2005,15 +2537,18 @@ async function handleThreadStop(
   sendThreadDeltas(session, openSubAgents);
   // Codex stays up for the next turn once nothing of this thread still runs.
   // Sub-agents only end with Codex itself.
-  if (
-    params.keepSession === true &&
-    settled &&
-    openSubAgents.length === 0 &&
-    (await endBackgroundTerminals(session.connection, session.codexThreadId))
-  ) {
-    session.stopRequested = new AbortController();
-    sendResult(id, { ok: true, sessionKept: true });
-    return;
+  if (params.keepSession === true && settled && openSubAgents.length === 0) {
+    // The cleanup ends every command: record them as stopped before this
+    // result, so the server's settle finds them closed and their late exits
+    // can't close them again as failed.
+    endShownExecs(session, "stopped", "Stop ended the command.");
+    if (
+      await endBackgroundTerminals(session.connection, session.codexThreadId)
+    ) {
+      session.stopRequested = new AbortController();
+      sendResult(id, { ok: true, sessionKept: true });
+      return;
+    }
   }
   await releaseSession(session);
   sendResult(id, { ok: true });
@@ -2502,17 +3037,21 @@ function handleParsedMessage(parsed: unknown): void {
 
 export const handleLine = createBridgeLineHandler({ handleParsedMessage });
 
-function killAllChildren(): void {
+// Also the app-servers a release, a failed start or a model list still stops.
+function killAllChildren(): Promise<void> {
   for (const session of sessionsByRoomThreadId.values()) {
     session.closing = true;
-    session.connection?.kill();
     session.connection = null;
   }
   sessionsByRoomThreadId.clear();
-  for (const connection of maintenanceConnections) {
-    connection.kill();
-  }
-  maintenanceConnections.clear();
+  return killAllCodexAppServers();
+}
+
+// Exits once every app-server is gone, so its SIGKILL fallback still runs (#607).
+let stoppingAll: Promise<void> | null = null;
+function exitAfterChildren(): void {
+  stoppingAll ??= killAllChildren();
+  void stoppingAll.finally(() => process.exit(0));
 }
 
 /** @internal Test cleanup for bridge tests that create a persistent child. */
@@ -2523,16 +3062,7 @@ export const experimental_providerBridge = experimental_defineProviderBridge({
   start: (context) => {
     bridgeTempDir = context.tempDir;
   },
-  onClose: () => {
-    killAllChildren();
-    process.exit(0);
-  },
-  onSigterm: () => {
-    killAllChildren();
-    process.exit(0);
-  },
-  onSigint: () => {
-    killAllChildren();
-    process.exit(0);
-  },
+  onClose: exitAfterChildren,
+  onSigterm: exitAfterChildren,
+  onSigint: exitAfterChildren,
 });

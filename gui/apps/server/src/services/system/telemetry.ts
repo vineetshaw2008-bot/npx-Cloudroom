@@ -154,6 +154,14 @@ export type TelemetryEvent =
         started_by?: string;
         /** A Cloud prompt Cloud refused (auth-failure-telemetry.ts): Core's code, this computer's logins, and the default agent. */
         cloud_code?: string | null; local_logins?: string; default_agent?: string;
+        /** `host-disconnected` after the host daemon died (#2742): its exit code or signal, the reason it left
+         *  (`uncaughtException`, `memory`, or its logged shutdown reason like `SIGTERM`), uptime, and free and total memory. */
+        daemon_exit_code?: number | null;
+        daemon_exit_signal?: string | null;
+        daemon_exit_reason?: string | null;
+        daemon_uptime_s?: number;
+        free_mem_mb?: number;
+        total_mem_mb?: number;
       };
     }
   /** A thread a plan limit stopped runs again (plan-limit-telemetry.ts): how long it waited, and what got it going. */
@@ -185,7 +193,7 @@ export const WRAPPED_ACTIONS = ["viewed", "opened", "closed", "saved", "copied",
 export const CLOUD_CHOICE_ACTIONS = ["picked_local", "cloud_blocked", "forced_local", "switched_agent"] as const;
 export const CLOUD_CHOICE_REASONS = ["signed_out", "agent_unsupported", "agent_not_in_cloud", "claude_not_connected", "queue", "region"] as const;
 export const UPGRADE_PROMPTS = ["limit_notice", "queue", "queue_badge", "capacity_card", "capacity_badge", "limit_link", "plan_card", "free_tip", "auto_delete", "try_cloud", "new_thread_cloud", "limit_notice_pack", "mac_battery", "mac_cpu", "mac_memory", "mac_heat", "mac_disk", "mac_network", "moment_slept", "moment_quit", "moment_crowded", "one_click_scan"] as const;
-export const ACTIVATION_STEPS = ["cloud", "subagents", "second", "phone", "loop"] as const;
+export const ACTIVATION_STEPS = ["cloud", "skill", "loop", "subagents", "phone"] as const;
 export type ActivationStep = (typeof ACTIVATION_STEPS)[number];
 export const POPUPS = ["credits", "star", "install", "star_card", "cloud_card"] as const;
 export type Popup = (typeof POPUPS)[number];
@@ -227,6 +235,11 @@ const PUBLIC_MODEL_VENDORS = new Set([
   "synthetic", "venice",
 ]);
 const PUBLIC_MODEL_SENTINELS = new Set(["auto", "default", "best", "unknown", "opusplan"]);
+/** Cloudroom Agent's one model (plugins/provider-cloudroom-agent/server.ts), raw and as `modelName` shows it in `token_usage`. */
+const BUILTIN_MODELS = new Set([
+  "cloudroom/cloudroom-agent",
+  "Cloudroom Agent",
+]);
 const KILO_AUTO_MODES = new Set(["free", "frontier", "balanced", "efficient"]);
 const PUBLIC_MODEL_SUFFIX = /:(?:free|thinking|beta|exacto|nitro|floor|online|extended|high|medium|low|max|fast)$/i;
 const PUBLIC_MODEL_FAMILY =
@@ -236,6 +249,7 @@ const PUBLIC_MODEL_FAMILY =
 export function isPublicModel(raw: string): boolean {
   const trimmed = raw.trim();
   if (!trimmed || trimmed.length > 120) return false;
+  if (BUILTIN_MODELS.has(trimmed)) return true;
   const cleaned = trimmed.replace(/\[\d+[km]\]$/i, "").replace(PUBLIC_MODEL_SUFFIX, "");
   // Reject ARNs, fine-tune IDs (`ft:...`), Ollama tags, or other private qualifiers.
   if (cleaned.includes(":")) return false;

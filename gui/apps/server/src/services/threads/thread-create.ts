@@ -11,6 +11,7 @@ import { messagesSeed } from "./thread-harness-switch.js";
 import { ensureProjectCheckoutForThread } from "../projects/project-source-setup.js";
 import { assertEnvironmentPathAvailable } from "../environments/path-admission.js";
 import { eq } from "drizzle-orm";
+import { requestThreadId } from "@cloudroom/config/spawn-request";
 import {
   cloudroomThreads,
   deleteThread,
@@ -66,7 +67,6 @@ import {
   createThreadRecord,
   getThreadSafe,
   requestConflict,
-  requestThreadId,
   requirePublicProjectForThreadCreate,
   savedSpawnIntent,
   spawnConflicts,
@@ -96,10 +96,13 @@ import {
 import { deriveTitleFallback } from "./title-generation.js";
 import type { ThreadProvisionEnvironmentIntent } from "./thread-startup-store.js";
 import {
-  projectCheckoutPathOnHost,
   providerSetupError,
   resolveSystemProviderModels,
 } from "../system/execution-options.js";
+import {
+  createCheckoutInspectionCache,
+  getCachedProjectSourceByHost,
+} from "../environments/provider-availability.js";
 import { requireConnectedPrimaryHostId } from "../hosts/primary-host.js";
 import {
   getEnvironmentProvider,
@@ -717,9 +720,12 @@ function resolveCreateThreadPluginMetadata(
   };
 }
 
+/** A new Cloud thread also says where it runs, for the spawn response only (#3106). */
+export type CreatedThread = Thread & { cloudDestination?: "sandbox" | "vm" };
+
 const createsInFlight = new Map<
   string,
-  { intent: SpawnIntent; created: Promise<Thread> }
+  { intent: SpawnIntent; created: Promise<CreatedThread> }
 >();
 
 /** A retry sent while the first request with its request ID still runs waits
@@ -727,7 +733,7 @@ const createsInFlight = new Map<
 export async function createThreadOnce(
   deps: ThreadCreateDeps,
   request: ThreadCreateServiceRequestInput,
-): Promise<Thread> {
+): Promise<CreatedThread> {
   if (request.requestId === undefined)
     return createThreadFromRequest(deps, request);
   const key = `${request.projectId}:${request.requestId}`;
@@ -759,7 +765,7 @@ export async function createThreadFromRequest(
     importedText?: ImportedText;
     forkPoint?: ThreadForkPoint;
   } = {},
-): Promise<Thread> {
+): Promise<CreatedThread> {
   const project = requirePublicProjectForThreadCreate(
     deps,
     rawRequestInput.projectId,
@@ -874,7 +880,7 @@ export async function createThreadFromRequest(
     const isChildThread = thread.parentThreadId !== null;
     deps.telemetry.capture({ name: "thread_created", properties: { execution, is_child_thread: isChildThread, provider: thread.providerId } });
     if (rawRequestInput.input.length > 0) captureUserMessageSentTelemetry(deps, { execution, isChildThread, messageSource: "thread_create", providerId: thread.providerId, threadId: thread.id });
-    return thread;
+    return { ...thread, cloudDestination: execution === "cloud_sandbox" ? "sandbox" : "vm" };
   }
   if (rawRequestInput.origin === "plugin") {
     if (rawRequestInput.originPluginId === undefined) {
@@ -1031,7 +1037,22 @@ export async function createThreadFromRequest(
     sourceThreadId: _requestedSourceThreadId,
     ...requestRest
   } = requestInput;
+  const checkoutInspectionCache = createCheckoutInspectionCache();
+  // A create refused for a machine that isn't connected sent and made nothing,
+  // so it may be rerun whole. A fork snapshotted its source first (#2733).
+  const hostRefusal = { rerun: originKind === null, step: "thread create" };
+  const readyCreateHost = (hostId: string) =>
+    ensureHostSessionReadyForWork(deps, { hostId, refusal: hostRefusal });
+  let readyHostId: string | null = null;
   const requestedEnvironment = await resolveCreateThreadEnvironment(deps, {
+    checkoutInspectionCache,
+    hostRefusal,
+    readyHost: async (hostId) => {
+      // A fork to the wrong host fails before that host is woken.
+      assertForkSourceHost(deps, { childHostId: hostId, originKind, sourceThread });
+      await readyCreateHost(hostId);
+      readyHostId = hostId;
+    },
     parentThread:
       forkSourceEnvironmentId !== undefined || options.forkPoint !== undefined || options.importedText !== undefined
         ? null
@@ -1071,6 +1092,7 @@ export async function createThreadFromRequest(
       ? null
       : resolveStableThreadRequestEnvironment(deps, {
           allowUnmanagedPersonalProjectReuseEnvironmentId,
+          checkoutInspectionCache,
           environment: requestedEnvironment,
           projectId: request.projectId,
         });
@@ -1087,20 +1109,23 @@ export async function createThreadFromRequest(
     originKind: request.originKind ?? null,
     sourceThread,
   });
-  if (childHostId !== null) {
-    await ensureHostSessionReadyForWork(deps, { hostId: childHostId });
+  if (childHostId !== null && childHostId !== readyHostId) {
+    await readyCreateHost(childHostId);
   }
-  const modelCatalogCwd =
-    resolvedEnvironment !== null
-      ? modelCatalogCwdForResolvedEnvironment(resolvedEnvironment)
-      : request.environment.type === "provider" &&
-          request.environment.machine?.type === "existing"
-        ? projectCheckoutPathOnHost(
-            deps,
-            request.projectId,
-            request.environment.machine.hostId,
-          )
-        : undefined;
+  let modelCatalogCwd: string | undefined;
+  if (resolvedEnvironment !== null) {
+    modelCatalogCwd = modelCatalogCwdForResolvedEnvironment(resolvedEnvironment);
+  } else if (
+    request.environment.type === "provider" &&
+    request.environment.machine?.type === "existing"
+  ) {
+    const source = getCachedProjectSourceByHost(deps.db, {
+      cache: checkoutInspectionCache,
+      hostId: request.environment.machine.hostId,
+      projectId: request.projectId,
+    });
+    modelCatalogCwd = source?.type === "local_path" ? source.path : undefined;
+  }
   const resolvedExecutionDefaults = await resolveCatalogExecutionDefaults(
     deps,
     {
@@ -1133,6 +1158,7 @@ export async function createThreadFromRequest(
       ...(allowUnmanagedPersonalProjectReuseEnvironmentId !== undefined
         ? { allowUnmanagedPersonalProjectReuseEnvironmentId }
         : {}),
+      checkoutInspectionCache,
       projectId: request.projectId,
       requestedEnvironment: request.environment,
     });

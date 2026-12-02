@@ -16,6 +16,7 @@ import {
   getThread,
   queuedThreadMessages,
   setThreadExecutionOverride,
+  threads,
 } from "@cloudroom/db";
 import {
   encodeClientTurnRequestIdNumber,
@@ -2171,6 +2172,29 @@ describe("public thread data routes", () => {
     });
   });
 
+  it("shows an active thread's turn-start warning (#3202)", async () => {
+    await withTestHarness(async (harness) => {
+      const { thread } = seedThreadFixture(harness, {
+        thread: { status: "active" },
+      });
+      const message =
+        "The provider did not start this turn within 120s. It accepted the turn, then sent nothing and gave no reason.";
+      seedEvent(harness.deps, {
+        threadId: thread.id,
+        scope: threadScope(),
+        sequence: 1,
+        type: "system/error",
+        data: { code: "provider_turn_start_timeout", message },
+      });
+      const response = await harness.app.request(
+        `/api/v1/threads/${thread.id}/output`,
+      );
+      await expect(readJson(response)).resolves.toMatchObject({
+        error: message,
+      });
+    });
+  });
+
   it("names a newer reply the open turn is still writing, until it completes (#2451)", async () => {
     await withTestHarness(async (harness) => {
       const { environment, thread } = seedThreadFixture(harness, {
@@ -2231,12 +2255,38 @@ describe("public thread data routes", () => {
         partialOutput: "Handoff: start validation",
       });
 
+      // A finished message in the still-open turn is marked as progress (#3025).
       seed("turn-2", "item/completed", "msg-2", "Handoff: start validation");
       await expect(read()).resolves.toEqual({
         output: "Handoff: start validation",
+        outputInProgress: true,
         error: null,
         interruption: null,
       });
+      // So is a subagent's reply from its own nested turn while the root turn runs.
+      seed("child-1", "item/completed", "msg-3", "Subagent reply", "call-2");
+      await expect(read()).resolves.toMatchObject({
+        output: "Subagent reply",
+        outputInProgress: true,
+      });
+      // A nested turn can still post after the root turn completed; the thread is busy until idle.
+      seedEvent(harness.deps, {
+        threadId: thread.id,
+        environmentId: environment.id,
+        providerThreadId: "provider-output",
+        scope: turnScope("turn-2"),
+        sequence: ++sequence,
+        type: "turn/completed",
+        data: { status: "completed" },
+      } as never);
+      seed("child-2", "item/completed", "msg-4", "Late subagent update", "call-3");
+      await expect(read()).resolves.toMatchObject({ outputInProgress: true });
+      const setStatus = (status: "stopping" | "idle") =>
+        harness.deps.db.update(threads).set({ status }).where(eq(threads.id, thread.id)).run();
+      setStatus("stopping");
+      await expect(read()).resolves.toMatchObject({ outputInProgress: true });
+      setStatus("idle");
+      await expect(read()).resolves.not.toHaveProperty("outputInProgress");
     });
   });
 

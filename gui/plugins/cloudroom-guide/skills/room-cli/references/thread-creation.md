@@ -1,6 +1,6 @@
 # Thread, project, environment, and machine creation
 
-For Cloud, use `room-cli thread spawn --project PROJECT --machine cloud --provider codex --model MODEL --request-id UNIQUE_ID --prompt "Task"` (or `--provider claude-code`/`pi`). Cloud requires `--provider` and `--model`; it never picks a provider for you. Reuse the request ID after an unconfirmed submission. `--parent-thread` with a Cloud parent starts a linked child in its own sandbox, with a copy of the parent's code; Core messages the parent when it finishes. A Local parent's Cloud child gets its own sandbox and the app messages the parent when it finishes. It starts from GitHub, not local files: push first and pass `--base-branch BRANCH`. Native-machine/worktree options and scheduling are not enabled; fork with `room-cli thread fork --machine cloud`. Attachment support depends on the connected core/harness; inspect `room-cli cloud status --json` and verify the agent reads the file. The native environment workflows below apply to Local threads.
+For Cloud, use `room-cli thread spawn --project PROJECT --machine cloud --provider codex --model MODEL --request-id UNIQUE_ID --prompt "Task"` (or `--provider claude-code`/`pi`). Cloud requires `--provider` and `--model`; it never picks a provider for you. Reuse the request ID after an unconfirmed submission. `--parent-thread` with a Cloud parent starts a linked child in its own sandbox, with a copy of the parent's code; Core messages the parent when it finishes. A Local parent's Cloud child gets its own sandbox, or runs on the user's own Core server if they connected one, which has no virtual desktop. The spawn output says which (`cloudDestination` `sandbox` or `vm` with `--json`). The app messages the parent when it finishes. It starts from GitHub, not local files: push first and pass `--base-branch BRANCH`. Native-machine/worktree options and scheduling are not enabled; fork with `room-cli thread fork --machine cloud`. Attachment support depends on the connected core/harness; inspect `room-cli cloud status --json` and verify the agent reads the file. The native environment workflows below apply to Local threads.
 
 ## Spawning Threads
 
@@ -84,7 +84,7 @@ worktree` only; a provider takes its branch through `--environment-inputs`.
   installer stores the machine's Cloudroom Connect credential locally and configures
   both the daemon protocol and agent-launched `room-cli` CLI to reach this Mac
   through cloudroom.run; removing the machine revokes it. It uses
-  the server's exact `/install/bb-app.tgz` artifact and never falls back to npm. It installs under the enrollment's cloudroom data directory, without
+  the server's exact `/install/room-runtime.tgz` artifact and never falls back to npm. It installs under the enrollment's cloudroom data directory, without
   `sudo` or a global npm configuration, and enables daemon `--auto-update`.
   Newer protocol mismatches update that private install with a persisted
   exponential retry backoff from 5 seconds to 5 minutes, then let
@@ -117,13 +117,13 @@ worktree` only; a provider takes its branch through `--environment-inputs`.
   `room-cli machine list --json` or `room-cli machine show` and ask the user to change it
   in the app.
 - `room-cli machine providers`, `show`, `join-code`, `rename`, `retry-update`,
-  `suspend`, `resume`, `retry-cleanup`, and `remove` cover the Settings →
+  `suspend`, `resume`, `retry-cleanup`, `forget`, and `remove` cover the Settings →
   Machines lifecycle. Use `room-cli machine provider-cli status|install` to inspect
   or install provider CLIs on a selected machine.
 - `room-cli updates` runs the default `room-cli updates status` action. It aggregates Cloudroom and provider
   CLI update state across every machine — the CLI counterpart of Settings →
   Updates. `room-cli updates apply [--machine <id-or-name>]` runs every available
-  provider CLI install/update sequentially; update bb-app itself with the
+  provider CLI install/update sequentially; update Cloudroom itself with the
   printed upgrade command or the desktop relaunch.
 - Use `room-cli project create --name <name> --root <path> --machine <id-or-name>`
   to bind a new project's local path to a connected enrolled machine. Use
@@ -240,20 +240,20 @@ suspension and leaves an already-active machine active.
 
 `install-machine.sh --start|--stop|--uninstall --host-id <id>` operates on that machine's local
 installation. Optional `--server-url` and `--data-dir` assert its identity and
-installation location; the installer's BB_DATA_DIR is also an assertion, never permission to
+installation location; the installer's ROOM_DATA_DIR is also an assertion, never permission to
 remove another installation. Uninstall checks ownership before stopping its
 service, releasing its port reservation and deleting its private files.
 
 ### Private machine enrollment
 
-Use `room-cli machine enroll --bootstrap-file <path>` (a private file, or `/dev/stdin` with the bundle piped in) on a machine that already has the CLI. Core prepares the versioned bundle; transport it through a private file or stdin, never environment variables, command arguments, logs, resource JSON, or a transcript. Enrollment refuses a different existing host/server identity and succeeds without another exchange when the same identity is already enrolled. The installer accepts `--bootstrap-env <NAME>` and pipes the bundle to this command after installing bb. Machine state defaults to `~/.bb-machines/<server-host>`; an explicit `ROOM_DATA_DIR` must be isolated from the default BB instance, and on macOS inside `~/.bb-machines`. For remote non-login commands, discover `room-cli` on PATH and fall back to `~/.local/bin/cloudroom`.
+Use `room-cli machine enroll --bootstrap-file <path>` (a private file, or `/dev/stdin` with the bundle piped in) on a machine that already has the CLI. Core prepares the versioned bundle; transport it through a private file or stdin, never environment variables, command arguments, logs, resource JSON, or a transcript. Enrollment refuses a different existing host/server identity and succeeds without another exchange when the same identity is already enrolled. The installer accepts `--bootstrap-env <NAME>` and pipes the bundle to this command after installing Cloudroom. Machine state defaults to `~/.cloudroom-machines/<server-host>`; an explicit `ROOM_DATA_DIR` must be isolated from the default Cloudroom instance, and on macOS inside `~/.cloudroom-machines` (or legacy `~/.bb-machines`). For remote non-login commands, discover `room-cli` on PATH and fall back to `~/.local/bin/room-cli`.
 
 Delivered enrollment bundles from v1 remain valid until their expiry. The CLI accepts both file and environment forms, upgrades the bundle to v2 headers locally, and persists legacy Connect redemption before enrollment so a retry reuses it. The installer upgrades v1 environment bundles before authenticated artifact downloads.
 
 The core `manual` provider appears as Manual machine setup. `room-cli machine create --provider manual` waits for the enrollment command to become ready, prints it once, and follows; `--no-wait` returns the creating host ID. Commands are no longer available after enrollment or removal. Manual machines never suspend or retire automatically. Removal revokes access; run the original installer with `--uninstall --host-id <id>` on the target using its original data directory.
 
-For paths a provider owns, cloudroom runs `.bb-env-setup.sh` after create and
-`.bb-env-teardown.sh` before remove on that machine, with separate 15-minute
+For paths a provider owns, cloudroom runs `.room-env-setup.sh` (falling back to `.bb-env-setup.sh`) after create and
+`.room-env-teardown.sh` (falling back to `.bb-env-teardown.sh`) before remove on that machine, with separate 15-minute
 timeouts. Setup failure fails the launch with output in provisioning progress;
 teardown script failure is logged and removal continues. Attaching a user-maintained project checkout or personal workspace skips both
 hooks. A fresh core clone on a new machine is owned and runs the hooks. Providers do not run these

@@ -58,6 +58,12 @@ const DEEPAPI_SEARCH_ENTRIES = entries("general", "DeepAPI", [
 ]);
 
 const SETTINGS_SEARCH_ENTRIES: readonly SettingsSearchEntry[] = [
+  ...entries("general", "Startup", [
+    [
+      "Open Cloudroom on login",
+      "startup boot launch auto start autostart login item restart",
+    ],
+  ]),
   ...entries("general", "Threads & editing", [
     ["Navigate to threads on creation", "open jump new thread"],
     ["Markdown formatting in prompt box", "rich text composer editor"],
@@ -99,6 +105,10 @@ const SETTINGS_SEARCH_ENTRIES: readonly SettingsSearchEntry[] = [
     ["Send agent feedback", "bug reports privacy"],
     ["Show diagnostic events", "debug logs errors"],
   ]),
+  ...entries("general", "About", [
+    ["About", "version update check updates changelog github website bb"],
+    ["Check for updates", "version update relaunch download"],
+  ]),
   ...entries("push-notifications", undefined, [["Notifications", "alerts push"]]),
   ...entries("keep-awake", undefined, [["Keep Awake", "sleep caffeinate"]]),
   ...entries("custom-instructions", undefined, [
@@ -106,6 +116,18 @@ const SETTINGS_SEARCH_ENTRIES: readonly SettingsSearchEntry[] = [
   ]),
   ...entries("connect", undefined, [["Cloudroom Connect", "phone mobile remote"]]),
   ...entries("browser", undefined, [
+    [
+      "Browser control",
+      "browser-harness cdp background tabs chrome brave edge arc remote debugging",
+    ],
+    [
+      "Remote debugging",
+      "browser control inspect chrome brave edge cdp allow browser-harness",
+    ],
+    [
+      "Full Disk Access",
+      "browser control macos permission chrome brave debug port",
+    ],
     ["Browsers", "import chrome safari arc bookmarks cookies"],
   ]),
   ...entries("files", "File Preferences", [
@@ -118,6 +140,7 @@ const SETTINGS_SEARCH_ENTRIES: readonly SettingsSearchEntry[] = [
     ["Sidebar", "thread list"],
     ["Navigation", "sidebar"],
     ["Collapse subagents", "sidebar child threads subthreads fold hide expand"],
+    ["Subagent bar", "child threads subthreads top bar header hide show"],
     ["Harness icons", "sidebar claude code codex provider agent logo"],
     ["Source code", "syntax highlighting renderer"],
     ["Diffs", "changes renderer"],
@@ -128,6 +151,10 @@ const SETTINGS_SEARCH_ENTRIES: readonly SettingsSearchEntry[] = [
     ["Favicon color", "icon dock tab"],
     ["Cloud icon", "electric lime crisp white monochrome color sidebar composer"],
     ["Fade inactive splits", "dim split panes"],
+    [
+      "Slow animations when unfocused",
+      "spinner loader throttle lag blur background cpu performance",
+    ],
     ["Sidebar footer", "buttons reorder"],
     ["Question cards", "agent questions ask"],
     ["Wallpaper", "background image photo picture gif"],
@@ -163,9 +190,15 @@ const SETTINGS_SEARCH_ENTRIES: readonly SettingsSearchEntry[] = [
     ["MCP servers", "mcp tools model context protocol cloud"],
     ["GitHub repos", "clone repositories sandbox"],
     ["Setup script", "install sandbox startup cli clis tools"],
+    ["Commit email", "git author email private noreply github work company commits"],
+    ["Commit signing", "git sign ssh gpg verified commits signature key"],
+    ["Cloud suggestions", "laptop hints battery memory disk internet nudge hide"],
   ]),
   ...entries("auto-delete", "Auto-delete", [
     ["Delete unused cloud threads after", "retention delete old cloud threads sessions history days year never"],
+  ]),
+  ...entries("thread-access", "Thread access", [
+    ["Cloud agents reach your other threads", "read message other threads cross thread agents talk permission off read full"],
   ]),
   ...entries("projects", undefined, [
     ["Projects", "repos folders rename delete"],
@@ -178,7 +211,7 @@ const SETTINGS_SEARCH_ENTRIES: readonly SettingsSearchEntry[] = [
     ["Cloudroom account", "sign in login email account sign out"],
     ["Plan & billing", "billing plan subscription invoices upgrade pro ultra payment cloud credits buy packs"],
     ["Connected", "github claude code codex logins connected"],
-    ["Invite friends", "invite friend referral share $400 credits"],
+    ["Partner program", "refer referral affiliate partner 40% earn commission link invite friend share"],
     ["Or connect your own Core", "self-hosted core url api token server"],
   ]),
   ...entries("analytics", undefined, [
@@ -189,6 +222,10 @@ const SETTINGS_SEARCH_ENTRIES: readonly SettingsSearchEntry[] = [
     ["Prompts", "analytics prompts hours of the week streak busiest hour punch card"],
     ["Skills", "analytics stats usage most used least used skill runs ridgeline"],
   ]),
+  ...entries("referrals", undefined, [
+    ["Refer a friend, earn 40% for life", "affiliate partner program referral link earn 40% payouts dub commissions"],
+    ["Auto-credit Monthly Wrapped", "referral affiliate wrapped share x link"],
+  ]),
   ...entries("machines", undefined, [
     [`${COMPUTER_TITLE} access`, "mac computer access cloud agents permission full read-only ask off"],
     ["Switch Mac", "switch open another mac computer you're looking at other macs remote"],
@@ -197,10 +234,6 @@ const SETTINGS_SEARCH_ENTRIES: readonly SettingsSearchEntry[] = [
     ["Server address", "url host remote"],
     ["Machine environment", "environment variables path gh_token shell"],
   ]),
-  ...entries("updates", undefined, [
-    ["Cloudroom daemon", "version update restart"],
-    ["Machine updates", "update version"],
-  ]),
   ...entries("marketplaces", undefined, [
     ["Plugin marketplaces", "extensions add store"],
   ]),
@@ -208,25 +241,15 @@ const SETTINGS_SEARCH_ENTRIES: readonly SettingsSearchEntry[] = [
   ...entries("command-guard", undefined, [
     ["Command Guard", "safety dangerous commands rm block protect"],
   ]),
+  ...entries("auto-compact", undefined, [
+    ["Auto-compact", "compact context window tokens threshold limit percentage"],
+  ]),
   ...entries("system-prompt", undefined, [
     ["Cloudroom system prompt", "instructions agents"],
   ]),
   ...entries("feature-prompts", undefined, [
     ["Thread naming", "feature prompts edit rules title rename name"],
     ["Prompt suggestions prompt", "feature prompts edit predict next prompt"],
-  ]),
-  ...entries("experiments", "Experiments", [
-    ["Changelog preview", "beta release notes"],
-    ["Multi-machine picker", "beta"],
-    ["Sidebar progressive disclosure", "beta"],
-    ["Timeline windowing", "beta performance"],
-    ["Hide Cloud suggestions", "laptop hints battery memory disk internet nudge"],
-  ]),
-  ...entries("community", "Community", [
-    ["Website", "blog"],
-    ["GitHub", "source code issues"],
-    ["Getting started", "docs help guide"],
-    ["Changelog", "release notes what's new"],
   ]),
 ];
 

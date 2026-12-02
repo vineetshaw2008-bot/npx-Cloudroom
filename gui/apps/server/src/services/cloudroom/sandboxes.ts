@@ -1,13 +1,13 @@
 import { AsyncLocalStorage } from "node:async_hooks";
 import { execFile, type ChildProcess } from "node:child_process";
-import { createHash } from "node:crypto";
-import { access, chmod, constants, mkdir, readdir, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
+import { createHash, randomUUID } from "node:crypto";
+import { access, chmod, constants, mkdir, readdir, readFile, realpath, rename, rm, stat, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
-import { basename, dirname, join, sep } from "node:path";
+import { basename, dirname, join, relative, sep } from "node:path";
 import { promisify } from "node:util";
 import { gzipSync } from "node:zlib";
 import type { HostDaemonContributedEnvEntry } from "@cloudroom/host-daemon-contract";
-import { cursorAuthFile, execPortableFile, findCliExecutable, killPortableProcess, spawnPortableProcess, tarCommand, userEnvironmentEntries } from "@cloudroom/process-utils";
+import { cursorAuthFile, execPortableFile, findCliExecutable, hermesHome, killPortableProcess, spawnPortableProcess, tarCommand, userEnvironmentEntries } from "@cloudroom/process-utils";
 import { rawThreadIdSchema, reasoningLevelSchema, COMPUTER, type ThreadCreateOrigin } from "@cloudroom/domain";
 import { z } from "zod";
 import { threadCreditMinutesSchema } from "./thread-credits.js";
@@ -46,7 +46,7 @@ const threadChangeSchema = z.object({
   thread: rawThreadIdSchema, session: z.string().regex(/^cr_[A-Za-z0-9_-]{1,80}$/), project: z.string(), project_name: z.string().nullable(),
   repository: z.string().nullable(), title: z.string().nullable(), state: z.enum(["open", "archived", "deleted", "local"]), sandbox: z.string().nullable(),
   harness: z.string().nullable(), model: z.string().nullable(), reasoning: z.string().nullable(), parent: z.string().nullable(),
-  parent_state: z.enum(["open", "closed"]).nullable(), loop: z.boolean(), pinned_at: z.string().nullable().optional().default(null), created_at: z.string(), woke_at: z.string().nullable(), updated_at: z.string(),
+  parent_state: z.enum(["open", "closed"]).nullable(), loop: z.boolean(), hidden: z.boolean().optional(), director: z.boolean().optional(), pinned_at: z.string().nullable().optional().default(null), created_at: z.string(), woke_at: z.string().nullable(), updated_at: z.string(),
 });
 export type ThreadChange = z.infer<typeof threadChangeSchema>;
 const threadPageSchema = z.object({ threads: z.array(threadChangeSchema), next: z.string(), more: z.boolean(), recheck_ms: z.number().int().positive().default(3_600_000), recheck_offline_ms: z.number().int().positive().default(600_000) });
@@ -71,7 +71,7 @@ export type SandboxTrigger = "app_launch" | "app_activity" | "composer" | "threa
 /** Why a sleeping thread wakes before any work is sent: the user opened it or started typing (ADR 0176), or its work
  *  leaves Cloud (`teleport_local`: Teleport to Local, Copy to Mac, Fork to Local), which may pass the credit limit once a day. */
 export type SandboxWakeTrigger = Extract<SandboxTrigger, "thread_typing" | "thread_view" | "teleport_local">;
-type FirstWake = { target?: "vps" | "cloud"; launch?: ThreadCreateOrigin; launcher?: string };
+type FirstWake = { target?: "vps" | "cloud"; launch?: ThreadCreateOrigin; launcher?: string; harness?: string; environment_id?: string | null };
 /** Logins the website keeps for every sandbox of an account (ADR 0145). */
 export type SandboxLogin = "claude" | "codex" | "pi" | "github" | "cursor" | "opencode" | "mcp" | "hermes" | "devin" | "kimi" | "antigravity" | "openclaw" | "agent-zero";
 /** GitHub projects also name their repository and cloud folder, so the website can build a template. */
@@ -143,7 +143,9 @@ export type CloudCapacity = "paid" | "priority";
 /** The account's Cloud Credits in the rolling 30 days (ADR 0307), for the sidebar card; null credits while metering is stale. */
 /** Plan credits used this credit period, when they refill (ADR 20261108-142517; null from older websites), and credits
  *  left in live packs (ADR 0317): 0 from older websites. */
-export type PlanUsage = { plan: string; credits: number | null; creditsLimit: number; resetsAt: string | null; extraCredits: number; extraCreditsTotal: number };
+export type PlanUsage = { plan: string; credits: number | null; creditsLimit: number; resetsAt: string | null; extraCredits: number; extraCreditsTotal: number; callEligible?: boolean;
+  /** Free's new Cloud threads left this month and in the rolling hour, null when uncapped or from older websites (scans fit in them, #2645). */
+  threadsLeft?: number | null; threadsHourLeft?: number | null };
 /** A thread family burning credits fast, shown under its top thread in the sidebar (docs/scopes/credit-burn.md): credits
  *  in the last hour, and how many subagents used most of them (0: the thread itself did). */
 export type CreditBurn = { credits: number; subagents: number };
@@ -182,6 +184,7 @@ const CONFIG_TAR_BUDGET = CONFIG_TAR_LIMIT - 1024 * 1024;
 const CONFIG_TAR_TIMEOUT_MS = 60_000;
 // Mac-built dependency and cache folders: useless on Linux, and tens of thousands of files that made tar time out (#214).
 const CONFIG_SKIP_DIRS = new Set([".venv", "venv", "__pycache__", ".pytest_cache", ".mypy_cache", ".ruff_cache", ".tox", ".next", ".turbo"]);
+const configSkipped = (name: string, isDir: boolean) => [".git", "node_modules", ".DS_Store"].includes(name) || (isDir && CONFIG_SKIP_DIRS.has(name));
 const codexAuthPath = () => join(process.env.CODEX_HOME || join(homedir(), ".codex"), "auth.json");
 export const hasMacCodexLogin = () => access(codexAuthPath()).then(() => true, () => false);
 /** Zero-process check for a local `gh` login on github.com; returns the handle when present in hosts.yml, never tokens. */
@@ -482,7 +485,7 @@ function withoutComments(text: string): string {
 
 /** This computer's Hermes login, API keys, and providers, or null when Hermes has none here. */
 async function macHermesLogin(): Promise<string | null> {
-  const home = process.env.HERMES_HOME || join(homedir(), ".hermes");
+  const home = hermesHome();
   const read = (file: string) => readFile(join(home, file), "utf8").catch(() => "");
   const [auth, env, config] = await Promise.all([read("auth.json"), read(".env").then(withoutComments), read("config.yaml").then(withoutComments)]);
   const login = Object.fromEntries(Object.entries({ auth, env, config }).filter(([, value]) => value.trim()));
@@ -609,8 +612,9 @@ export async function cursorKeyRejected(apiKey: string): Promise<boolean> {
 const output = async (command: string, args: string[]) => {
   try { return (await promisify(execFile)(command, args, { timeout: 10_000, windowsHide: true })).stdout.trim(); } catch { return ""; }
 };
-/** `reposUrl` comes with a login that reaches only the repos its owner picked: GitHub's page for changing them. */
-export const githubAccountSchema = z.object({ login: z.string(), name: z.string().nullable(), avatarUrl: z.string().nullable(), reposUrl: z.string().startsWith("https://github.com/").optional() });
+/** `reposUrl` comes with a login that reaches only the repos its owner picked: GitHub's page for changing them.
+ *  `missingWorkflowScope`: a classic `gh` login that can't push GitHub Actions workflow changes (#623). */
+export const githubAccountSchema = z.object({ login: z.string(), name: z.string().nullable(), avatarUrl: z.string().nullable(), reposUrl: z.string().startsWith("https://github.com/").optional(), missingWorkflowScope: z.boolean().optional() });
 export type GithubAccount = z.infer<typeof githubAccountSchema>;
 /** This Mac's GitHub CLI token, or "" when `gh` is missing or signed out. */
 export const macGithubToken = () => output("gh", ["auth", "token", "--hostname", "github.com"]);
@@ -673,46 +677,119 @@ export async function macGithubAccount(): Promise<{ login: string | null } | nul
   const yaml = await readFile(ghHostsPath(), "utf8").catch(() => "");
   return { login: parseGhHostsUser(yaml) };
 }
-/** The GitHub login sandboxes receive. Agents commit as the user, with the Mac's Git identity. */
+/** The GitHub login sandboxes receive. Agents commit with this computer's Git name, and with the GitHub account's
+ *  private email, never this computer's: the website uses that one only to remove it from older sandboxes. */
 export async function sandboxGithubLogin(token: string): Promise<string> {
   const [name, email] = await Promise.all([output("git", ["config", "--global", "user.name"]), output("git", ["config", "--global", "user.email"])]);
   return JSON.stringify({ token, ...(name ? { name } : {}), ...(email ? { email } : {}) });
 }
 
+export const skillsSourceSchema = z.object({ id: z.string(), name: z.string() });
+export type SkillsSource = z.infer<typeof skillsSourceSchema>;
+const configUploadReplySchema = z.union([
+  z.object({ skipped: z.literal(true), owner: skillsSourceSchema }),
+  z.object({ url: z.string().url(), owner: skillsSourceSchema.optional() }),
+]);
+const commitSigningSchema = z.object({ enabled: z.boolean(), publicKey: z.string().optional() });
+const cloudEnvironmentSummarySchema = z.object({
+  id: z.string(),
+  name: z.string(),
+  githubAccountId: z.string().nullable(),
+  matchOrgs: z.array(z.string()).default([]),
+  matchRepos: z.array(z.string()).default([]),
+  inheritSkills: z.boolean().default(true),
+  skills: z.array(z.string()).default([]),
+  updatedAt: z.string(),
+});
+const cloudGithubAccountSummarySchema = z.object({
+  id: z.string(),
+  login: z.string(),
+  name: z.string().nullable(),
+  avatarUrl: z.string().nullable(),
+  reposUrl: z.string().startsWith("https://github.com/").optional(),
+  missingWorkflowScope: z.boolean().optional(),
+  isDefault: z.boolean().optional(),
+});
 const environmentSchema = z.object({
   variables: z.array(z.object({ name: z.string(), hint: z.string() })), setup: z.string(),
   repos: z.array(z.string()).default([]), mcp: z.array(z.string()).default([]), available: z.array(z.string()).optional(), pushed: z.record(z.string(), z.number()).optional(), ids: z.record(z.string(), z.number()).optional(), login: z.string().optional(),
   loops: z.record(z.string(), z.number()).optional(),
   repoSync: z.array(z.object({ repo: z.string(), branch: z.string(), every: z.number(), on: z.boolean() })).default([]),
   branches: z.array(z.string()).optional(),
+  commitEmail: z.string().default(""),
+  commitSigning: commitSigningSchema.optional(),
+  skillsSource: skillsSourceSchema.optional(),
+  envId: z.string().nullable().optional(),
+  envName: z.string().optional(),
+  githubAccountId: z.string().nullable().optional(),
+  matchOrgs: z.array(z.string()).optional(),
+  matchRepos: z.array(z.string()).optional(),
+  inheritSkills: z.boolean().optional(),
+  skills: z.array(z.string()).optional(),
+  environments: z.array(cloudEnvironmentSummarySchema).optional(),
+  githubAccounts: z.array(cloudGithubAccountSummarySchema).optional(),
 });
 export type CloudEnvironment = z.infer<typeof environmentSchema>;
+const envIdField = z.string().nullable().optional();
 export const cloudEnvironmentRequestSchema = z.discriminatedUnion("action", [
-  z.object({ action: z.literal("get") }),
-  z.object({ action: z.literal("set"), variables: z.record(z.string(), z.string()) }),
-  z.object({ action: z.literal("remove"), name: z.string().min(1) }),
-  z.object({ action: z.literal("setup"), setup: z.string() }),
-  z.object({ action: z.literal("addRepo"), repo: z.string().min(1) }),
-  z.object({ action: z.literal("removeRepo"), repo: z.string().min(1) }),
-  z.object({ action: z.literal("githubRepos") }),
+  z.object({ action: z.literal("get"), envId: envIdField }),
+  z.object({ action: z.literal("set"), envId: envIdField, variables: z.record(z.string(), z.string()) }),
+  z.object({ action: z.literal("remove"), envId: envIdField, name: z.string().min(1) }),
+  z.object({ action: z.literal("setup"), envId: envIdField, setup: z.string() }),
+  z.object({ action: z.literal("commitEmail"), envId: envIdField, email: z.string().max(1000) }),
+  z.object({ action: z.literal("commitSigning"), envId: envIdField, mode: z.enum(["enable", "disable", "rotate"]) }),
+  z.object({ action: z.literal("addRepo"), envId: envIdField, repo: z.string().min(1) }),
+  z.object({ action: z.literal("removeRepo"), envId: envIdField, repo: z.string().min(1) }),
+  z.object({ action: z.literal("githubRepos"), envId: envIdField }),
   // RepoSync (docs/scopes/repo-sync.md): one repo's row, and the branches its picker offers.
-  z.object({ action: z.literal("repoSync"), repo: z.string().min(1), on: z.boolean().optional(), branch: z.string().min(1).optional(), every: z.number().optional(), remove: z.boolean().optional() }),
-  z.object({ action: z.literal("githubBranches"), repo: z.string().min(1) }),
+  z.object({ action: z.literal("repoSync"), envId: envIdField, repo: z.string().min(1), on: z.boolean().optional(), branch: z.string().min(1).optional(), every: z.number().optional(), remove: z.boolean().optional() }),
+  z.object({ action: z.literal("githubBranches"), envId: envIdField, repo: z.string().min(1) }),
+  // Multiple named Cloud environments (ADR 20261201-163000).
+  z.object({ action: z.literal("createEnv"), name: z.string().min(1).max(80), githubAccountId: z.string().nullable().optional(), matchOrgs: z.array(z.string()).optional(), matchRepos: z.array(z.string()).optional(), inheritSkills: z.boolean().optional(), skills: z.array(z.string()).optional() }),
+  z.object({ action: z.literal("updateEnv"), envId: z.string().min(1), name: z.string().min(1).max(80).optional(), githubAccountId: z.string().nullable().optional(), matchOrgs: z.array(z.string()).optional(), matchRepos: z.array(z.string()).optional(), inheritSkills: z.boolean().optional(), skills: z.array(z.string()).optional() }),
+  z.object({ action: z.literal("deleteEnv"), envId: z.string().min(1) }),
+  z.object({ action: z.literal("removeGithubAccount"), envId: envIdField, accountId: z.string().min(1) }),
 ]);
 /** One MCP server in Claude Code's format, as the website stores it for sandboxes. */
 export type McpServer = { type: "stdio"; command: string; args: string[]; env: Record<string, string> } | { type: "http" | "sse"; url: string; headers: Record<string, string> };
-type McpChange = { action: "mcp"; servers: Record<string, McpServer>; remove: string[] };
+type McpChange = { action: "mcp"; envId?: string | null; servers: Record<string, McpServer>; remove: string[] };
 export type CloudEnvironmentRequest = z.infer<typeof cloudEnvironmentRequestSchema>;
+
+let cachedMacVars: { values: Record<string, string>; at: number } | null = null;
+let readingMacVars: Promise<Record<string, string> | null> | null = null;
+
+/** Reads API keys, tokens, and secrets exported in this computer's login shell (ADR 0130).
+ *  Returns `null` when the shell fails, times out, or omits the marker so fail-closed callers can skip instead of
+ *  publishing unscrubbed text. Successful reads may be reused for up to `maxAgeMs`. */
+export async function readMacVariables(options?: { maxAgeMs?: number }): Promise<Record<string, string> | null> {
+  const maxAgeMs = options?.maxAgeMs ?? 0;
+  if (maxAgeMs > 0 && cachedMacVars && Date.now() - cachedMacVars.at < maxAgeMs) return cachedMacVars.values;
+  if (process.platform === "win32") {
+    try {
+      const values = secretVariables(userEnvironmentEntries());
+      cachedMacVars = { values, at: Date.now() };
+      return values;
+    } catch {
+      return null;
+    }
+  }
+  return readingMacVars ??= (async () => {
+    const marker = "__CLOUDROOM_ENV__";
+    const run = promisify(execFile)(process.env.SHELL || "/bin/zsh", ["-ilc", `printf '${marker}\\0'; env -0`], { timeout: 15_000, maxBuffer: 8 * 1024 * 1024 });
+    run.child.stdin?.end();
+    const output = await run.then((result) => result.stdout, () => null);
+    if (output === null) return null;
+    const at = output.indexOf(`${marker}\0`);
+    if (at < 0) return null;
+    const values = secretVariables(output.slice(at + marker.length + 1).split("\0"));
+    cachedMacVars = { values, at: Date.now() };
+    return values;
+  })().finally(() => { readingMacVars = null; });
+}
 
 /** API keys, tokens, and secrets exported in this Mac's login shell (say, ~/.zshrc): what local agents get (ADR 0130). */
 export async function macVariables(): Promise<Record<string, string>> {
-  // Windows apps get the user's variables from the system, not from a shell profile.
-  if (process.platform === "win32") return secretVariables(userEnvironmentEntries());
-  const marker = "__CLOUDROOM_ENV__";
-  const run = promisify(execFile)(process.env.SHELL || "/bin/zsh", ["-ilc", `printf '${marker}\\0'; env -0`], { timeout: 15_000, maxBuffer: 8 * 1024 * 1024 });
-  run.child.stdin?.end();
-  const output = await run.then(result => result.stdout, () => "");
-  return secretVariables(output.slice(output.indexOf(`${marker}\0`) + marker.length + 1).split("\0"));
+  return (await readMacVariables()) ?? {};
 }
 
 function secretVariables(entries: string[]): Record<string, string> {
@@ -740,7 +817,7 @@ export async function macSkills(): Promise<MacSkill[]> {
   return [...found.values()].sort((a, b) => a.name.localeCompare(b.name));
 }
 
-type ConfigPathFiles = { files: string[]; bytes: number; skipped: number };
+type ConfigPathFiles = { files: string[]; bytes: number; skipped: number; leftOut: string[] };
 
 class ConfigTarError extends CloudroomError {
   constructor(message: string, readonly transient: boolean) { super(message); }
@@ -764,6 +841,7 @@ async function configFiles(home: string, paths: string[]): Promise<ConfigPathFil
   const files: string[] = [];
   let bytes = 0;
   let skipped = 0;
+  const leftOut: string[] = [];
   for (const path of paths) {
     const root = await realpath(join(home, path)).catch(() => null);
     if (!root) { skipped += 1; continue; }
@@ -775,6 +853,12 @@ async function configFiles(home: string, paths: string[]): Promise<ConfigPathFil
       const info = await stat(full).catch(() => null);
       if (!info) { skipped += 1; return; }
       if (!info.isFile() && !info.isDirectory()) return;
+      // A link such as `env -> .venv` resolves into a skipped folder, so it stays out like the folder; Settings names both (#214).
+      const real = relative(root, target).split(sep);
+      if (entry !== path && (configSkipped(basename(entry), info.isDirectory()) || real.some((part, i) => configSkipped(part, i < real.length - 1 || info.isDirectory())))) {
+        leftOut.push(basename(entry));
+        return;
+      }
       const tarPath = entry.split(sep).join("/");
       if (info.isFile()) {
         if (!fitsUstarPath(tarPath) || !await access(full, constants.R_OK).then(() => true, () => false)) { skipped += 1; return; }
@@ -782,7 +866,6 @@ async function configFiles(home: string, paths: string[]): Promise<ConfigPathFil
         bytes += 512 + Math.ceil(info.size / 512) * 512;
         return;
       }
-      if (entry !== path && CONFIG_SKIP_DIRS.has(basename(entry))) return;
       const names = await readdir(full).catch(() => null);
       if (!names) { skipped += 1; return; }
       if (fitsUstarPath(tarPath)) {
@@ -791,13 +874,13 @@ async function configFiles(home: string, paths: string[]): Promise<ConfigPathFil
       }
       ancestors.add(target);
       for (const name of names) {
-        if (![".git", "node_modules", ".DS_Store"].includes(name)) await visit(join(entry, name));
+        if (![".git", ".DS_Store"].includes(name)) await visit(join(entry, name));
       }
       ancestors.delete(target);
     };
     await visit(path);
   }
-  return { files, bytes, skipped };
+  return { files, bytes, skipped, leftOut };
 }
 
 type ExecFileError = Error & {
@@ -968,7 +1051,15 @@ export class SandboxDirectory {
   /** Gets the token the website refused as signed out, so the app signs out too and asks to sign in again. */
   onSignedOut: (token: string) => void = () => {};
   /** `woke` runs after each wake, so the Mac helper lists the new sandbox now instead of at its next minute check. */
-  constructor(readonly account: () => Promise<SandboxAccount | null>, private readonly woke: (thread: string) => void = () => {}) {}
+  constructor(
+    readonly account: () => Promise<SandboxAccount | null>,
+    private readonly woke: (thread: string) => void = () => {},
+    private readonly copiedFile = "",
+    private readonly computer: () => Promise<SkillsSource | null> = async () => null,
+  ) {}
+
+  /** This computer's stable identity for single-owner Cloud skills sync, or null when unavailable. */
+  computerIdentity(): Promise<SkillsSource | null> { return this.computer().catch(() => null); }
 
   /** Aborted by each reset (#1940): requests sent before an account switch or sign-out never fill the next one's state. */
   private session = new AbortController();
@@ -1055,13 +1146,27 @@ export class SandboxDirectory {
     return z.object({ sent: z.boolean() }).parse(await this.call({}, "usage-request"));
   }
 
-  /** The member's friend invite codes. `create` makes one more (ADR 0169). */
-  async invites(action: "list" | "create") {
-    const value = await this.call({ action }, "invites");
-    const joined = z.object({ name: z.string().nullable(), at: z.string() }).optional();
-    return z.object({ codes: z.array(z.object({ code: z.string(), used: z.boolean(), url: z.string().optional(), joined })), left: z.number(), created: z.string().nullable(), waiting: z.number().nullable().default(null) }).parse(value);
+  /** The member's 40% lifetime affiliate link and earnings summary from Dub Partners. */
+  async referrals(action: "get" | "create") {
+    const value = await this.call({ action }, "referrals");
+    return z.object({
+      available: z.boolean().default(true),
+      joined: z.boolean(),
+      link: z.string().nullable(),
+      monthlyCents: z.number().default(0),
+      totalEarnedCents: z.number().default(0),
+      pendingCents: z.number().default(0),
+      payingCount: z.number().default(0),
+      signupsCount: z.number().default(0),
+      recent: z.array(z.object({
+        id: z.string(),
+        kind: z.enum(["sale", "lead"]),
+        earningsCents: z.number(),
+        status: z.string(),
+        createdAt: z.string(),
+      })).default([]),
+    }).parse(value);
   }
-
   popups(body: Record<string, string>): Promise<unknown> {
     return this.call(body, "popups");
   }
@@ -1071,7 +1176,12 @@ export class SandboxDirectory {
     return z.object({ top: z.number().nullable() }).parse(await this.call({ month }, "wrapped")).top;
   }
 
-  /** Whether the website ranks this account in the bottom 20% by skills run per agent (docs/scopes/skill-suggestions.md). */
+  /** Monthly Wrapped: uploads the 2:1 X-card PNG and returns its public share URL (docs/scopes/wrapped.md). */
+  async wrappedShare(input: { month: string; image: string; ref?: string | null }): Promise<string> {
+    return z.object({ url: z.string().url() }).parse(await this.call({ action: "share", ...input }, "wrapped")).url;
+  }
+
+  /** Whether the website ranks this account in the bottom 30% by skills run per agent (docs/scopes/skill-suggestions.md). */
   async skillBottom(): Promise<boolean> {
     return z.object({ bottom: z.boolean() }).parse(await this.call({}, "skill-rank")).bottom;
   }
@@ -1122,16 +1232,20 @@ export class SandboxDirectory {
       headers: { Authorization: auth, "Content-Type": "application/json" },
       body: JSON.stringify({ action: "upload", bytes: file.size }),
     });
-    const upload = await uploadRes.json().catch(() => ({})) as { key?: unknown; url?: unknown; error?: unknown };
+    const upload = await uploadRes.json().catch(() => ({})) as { key?: unknown; url?: unknown; error?: unknown; code?: unknown };
     if (!uploadRes.ok || typeof upload.key !== "string" || typeof upload.url !== "string") {
-      throw new CloudroomError(typeof upload.error === "string" ? upload.error : `The website returned HTTP ${uploadRes.status}.`);
+      throw new CloudroomError(
+        typeof upload.error === "string" ? upload.error : `The website returned HTTP ${uploadRes.status}.`,
+        uploadRes.status,
+        typeof upload.code === "string" ? upload.code : null,
+      );
     }
     const putRes = await fetch(upload.url, {
       method: "PUT", redirect: "error", signal: AbortSignal.timeout(60_000),
       headers: { "Content-Length": String(file.size) },
       body: Buffer.from(await file.arrayBuffer()),
     });
-    if (!putRes.ok) throw new CloudroomError(`Backup audio upload failed (HTTP ${putRes.status}).`);
+    if (!putRes.ok) throw new CloudroomError(`Backup audio upload failed (HTTP ${putRes.status}).`, putRes.status, "r2_upload_failed");
     return await this.readTranscriptionResponse(
       await fetch(url, {
         method: "POST", redirect: "error", signal: AbortSignal.timeout(110_000),
@@ -1147,9 +1261,13 @@ export class SandboxDirectory {
   }
 
   private async readTranscriptionResponse(response: Response): Promise<string> {
-    const value = await response.json().catch(() => ({})) as { text?: unknown; error?: unknown };
+    const value = await response.json().catch(() => ({})) as { text?: unknown; error?: unknown; code?: unknown };
     if (!response.ok || typeof value.text !== "string") {
-      throw new CloudroomError(typeof value.error === "string" ? value.error : `The website returned HTTP ${response.status}.`);
+      throw new CloudroomError(
+        typeof value.error === "string" ? value.error : `The website returned HTTP ${response.status}.`,
+        response.status,
+        typeof value.code === "string" ? value.code : null,
+      );
     }
     return value.text;
   }
@@ -1162,11 +1280,18 @@ export class SandboxDirectory {
   /** `known`: the view is the website's answer, so it says whether the thread runs on the VPS. */
   private remember(view: View, known = true): View {
     this.views.set(view.thread, view);
-    if (known) this.placed.set(view.thread, view.vps === true);
+    if (known) {
+      this.placed.set(view.thread, view.vps === true);
+      this.forgotten.delete(view.thread);
+      this.recheckedAt.delete(view.thread);
+    }
     return view;
   }
 
   private awake = new Map<string, { origin: string; token: string }>();
+  private recheckedAt = new Map<string, number>();
+  private forgetSeq = 0;
+  private readonly forgotten = new Map<string, number>();
   awakeSandboxes(): { thread: string; url: string; token: string }[] {
     const awake = new Map([...this.awake].map(([thread, { origin, token }]) => [thread, { thread, url: origin, token }]));
     for (const view of this.views.values()) {
@@ -1187,22 +1312,29 @@ export class SandboxDirectory {
   private async awakeList(fresh = false): Promise<Map<string, { origin: string; token: string }>> {
     if (!fresh && Date.now() < this.awakeNext) return this.awake;
     if (!this.awakeCheck) {
+      const checkedSeq = this.forgetSeq;
+      const checked = [...this.forgotten.keys()];
       const check: Promise<void> = this.call({ action: "awake" }).then(value => awakeSchema.parse(value)).then(listed => {
         if (this.awakeCheck !== check) return;
         const before = this.awake.size;
+        const now = Date.now();
         this.awake = new Map(listed.sandboxes.map(({ thread, origin, token }) => [thread, { origin, token }]));
+        this.recheckedAt = new Map(listed.sandboxes.map(({ thread }) => [thread, now]));
+        for (const [thread, seq] of this.forgotten) if (seq <= checkedSeq) this.forgotten.delete(thread);
         if (this.refused && (this.awake.has(this.refused.thread) || (this.refused.code === CONCURRENT_LIMIT && this.awake.size < before))) this.refused = null;
         if (this.awake.size < before) for (const [thread, waiting] of this.backoff) if (waiting.refusal?.code === CONCURRENT_LIMIT) this.backoff.delete(thread);
         this.awakeChecks++;
         if (listed.runs.length) this.onRuns(listed.runs);
         this.awakeEvery = listed.recheck_ms;
         this.awakeIssue = null;
-        this.awakeNext = Date.now() + (Date.now() < this.soonUntil ? SOON_MS : listed.recheck_ms);
+        this.awakeNext = now + (now < this.soonUntil ? SOON_MS : listed.recheck_ms);
       }, (error: unknown) => {
         if (this.awakeCheck !== check) return;
+        const now = Date.now();
+        for (const thread of checked) this.recheckedAt.set(thread, now);
+        for (const thread of this.forgotten.keys()) this.recheckedAt.set(thread, now);
         this.awakeIssue = error instanceof CloudroomError ? error : new CloudroomError("The website's list of awake cloud sandboxes was unreadable.");
-        this.awakeChecks++;
-        this.awakeNext = Date.now() + Math.min(this.awakeEvery, 10_000);
+        this.awakeNext = now + Math.min(this.awakeEvery, 10_000);
       }).finally(() => { if (this.awakeCheck === check) this.awakeCheck = null; });
       this.awakeCheck = check;
     }
@@ -1241,7 +1373,13 @@ export class SandboxDirectory {
     let view = this.views.get(thread);
     const place = placeOf(thread, project);
     if (!wake && view?.state !== "awake") {
-      const found = (await this.awakeList(fresh)).get(thread);
+      // A locally forgotten sandbox (e.g. after a transient 502) must recheck with the website before being treated as asleep,
+      // rate-limited to at most once per 10 s after a recent awake confirmation so a 502 storm can't hammer /sandboxes.
+      const forgotten = this.forgotten.has(thread);
+      if (forgotten && !fresh && Date.now() - (this.recheckedAt.get(thread) ?? 0) < 10_000) {
+        throw new CloudroomConnectionError("Waiting to recheck the cloud sandbox.");
+      }
+      const found = (await this.awakeList(fresh || forgotten)).get(thread);
       if (found) view = this.remember({ thread, state: "awake", generation: view?.generation ?? 0, issue: null, ...found }, false);
       else if (this.awakeIssue) throw this.awakeIssue;
     }
@@ -1257,14 +1395,19 @@ export class SandboxDirectory {
     }
     let pending = this.wakes.get(thread);
     if (!pending) {
+      let fresh = false;
       this.wakeStarts.set(thread, Date.now());
       // The Mac's harness versions: the sandbox upgrades to them before its agent starts (ADR 0133).
       pending = macHarnessVersions().then(harnesses => {
         this.wakeHarnesses.set(thread, harnesses);
         const hints = this.firstWake.get(thread), from = this.keySource(thread);
+        fresh = hints !== undefined;
         return this.call({ action: "wake", ...place, ...hints, ...(from ? { from } : {}), ...(parent ? { parent } : {}), harnesses, ...(this.backoff.has(thread) && !exit ? { trigger: "retry" } : trigger ? { trigger } : {}) });
       }).then(value => this.remember(viewSchema.parse(value))).then(view => {
         this.firstWake.delete(thread);
+        // A new thread used one of Free's threads this month: count it now, not at the next usage check (#2645).
+        const usage = this.usage?.value, less = (left?: number | null) => typeof left === "number" ? Math.max(0, left - 1) : left;
+        if (fresh && this.usage && usage) this.usage = { ...this.usage, value: { ...usage, threadsLeft: less(usage.threadsLeft), threadsHourLeft: less(usage.threadsHourLeft) } };
         this.woke(view.thread);
         this.backoff.delete(thread);
         this.capped.delete(thread);
@@ -1280,12 +1423,17 @@ export class SandboxDirectory {
         const quick = tries <= 3 && error instanceof CloudroomError && error.status === null;
         // A thread moving to Cloud continues there in about a minute: keep checking.
         const moving = error instanceof CloudroomError && error.code === "sandbox_moving";
+        // Restores finish in ~15-120 s on a healthy server, so cap their backoff at 15 s instead of 60 s.
+        const restoring = error instanceof CloudroomError && error.code === "sandbox_restoring";
         // A server back from a restart takes it within a minute, not up to 5.
         const wait = error instanceof CloudroomError && WAIT_CODES.has(error.code ?? "");
-        const delay = quick ? 2_000 : moving ? 5_000 : Math.min(Math.max(previous?.delay ?? 0, 2_500) * 2, wait ? 60_000 : 300_000);
+        const delay = quick ? 2_000 : moving ? 5_000 : Math.min(Math.max(previous?.delay ?? 0, 2_500) * 2, restoring ? 15_000 : wait ? 60_000 : 300_000);
         // Out of Cloud Credits: wait until the minute mode check sees credits again (checkMode clears it), not every 5 minutes.
         const held = error instanceof CloudroomError && error.code === USAGE_LIMIT;
-        this.backoff.set(thread, { until: held ? Infinity : Date.now() + delay, delay, tries, refusal: error instanceof CloudroomError && (error.status !== null || wait) ? error : null });
+        // Free's monthly thread cap lifts only at its reset, an upgrade, or bought credits (liftFreeCap): wait for those,
+        // not every 5 minutes for weeks (David, 2026-11-26).
+        const capped = error instanceof CloudroomError && error.code === AGENT_LIMIT ? this.freeCapResetAt() : null;
+        this.backoff.set(thread, { until: held ? Infinity : capped ?? Date.now() + delay, delay, tries, refusal: error instanceof CloudroomError && (error.status !== null || wait) ? error : null });
         throw error;
       }).finally(() => this.wakes.delete(thread));
       this.wakes.set(thread, pending);
@@ -1331,6 +1479,8 @@ export class SandboxDirectory {
   /** The account's place in the cloud queue, or a blocked region: new Cloud threads wait (docs/scopes/public-launch.md).
    *  Null when it may start them. Refreshed with forNewThreads(). */
   cloudQueue(): CloudQueue | null { return this.queue; }
+  /** When the website last answered the mode check behind cloudQueue(); null before its first answer (#3208). */
+  cloudQueueAt(): number | null { return this.mode?.at ?? null; }
   private capacity: CloudCapacity | null = null;
   /** Non-null when Metal capacity is temporarily reserved for higher plans and this account's tier waits. */
   cloudCapacity(): CloudCapacity | null { return this.capacity; }
@@ -1378,19 +1528,35 @@ export class SandboxDirectory {
     return refused && Date.now() - refused.at < 360_000 && day(refused.at) === day(Date.now()) ? refused.message : null;
   }
   /** The only API keys a thread's sandbox gets (a Cloud loop's pick, ADR 0342); null for every key, and undefined when
-   *  the website has no sandbox row for the thread. */
-  async loopSecrets(thread: string): Promise<string[] | null | undefined> {
+   *  the website has no sandbox row for the thread. `confirmed`, for checks that allow on null: undefined too unless the
+   *  website says it found the row, as the Mac helper requires (core/src/helper/jobs.rs `limited`). */
+  async loopSecrets(thread: string, confirmed = false): Promise<string[] | null | undefined> {
     const { secrets, found } = z.object({ secrets: z.array(z.string()).nullable(), found: z.boolean().optional() }).parse(await this.call({ action: "secrets", thread }));
-    return found === false ? undefined : secrets;
+    return found === false || (confirmed && found !== true) ? undefined : secrets;
   }
   /** Whether this run last saw the sandbox awake, without asking the website. */
   isAwake(thread: string): boolean { return this.views.get(thread)?.state === "awake" || this.awake.has(thread); }
+  hasAwakeIssue(): boolean { return this.awakeIssue !== null; }
+  isForgotten(thread: string): boolean { return this.forgotten.has(thread); }
 
   private plan: string | null = null;
   currentPlan(): string | null { return this.plan; }
   private usage: { value: PlanUsage | null; next: number } | null = null;
   private usageRefresh: Promise<void> | null = null;
   private lastForcedUsageAt = 0;
+  /** When Free's monthly thread cap resets: with its credits (ADR 20261124-160120). An hour from now when not known yet. */
+  private freeCapResetAt(): number {
+    const reset = Date.parse(this.usage?.value?.resetsAt ?? "");
+    return Number.isFinite(reset) && reset > Date.now() ? reset : Date.now() + 3_600_000;
+  }
+  /** Free's Cloud is used up, so the new-thread screen warns before a send: its credits, or its monthly thread cap, which
+   *  this app learns from a refused start. `resetsAt`: when both come back. Null for paid plans and while Cloud is open. */
+  cloudLimit(): { kind: "credits" | "threads"; resetsAt: string | null } | null {
+    if (this.plan !== "free") return null;
+    const resetsAt = this.usage?.value?.resetsAt ?? null;
+    if (this.limit?.on) return { kind: "credits", resetsAt };
+    return this.capped.size > 0 && !(Date.parse(resetsAt ?? "") <= Date.now()) ? { kind: "threads", resetsAt } : null;
+  }
   /** Forgets Free's monthly thread cap (`cloud_agent_limit`, ADR 20261124-160120): refusals, waits, and capped threads. */
   private liftFreeCap(): void {
     if (this.refused?.code === AGENT_LIMIT) this.refused = null;
@@ -1402,7 +1568,7 @@ export class SandboxDirectory {
     this.usageRefresh = this.call({ action: "usage" }).then((value) => {
       // A website without credits (say, rolled back) shows no card rather than old units.
       const parsed = z.object({ plan: z.string(), credits: z.number().nullable(), credits_limit: z.number(), resets_at: z.string().nullable().catch(null),
-        extra_credits: z.number().catch(0), extra_credits_total: z.number().catch(0) }).safeParse(value);
+        extra_credits: z.number().catch(0), extra_credits_total: z.number().catch(0), call_eligible: z.boolean().optional(), threads_left: z.number().nullable().catch(null), threads_hour_left: z.number().nullable().catch(null) }).safeParse(value);
       const recheck = z.object({ recheck_seconds: z.number().default(600) }).parse(value).recheck_seconds;
       // The website returns awake families above its low mark, and marks the hot ones. A line, once shown, stays
       // until its family drops below that mark, so it never blinks on and off. Older websites send none; `null` means
@@ -1413,7 +1579,8 @@ export class SandboxDirectory {
       if (parsed.success && parsed.data.plan === "free" && parsed.data.extra_credits > 0) this.liftFreeCap();
       this.usage = {
         value: parsed.success ? { plan: parsed.data.plan, credits: parsed.data.credits, creditsLimit: parsed.data.credits_limit, resetsAt: parsed.data.resets_at,
-          extraCredits: parsed.data.extra_credits, extraCreditsTotal: parsed.data.extra_credits_total } : null,
+          extraCredits: parsed.data.extra_credits, extraCreditsTotal: parsed.data.extra_credits_total, callEligible: parsed.data.call_eligible ?? parsed.data.plan !== "free",
+          threadsLeft: parsed.data.threads_left, threadsHourLeft: parsed.data.threads_hour_left } : null,
         next: Date.now() + Math.max(recheck, 60) * 1000,
       };
     }, () => { this.usage = { value: this.usage?.value ?? null, next: Date.now() + RECHECK_MS }; }).finally(() => { this.usageRefresh = null; });
@@ -1447,6 +1614,11 @@ export class SandboxDirectory {
   /** When the account's credits were used, hour by hour (Settings → Analytics). Asked only while that page is open. */
   async usageWave(): Promise<unknown> {
     return z.object({ wave: z.unknown() }).parse(await this.call({ action: "usage_wave" })).wave ?? null;
+  }
+
+  /** `room-cli usage [--days | --threads | THREAD_ID]` on this computer: the website's answer, as Cloud threads get it. */
+  async usageView(view?: string): Promise<unknown> {
+    return this.call({ action: "usage_view", ...(view ? { view } : {}) });
   }
 
   /** One Cloud thread's billed credits and its sandbox's CPU per minute, for the purpose card. Asked when it opens. */
@@ -1489,9 +1661,12 @@ export class SandboxDirectory {
     this.mcpDigest = "";
     this.deepapiNext = 0;
     this.deepapi = null;
+    this.deepapiKey = null;
     this.views.clear();
     this.burning.clear();
     this.awake = new Map();
+    this.recheckedAt.clear();
+    this.forgotten.clear();
     this.awakeNext = 0;
     this.awakeIssue = null;
     this.awakeCheck = null;
@@ -1515,13 +1690,25 @@ export class SandboxDirectory {
     this.configAt = 0;
     this.configDigest = "";
     this.configIssue = null;
+    this.configLeftOut = [];
+    this.configOwner = null;
     // The next sign-in asks again whether the website lists threads, instead of keeping an old "no" for an hour.
     this.threadsSupport = null;
     this.threadsFailed = 0;
   }
 
   /** A broken stream or failed request may mean the sandbox went to sleep; look it up again next time. */
-  forget(thread: string): void { this.views.delete(thread); this.awake.delete(thread); }
+  forget(thread: string): void {
+    this.views.delete(thread);
+    this.awake.delete(thread);
+    this.forgotten.set(thread, ++this.forgetSeq);
+  }
+  private drop(thread: string): void {
+    this.views.delete(thread);
+    this.awake.delete(thread);
+    this.forgotten.delete(thread);
+    this.recheckedAt.delete(thread);
+  }
   /** What the website says the thread's sandbox is doing. Never wakes it; the answer isn't kept. */
   async state(thread: string): Promise<View["state"]> { return viewSchema.parse(await this.call({ action: "lookup", thread })).state; }
 
@@ -1576,11 +1763,16 @@ export class SandboxDirectory {
     // A refused start shows its reason, never "Reconnecting…" (F#6505); unlike WAIT_CODES it keeps its own retry.
     return refusal && (WAIT_CODES.has(refusal.code ?? "") || startRefused(refusal) || refusal.code === BUDGET_LIMIT) && !this.isAwake(thread) ? refusal.message : null;
   }
+  /** Whether a Cloud start is held by a plan limit, credits, queue, or region block (not a silent failure). */
+  isStartRefused(thread: string): boolean {
+    const refusal = this.backoff.get(thread)?.refusal;
+    return Boolean(refusal && (startRefused(refusal) || refusal.code === BUDGET_LIMIT) && !this.isAwake(thread));
+  }
 
   /** Saves a thread's title, project name, harness, model, Core session ID, and the thread that started it on the
    *  website (ADR 0182, 0239, 0256). A `v: 2` label (#237) changes only the fields it sends, and its session only fills
    *  an empty one; the whole label is for websites before that. */
-  async label(thread: string, label: { title?: string | null; project_name?: string | null; project?: string; session?: string; harness?: string; model?: string | null; parent?: string | null; moved?: true; v?: 2 }): Promise<boolean> {
+  async label(thread: string, label: { title?: string | null; project_name?: string | null; project?: string; session?: string; harness?: string; model?: string | null; parent?: string | null; moved?: true; pinned_at?: string | null; hidden?: boolean; v?: 2 }): Promise<boolean> {
     return z.object({ saved: z.boolean() }).catch({ saved: false }).parse(await this.call({ action: "label", thread, ...label })).saved;
   }
   /** The account's Cloud threads changed since `since` (#237), `null` for all of them, 500 a page. */
@@ -1620,12 +1812,12 @@ export class SandboxDirectory {
   async markLocal(thread: string, session: string): Promise<boolean> {
     return z.object({ saved: z.boolean() }).catch({ saved: false }).parse(await this.call({ action: "local", thread, session })).saved;
   }
-  async archive(thread: string): Promise<void> { this.forget(thread); await this.call({ action: "archive", thread }); }
+  async archive(thread: string): Promise<void> { this.drop(thread); await this.call({ action: "archive", thread }); }
   async refreshCodex(thread: string): Promise<void> { await this.call({ action: "codex", thread }); }
   async refreshGithub(thread: string): Promise<void> { await this.call({ action: "github", thread }); }
   /** An unarchive right after an archive finds the sandbox busy until the archive ends (up to ~60 s), so keep trying. */
   async restore(thread: string, session?: string): Promise<void> {
-    this.forget(thread);
+    this.drop(thread);
     this.backoff.delete(thread);
     for (let tries = 1; ; tries++) {
       // `session`: the one the user restored, so its loops the archive paused run again (#237; older websites ignore it).
@@ -1635,7 +1827,7 @@ export class SandboxDirectory {
     }
   }
   async remove(thread: string): Promise<void> {
-    this.forget(thread);
+    this.drop(thread);
     const reply = await this.call({ action: "remove", thread }) as { thread?: unknown; state?: unknown };
     if (reply.thread !== thread || reply.state !== "deleted") {
       throw new CloudroomConnectionError("The website returned an unexpected sandbox removal reply.");
@@ -1646,23 +1838,40 @@ export class SandboxDirectory {
   /** A `background` save (not one the user just asked for) is dropped while the login is disconnected (ADR 0327).
    *  `chosen` marks a GitHub login the user just connected by hand: only that may replace a picked-repos login (#2084).
    *  Answers whether the website now holds the value. */
-  saveLogin(name: SandboxLogin, value: string, only?: AccountRequest, background = false, chosen = false): Promise<boolean> {
+  saveLogin(
+    name: SandboxLogin,
+    value: string,
+    only?: AccountRequest,
+    background = false,
+    chosen = false,
+    extra?: { accountMode?: "add"; envId?: string | null },
+  ): Promise<boolean> {
     const signal = this.session.signal;
     return this.withLogins(async () => {
       if (background && (await this.skipLogins()).has(name)) return false;
-      await this.putLogin(name, value, only ?? await this.bind(signal), chosen);
+      await this.putLogin(name, value, only ?? await this.bind(signal), chosen, extra);
       return true;
     });
   }
 
-  private async putLogin(name: SandboxLogin, value: string, only: AccountRequest, chosen = false): Promise<void> {
+  private async putLogin(
+    name: SandboxLogin,
+    value: string,
+    only: AccountRequest,
+    chosen = false,
+    extra?: { accountMode?: "add"; envId?: string | null },
+  ): Promise<void> {
     const digest = createHash("sha256").update(value).digest("hex");
-    // Explicit user actions (`chosen`) always upload, even if this computer sent the same login earlier and another computer disconnected it.
-    if (!chosen && this.uploaded.get(name) === digest) return;
+    // Explicit user actions (`chosen` or adding another GitHub account) always upload.
+    if (!chosen && !extra?.accountMode && this.uploaded.get(name) === digest) return;
     const session = this.session.signal;
-    await this.call(chosen ? { name, value, chosen } : { name, value }, "logins", only);
+    const body: Record<string, unknown> = { name, value };
+    if (chosen) body.chosen = true;
+    if (extra?.accountMode) body.accountMode = extra.accountMode;
+    if (extra?.envId) body.envId = extra.envId;
+    await this.call(body, "logins", only);
     // A caller-bound save outlives a reset, but its digest never fills the next account's cache.
-    if (!session.aborted) this.uploaded.set(name, digest);
+    if (!session.aborted && !extra?.accountMode) this.uploaded.set(name, digest);
   }
 
   /** The account's Codex accounts, which only the website renews (codex-accounts.ts). Sent to `account` or nowhere. */
@@ -1673,12 +1882,19 @@ export class SandboxDirectory {
   /** The account's Cloud environment, shared with the website: variables (names only), repos, and the setup script. */
   async environment(request: CloudEnvironmentRequest | McpChange): Promise<CloudEnvironment> {
     const environment = environmentSchema.parse(await this.call(request, "environment"));
-    this.mcpNames = environment.mcp;
+    const scoped = "envId" in request && Boolean(request.envId);
+    if (!scoped) this.mcpNames = environment.mcp;
+    if (environment.skillsSource) this.configOwner = environment.skillsSource;
     return environment;
   }
 
   async autoDelete(body: { action: "get" | "deleted" } | { action: "set"; days: number | null }): Promise<unknown> {
     return this.call(body, "auto-delete");
+  }
+
+  /** Settings > Cloud > Thread access (ADR 0286), saved and enforced on the website. */
+  async threadAccess(body: { action: "get" } | { action: "set" | "lower"; level: string }): Promise<unknown> {
+    return this.call(body, "thread-access");
   }
 
   /** The user's own VPS (ADR 0319): status with live health, a pairing code, the two switches, or disconnect. */
@@ -1702,6 +1918,11 @@ export class SandboxDirectory {
     return value;
   }
 
+  /** Lazy project catalog sync for Mac-off PWA listing and instant Cloud thread starts. */
+  async projects(body: Record<string, unknown>): Promise<unknown> {
+    return this.call(body, "projects");
+  }
+
   /** Snippets use local account identity and the existing membership cache before contacting hosting. */
   async snippets(body: Record<string, unknown>): Promise<unknown> {
     if (body.action === "identity") return (await this.account())?.userId ?? null;
@@ -1718,6 +1939,13 @@ export class SandboxDirectory {
   /** Shared projects live on the website (docs/scopes/shared-projects.md); the Shared projects plugin's requests pass through. */
   async projectShares(body: Record<string, unknown>): Promise<unknown> {
     return this.call(body, "project-shares");
+  }
+
+  /** What the Director learned lives on the website (docs/scopes/director.md#learning); the Director plugin's requests pass through. */
+  async director(body: Record<string, unknown>): Promise<unknown> {
+    // Short, like Snippets: a slow website never holds up a ping or the settings.
+    const bound = await this.bind();
+    return this.call(body, "director", { ...bound, signal: AbortSignal.any([bound.signal, AbortSignal.timeout(8_000)]) });
   }
 
   /** GPU sessions live on the website (docs/scopes/gpus.md): `room-cli gpu` steps, and the cards and answers of GpuApprovals. */
@@ -1777,11 +2005,12 @@ export class SandboxDirectory {
   private mcpAt = 0;
   private mcpDigest = "";
   /** Adds MCP servers from this Mac to the Cloud environment, or removes them. */
-  async setMacMcp(names: string[], cloud: boolean): Promise<CloudEnvironment> {
-    if (!cloud) return this.environment({ action: "mcp", servers: {}, remove: names });
+  async setMacMcp(names: string[], cloud: boolean, envId?: string | null): Promise<CloudEnvironment> {
+    const target = envId ? { envId } : {};
+    if (!cloud) return this.environment({ action: "mcp", ...target, servers: {}, remove: names });
     const servers = Object.fromEntries((await macMcpServers()).flatMap(({ name, server }) => server && names.includes(name) ? [[name, server]] : []));
     if (!Object.keys(servers).length) throw new CloudroomError(`Those MCP servers only work on this ${COMPUTER}.`, 400);
-    return this.environment({ action: "mcp", servers, remove: [] });
+    return this.environment({ action: "mcp", ...target, servers, remove: [] });
   }
   /** Copies edits to this Mac's MCP servers, such as a new key, to the ones already in the cloud. At most once a minute;
    *  never removes one, so a server missing for a moment stays in the cloud. */
@@ -1990,9 +2219,25 @@ export class SandboxDirectory {
 
   private deepapiNext = 0;
   private deepapi: DeepapiState | null = null;
+  private deepapiKey: string | null = null;
   /** The DeepAPI switch, from the last key check. Null hides the switch: signed out, before the website
    *  offers it, or when this computer uses its own DeepAPI setup. */
   deepapiState(): DeepapiState | null { return this.deepapi; }
+
+  /** The account's DeepAPI key for Local threads on other computers, which have no `~/.deepapi` from this app (#3119).
+   *  Only while the switch is on; a reset (sign-out, another account) drops it. Their own DeepAPI key wins there. */
+  deepapiEnvironment(): HostDaemonContributedEnvEntry[] {
+    if (!this.deepapi?.enabled || !this.deepapiKey) return [];
+    const marks = {
+      source: { core: "machine-environment" as const },
+      reason: "Cloudroom DeepAPI key (Settings → General → DeepAPI)",
+      deepapiFallback: true as const,
+    };
+    return [
+      { name: "DEEPAPI_API_BASE_URL", value: "https://deepapi.co", ...marks },
+      { name: "DEEPAPI_API_KEY", value: this.deepapiKey, ...marks },
+    ];
+  }
 
   /** Gives this computer the signed-in account's DeepAPI key for the built-in DeepAPI skill, paid from Cloud Credits
    *  (ADR 20261115-235507). Our files name their account, so another account's key is replaced. The user's own DeepAPI
@@ -2016,6 +2261,7 @@ export class SandboxDirectory {
     const answer = z.object({ key: z.string().regex(/^[\w-]+$/).nullable(), enabled: z.boolean().optional() })
       .parse(await this.call({ action: "deepapi", ...(enabled === undefined ? {} : { enabled }) }, "logins", only));
     this.deepapi = answer.enabled === undefined || theirs ? null : { enabled: answer.enabled };
+    this.deepapiKey = answer.key;
     this.deepapiNext = Date.now() + DEEPAPI_RECHECK_MS;
     if (theirs) return;
     const names = Object.keys(files), wanted = answer.key;
@@ -2053,11 +2299,27 @@ export class SandboxDirectory {
   private configRun: Promise<unknown> = Promise.resolve();
   /** Why the last skills upload failed, until one succeeds. */
   configIssue: string | null = null;
+  /** Dependency and cache folders the last good upload left out, as `skill/folder`. */
+  configLeftOut: string[] = [];
+  /** The computer that currently owns Cloud skills for this account, learned from upload replies or environment(). */
+  configOwner: SkillsSource | null = null;
+  /** When this computer last copied skills and instructions to the signed-in account. Saved, so after a restart Settings
+   *  still shows how old the cloud's copy is while uploads keep failing (#214). */
+  async configCopiedAt(): Promise<number | null> {
+    if (!this.copiedFile) return null;
+    const [account, saved] = await Promise.all([
+      this.account().catch(() => null),
+      // A missing or broken file means no known copy, never a failed skills list.
+      readFile(this.copiedFile, "utf8").then(text => z.object({ userId: z.string(), at: z.number() }).parse(JSON.parse(text))).catch(() => null),
+    ]);
+    return saved && saved.userId === account?.userId ? saved.at : null;
+  }
   /** Uploads this Mac's skills and instructions when they change, then pushes them to awake sandboxes. At most once a minute,
-   *  unless the user just changed which skills the cloud gets. `inCloud` picks the skills by name. */
-  copyMacConfig(inCloud: (name: string) => boolean, force = false): Promise<void> {
+   *  unless the user just changed which skills the cloud gets. `inCloud` picks the skills by name; `claim` explicitly moves
+   *  Cloud skills ownership to this computer (docs/scopes/skills.md). */
+  copyMacConfig(inCloud: (name: string) => boolean, force = false, claim = false): Promise<void> {
     // One upload at a time, so an older skill choice never lands after a newer one.
-    const run = this.configRun.then(() => this.uploadConfig(inCloud, force)).catch((error: unknown) => {
+    const run = this.configRun.then(() => this.uploadConfig(inCloud, force, claim)).catch((error: unknown) => {
       this.configIssue = error instanceof Error ? error.message : String(error);
       throw error;
     });
@@ -2065,9 +2327,14 @@ export class SandboxDirectory {
     return run;
   }
 
-  private async uploadConfig(inCloud: (name: string) => boolean, force: boolean): Promise<void> {
-    if (!force && Date.now() - this.configAt < RECHECK_MS) return;
+  private async uploadConfig(inCloud: (name: string) => boolean, force: boolean, claim: boolean): Promise<void> {
+    if (!force && !claim && Date.now() - this.configAt < RECHECK_MS) return;
     this.configAt = Date.now();
+    const me = await this.computerIdentity();
+    if (!claim && this.configOwner && me && this.configOwner.id !== me.id) {
+      this.configIssue = null;
+      return;
+    }
     const home = homedir();
     const collect = async () => {
       const instructionPaths = (await Promise.all(
@@ -2163,18 +2430,42 @@ export class SandboxDirectory {
       throw new CloudroomError(`Your skills are too large to copy to cloud sandboxes (${(body.length / 1024 / 1024).toFixed(1)} MB compressed, ${Math.round(CONFIG_LIMIT / 1024 / 1024)} MB limit).`);
     }
     const issue = summarizeConfigIssue({ fallbackReason, oversized: picked.oversized, unreadable: picked.unreadable, copiedAny: true });
+    const leftOut = fallbackReason ? [] : [...new Set(picked.keptSkills.flatMap(entry => entry.leftOut.map(name => `${entry.name}/${name}`)))];
     const prevIssue = this.configIssue;
     const digest = contentDigest(tar);
-    if (digest === this.configDigest) {
+    if (digest === this.configDigest && !claim) {
       this.configIssue = issue;
+      this.configLeftOut = leftOut;
       if (issue && issue !== prevIssue) throw new CloudroomError(issue);
       return;
     }
-    const { url } = z.object({ url: z.string().url() }).parse(await this.call({ action: "upload" }, "config"));
-    const response = await fetch(url, { method: "PUT", redirect: "error", headers: { "Content-Type": "application/gzip", "x-upsert": "true" }, body, signal: AbortSignal.timeout(120_000) });
+    const uploadBody = { action: "upload", ...(me ? { computer: me } : {}), ...(claim ? { claim: true } : {}) };
+    const rawReply = await this.call(uploadBody, "config").catch(async (error: unknown) => {
+      // Older websites reject extra keys with 400; fall back once on regular uploads so newer apps keep working.
+      if (me && !claim && error instanceof CloudroomError && error.status === 400) {
+        return this.call({ action: "upload" }, "config");
+      }
+      throw error;
+    });
+    const reply = configUploadReplySchema.parse(rawReply);
+    if ("skipped" in reply) {
+      this.configOwner = reply.owner;
+      this.configIssue = null;
+      return;
+    }
+    const response = await fetch(reply.url, { method: "PUT", redirect: "error", headers: { "Content-Type": "application/gzip", "x-upsert": "true" }, body, signal: AbortSignal.timeout(120_000) });
     if (!response.ok) throw new CloudroomError(`Your skills could not be copied to cloud sandboxes (HTTP ${response.status}).`);
+    if (reply.owner) this.configOwner = reply.owner;
+    else if (claim && me) this.configOwner = me;
     this.configDigest = digest;
     this.configIssue = issue;
+    this.configLeftOut = leftOut;
+    const account = await this.account().catch(() => null);
+    if (account && this.copiedFile) {
+      // Written aside and renamed, so a crash mid-write never leaves a cut-off file.
+      const file = this.copiedFile, temp = `${file}.${randomUUID()}.tmp`;
+      await writeFile(temp, JSON.stringify({ userId: account.userId, at: Date.now() }), { mode: 0o600 }).then(() => rename(temp, file)).catch(() => rm(temp, { force: true }).catch(() => {}));
+    }
     // Awake sandboxes get the change now; sleeping ones apply it when they wake.
     await this.call({ action: "push" }, "config").catch((error: unknown) => {
       throw new CloudroomError(`Your skills were saved, but awake sandboxes could not get them yet: ${error instanceof Error ? error.message : String(error)}`);

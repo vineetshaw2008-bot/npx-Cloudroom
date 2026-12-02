@@ -14,11 +14,21 @@ import { arrayMove } from "@/lib/sortable";
 import { useMutation, useQueryClient } from "@tanstack/react-query";
 import { invalidateHostProviderCliStatus } from "@/hooks/cache-owners/provider-cli-status-cache-owner";
 import { COMPUTER, COMPUTER_TITLE, type AppSettings, type CompletedTurnDisplay, type ProviderInfo } from "@cloudroom/domain";
+import {
+  UPDATE_STATE_PRESENTATION,
+  type UpdateState,
+} from "@cloudroom/domain/update-state";
 import type { ProviderCliStatus } from "@cloudroom/host-daemon-contract";
 import type { SystemProviderState } from "@cloudroom/server-contract";
 import { Button } from "@cloudroom/shared-ui/button";
 import { COARSE_POINTER_ICON_SIZE_CLASS } from "@cloudroom/shared-ui/coarse-pointer-sizing";
-import { Icon } from "@cloudroom/shared-ui/icon";
+import { Icon, type IconName } from "@cloudroom/shared-ui/icon";
+import {
+  Tooltip,
+  TooltipContent,
+  TooltipProvider,
+  TooltipTrigger,
+} from "@cloudroom/shared-ui/tooltip";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -63,10 +73,10 @@ import {
   openCodexConnection,
   useCloudLogin,
 } from "@/components/CodexConnectionPanel";
-import { RowStateControl, RowVersions } from "./UpdatesSettingsSection";
 import {
   cloudCanRunHarness,
   useCloudroomAccount,
+  useMacAgentWarnings,
 } from "@/hooks/queries/cloudroom-queries";
 import {
   useHostProviderCliStatus,
@@ -357,9 +367,11 @@ function AntigravityCloudCell({
 function CloudLogin({
   provider,
   onOpenAntigravityCloud,
+  warning,
 }: {
   provider: ProviderInfo;
   onOpenAntigravityCloud: (mode: AntigravityCloudDialogMode) => void;
+  warning?: string;
 }) {
   if (provider.id === "acp-antigravity")
     return (
@@ -371,12 +383,29 @@ function CloudLogin({
   if (provider.id === "codex") return <CodexCloudLogin />;
   // Pi, opencode, Hermes, fx, and Devin have no Cloud sign-in: the Cloud reuses this Mac's login (ADR 0130).
   // Cursor (ADR 0161) and the rest can't run in Cloud.
-  return cloudCanRunHarness(provider.id) ? (
+  if (!cloudCanRunHarness(provider.id)) return MAC_ONLY;
+  if (warning) {
+    return (
+      <TooltipProvider delayDuration={250}>
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <span
+              role="img"
+              aria-label={warning}
+              className="flex items-center text-warning-text"
+            >
+              <Icon name="AlertTriangle" aria-hidden className="size-4" />
+            </span>
+          </TooltipTrigger>
+          <TooltipContent className="max-w-xs">{warning}</TooltipContent>
+        </Tooltip>
+      </TooltipProvider>
+    );
+  }
+  return (
     <Check
       label={`${provider.displayName} runs in the Cloud with this ${COMPUTER}'s login`}
     />
-  ) : (
-    MAC_ONLY
   );
 }
 
@@ -423,6 +452,87 @@ function useCliJob(hostId: string | null, providerId: string) {
     failure: jobKey === null ? null : (failuresByJobKey.get(jobKey) ?? null),
     startInstall,
   };
+}
+
+function shortVersion(version: string): string {
+  return /^v?\d+(?:\.\d+)*/.exec(version)?.[0] ?? version;
+}
+
+function RowVersions({
+  current,
+  latest,
+}: {
+  current: string | null;
+  latest: string | null;
+}) {
+  if (current === null) return null;
+  const shown = shortVersion(current);
+  const next = latest === null ? null : shortVersion(latest);
+  const upgrade = next !== null && next !== shown;
+  return (
+    <span
+      data-version-metadata
+      title={upgrade ? `${current} → ${latest}` : current}
+      className="min-w-0 shrink truncate text-2xs text-muted-foreground"
+    >
+      {shown}
+      {upgrade ? (
+        <>
+          <span className="px-1">→</span>
+          <span className="font-semibold text-version-upgrade">{next}</span>
+        </>
+      ) : null}
+    </span>
+  );
+}
+
+function RowStateControl({
+  state,
+  live = false,
+}: {
+  state: UpdateState;
+  live?: boolean;
+}) {
+  const presentation = UPDATE_STATE_PRESENTATION[state];
+  const icon = presentation.icon as IconName | null;
+  if (icon === null) {
+    return <span className="flex h-7 shrink-0 items-center" />;
+  }
+  const spin = presentation.inFlight === true;
+  const mark = (
+    <span
+      role={live ? "status" : undefined}
+      aria-live={live ? "polite" : undefined}
+      data-update-state={state}
+      className="flex size-7 shrink-0 items-center justify-center"
+    >
+      <Icon
+        aria-hidden
+        name={icon}
+        className={cn(
+          "size-4",
+          spin && "animate-spin",
+          presentation.tone === "muted" &&
+            (state === "up-to-date" ? "text-input" : "text-subtle-foreground"),
+          presentation.tone === "error" && "text-destructive",
+        )}
+      />
+      <span className="sr-only">{presentation.label}</span>
+    </span>
+  );
+  if (presentation.inFlight === true) {
+    return <span className="flex min-w-0 items-center gap-1.5">{mark}</span>;
+  }
+  return (
+    <span className="flex min-w-0 items-center gap-1.5">
+      <TooltipProvider delayDuration={250}>
+        <Tooltip>
+          <TooltipTrigger asChild>{mark}</TooltipTrigger>
+          <TooltipContent>{presentation.label}</TooltipContent>
+        </Tooltip>
+      </TooltipProvider>
+    </span>
+  );
 }
 
 function UpdateStatus({
@@ -708,10 +818,12 @@ interface ProviderRowProps {
   showCloud: boolean;
   state: SystemProviderState | undefined;
   status: ProviderCliStatus | undefined;
+  cloudWarning?: string;
 }
 
 function ProviderRow({
   canRemove,
+  cloudWarning,
   disabled,
   generalSettings,
   hostId,
@@ -794,6 +906,7 @@ function ProviderRow({
           <CloudLogin
             provider={provider}
             onOpenAntigravityCloud={onOpenAntigravityCloud}
+            warning={cloudWarning}
           />
         }
         auto={
@@ -1089,6 +1202,7 @@ export function ProvidersSettingsSection({
   }, [hostId, queryClient]);
   const hiddenInstallable = useInstallableProviders({ hostId }).data ?? [];
   const showCloud = useCloudroomAccount().data?.ready === true;
+  const macAgentWarnings = useMacAgentWarnings(showCloud).data ?? {};
   const [antigravityDialog, setAntigravityDialog] =
     useState<AntigravityCloudDialogMode | null>(null);
   const serverProviders: ProviderInfo[] = providersQuery.data ?? [];
@@ -1214,6 +1328,7 @@ export function ProvidersSettingsSection({
                 <ProviderRow
                   key={provider.id}
                   canRemove={providers.length > 1}
+                  cloudWarning={showCloud ? macAgentWarnings[provider.id] : undefined}
                   disabled={disabled}
                   generalSettings={generalSettings}
                   hostId={hostId}
@@ -1229,6 +1344,24 @@ export function ProvidersSettingsSection({
               ))}
             </SortableSettingsRowList>
           )}
+          {showCloud
+            ? providers
+                .filter((provider) => Boolean(macAgentWarnings[provider.id]))
+                .map((provider) => (
+                  <p
+                    key={`${provider.id}-cloud-warning`}
+                    role="status"
+                    className="mt-2 flex items-start gap-1.5 text-xs text-warning-text"
+                  >
+                    <Icon
+                      name="AlertTriangle"
+                      className="mt-px size-3.5 shrink-0"
+                      aria-hidden
+                    />
+                    <span>{macAgentWarnings[provider.id]}</span>
+                  </p>
+                ))
+            : null}
           {hostId === null || installable.length === 0 ? null : (
             <>
               <div className="mt-2.5 border-t border-border pb-2.5 pt-3 text-2xs font-medium uppercase tracking-wide text-muted-foreground">

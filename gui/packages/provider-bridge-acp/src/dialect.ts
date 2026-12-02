@@ -2,7 +2,10 @@ import type { ReasoningLevel } from "@cloudroom/domain";
 import type { DeltaItemShape } from "@cloudroom/provider-bridge-protocol";
 import { basename } from "node:path";
 import { z } from "zod";
-import { prepareAntigravityLaunch } from "./antigravity.js";
+import {
+  moveAntigravitySession,
+  prepareAntigravityLaunch,
+} from "./antigravity.js";
 import type { AcpContextEstimateTuning } from "./context-estimate.js";
 import {
   readCursorSessionContextUsage,
@@ -62,9 +65,17 @@ export interface AcpDialect {
     command: string,
     env: Record<string, string | undefined>,
   ): Promise<void>;
+  // Runs before a saved session restores in `cwd`, the thread's folder now, which may not be where it last ran.
+  prepareRestore?(
+    sessionId: string,
+    cwd: string,
+    env: Record<string, string | undefined>,
+  ): void;
   openSession?(opening: AcpSessionOpening): Promise<string>;
   sessionMcpServers?: false;
   hidesModel?(id: string): boolean;
+  // Its model config option's id, set even when a new session lists no models (#3036).
+  unlistedModelConfigId?: string;
   // The effort a new thread starts at when the model offers it, instead of the agent's own saved level.
   defaultReasoningLevel?: ReasoningLevel;
   // Args, from the launch's, that delete a session; model discovery's probe session would otherwise stay in the user's list.
@@ -72,6 +83,10 @@ export interface AcpDialect {
     launchArgs: readonly string[],
     sessionId: string,
   ): string[] | undefined;
+  // Args, from the launch's, that print the model the agent runs when Cloudroom picks none, and how to read that
+  // output. When model discovery finds no list, the picker names that model instead of "Agent default".
+  defaultModelArgs?(launchArgs: readonly string[]): string[] | undefined;
+  defaultModelName?(stdout: string): string | undefined;
   emptyTurnError?: string;
   toolIdentity?(event: AcpToolCallUpdateEvent): AcpToolIdentity | undefined;
   classifyToolCall?(
@@ -86,8 +101,16 @@ export interface AcpDialect {
   isNotice?(text: string): boolean;
   // Exact agent messages that mean the turn failed, mapped to a clearer error.
   errorMessages?: Readonly<Record<string, string>>;
+  // Replies that mean the plan's limit stopped the turn, when one is the turn's whole output. It fails as a limit.
+  limitNotices?: readonly string[];
+  // When set, a held notice fails only if it is this whole error; `resetsInMs` is when the limit lifts, if it says.
+  limitError?(reply: string): { resetsInMs: number | null } | undefined;
   // A clearer error when the agent fails to start; `command` is the launched executable.
   startError?(message: string, command: string): string | undefined;
+  // A clearer error when a turn fails with an opaque JSON-RPC error response.
+  formatTurnError?(message: string): string | undefined;
+  // Switch model/reasoning in place via session/set_model without tearing down the session.
+  switchesModelInPlace?: boolean;
   stopReasons?: Readonly<Record<string, AcpStopReason>>;
   steerMeta?: string;
   resumeSession?: boolean;
@@ -396,15 +419,32 @@ function ompCommandResult(
 const OMP_COMPACTION_FAILURE_PATTERN = /\bcompaction failed\b/i;
 const OMP_COMPACTION_NOOP_PATTERN =
   /\b(?:nothing to compact|already compacted)\b/i;
+const ANTIGRAVITY_COMPACTION_NOOP_PATTERN =
+  /\b(?:nothing to compact|no (?:conversation |prior |previous )?history to compact|no messages to compact)\b/i;
+const ANTIGRAVITY_COMPACTION_FAILURE_PATTERN =
+  /\b(?:not compacted|compaction failed)\b/i;
 
 export function compactionOutcomeForEndTurn(
   dialect: AcpDialect,
   agentMessage: string,
 ): AcpCompactionOutcome {
+  const text = agentMessage.trim();
+  if (dialect.id === "antigravity" && text.length > 0) {
+    const rest = text.replace(/^\s*⚠?\s*/u, "");
+    if (
+      dialect.limitNotices?.some((notice) => rest.startsWith(notice)) ||
+      ANTIGRAVITY_COMPACTION_FAILURE_PATTERN.test(text)
+    ) {
+      return { status: "failed", error: text };
+    }
+    if (ANTIGRAVITY_COMPACTION_NOOP_PATTERN.test(text)) {
+      return { status: "skipped", detail: text };
+    }
+    return { status: "completed" };
+  }
   if (dialect.id !== "omp") {
     return { status: "completed" };
   }
-  const text = agentMessage.trim();
   if (!OMP_COMPACTION_FAILURE_PATTERN.test(text)) {
     return { status: "completed" };
   }
@@ -413,9 +453,46 @@ export function compactionOutcomeForEndTurn(
     : { status: "failed", error: text };
 }
 
+// omp relays a provider's HTTP error as its whole reply, `429 <body>`, adds ` retry-after-ms=<ms>` when the provider
+// said when to retry, and ends the turn normally (F#7460). The body must be the provider's JSON error, or omp's
+// no-body text, or carry that hint, so a reply that only quotes a 429 still completes.
+const OMP_LIMIT_ERROR_PATTERN = /^429 (.+?)(?: retry-after-ms=(\d+))?$/su;
+const providerErrorBodySchema = z.object({ error: z.object({}).passthrough() });
+
+function isProviderErrorBody(body: string): boolean {
+  if (body === "status code (no body)") {
+    return true;
+  }
+  try {
+    return providerErrorBodySchema.safeParse(JSON.parse(body)).success;
+  } catch {
+    return false;
+  }
+}
+
+function ompLimitError(
+  reply: string,
+): { resetsInMs: number | null } | undefined {
+  const match = OMP_LIMIT_ERROR_PATTERN.exec(reply.trim());
+  if (match === null) {
+    return undefined;
+  }
+  const [, body = "", hint] = match;
+  if (hint === undefined && !isProviderErrorBody(body)) {
+    return undefined;
+  }
+  const resetsInMs = Number(hint);
+  return {
+    resetsInMs:
+      Number.isSafeInteger(resetsInMs) && resetsInMs > 0 ? resetsInMs : null,
+  };
+}
+
 export const OMP_ACP_DIALECT: AcpDialect = {
   id: "omp",
   commandResult: ompCommandResult,
+  limitNotices: ["429 "],
+  limitError: ompLimitError,
 };
 
 const openCodeCommandRawOutputSchema = z
@@ -525,7 +602,13 @@ export const ANTIGRAVITY_ACP_DIALECT: AcpDialect = {
   id: "antigravity",
   maintenance: ANTIGRAVITY_ACP_MAINTENANCE,
   prepareLaunch: prepareAntigravityLaunch,
+  prepareRestore: moveAntigravitySession,
   defaultReasoningLevel: "high",
+  // agy 1.5.12 lists no models when its own model list failed to load, yet takes one a second later, effort included.
+  unlistedModelConfigId: "model",
+  // agy reports its quota as a plain reply ("⚠ Individual quota reached. … Resets in 24m24s."), not an error, so
+  // the Accounts plugin never saw the limit and its switch kept offering spent accounts.
+  limitNotices: ["Individual quota reached", "Third-party quota reached"],
 };
 
 // Agent Zero runs on its own server and reaches the thread's folder only through its `a0` bridge's host tools, which
@@ -540,6 +623,85 @@ export const AGENT_ZERO_ACP_DIALECT: AcpDialect = {
   lateTextMs: 500,
 };
 
+// Hermes keeps its default model in config.yaml, as `model: <name>` or under `model.default`. Swapping the `acp`
+// subcommand keeps `--profile` on the same profile.
+const MODEL_NAME_PATTERN = /^\S{1,200}$/;
+
+function hermesStartError(message: string): string | undefined {
+  if (/^Model ".*" rejected:/i.test(message)) {
+    return undefined;
+  }
+  if (/Gateway draining:\s*update_paused|\bupdate_paused\b/i.test(message)) {
+    return `Hermes is updating its background gateway right now (${message}). Wait a few seconds and retry.`;
+  }
+  if (/\bmodel_resolution_failed\b/i.test(message)) {
+    return `Hermes could not resolve the selected model (${message}). Check that its provider is configured and signed in in Hermes.`;
+  }
+  if (
+    /No module named 'anthropic'|pm install --extra anthropic/i.test(message) ||
+    (/lazy installs are disabled/i.test(message) && /anthropic/i.test(message))
+  ) {
+    return `Hermes needs its optional 'anthropic' Python extra for this provider. Run 'hermes pm install --extra anthropic' and retry. (${message})`;
+  }
+  if (
+    /\b(?:invalid_grant|refresh token|token has been revoked)\b/i.test(message)
+  ) {
+    return `Hermes's provider OAuth login expired or was revoked. Run 'hermes login' to sign in again. (${message})`;
+  }
+  if (/\bstorage_unavailable\b/i.test(message)) {
+    return `Hermes's local session database (state.db) is temporarily locked or unavailable. Wait a moment and retry. (${message})`;
+  }
+  return undefined;
+}
+
+function hermesTurnError(message: string): string | undefined {
+  // Hermes's gateway sends only this code when a turn raises; the reason (such as the provider's
+  // insufficient_credits_for_paid_model) goes only to its errors.log, which `hermes logs errors` reads on every OS (#3181).
+  if (/\badmitted_turn_failed\b/i.test(message)) {
+    return `Hermes's gateway failed the turn and kept the reason in its own log (${message}). Run 'hermes logs errors' in a terminal to see why.`;
+  }
+  if (/Gateway draining:\s*update_paused|\bGateway draining\b/i.test(message)) {
+    return `Hermes's gateway paused for an update (${message}). Wait a few seconds and send your message again.`;
+  }
+  if (/Gateway disconnected/i.test(message)) {
+    return `Hermes's gateway disconnected mid-turn, so the outcome is unknown. Your session is kept — check the thread or retry. (${message})`;
+  }
+  if (/\bacp_content_invalid\b/i.test(message)) {
+    return `Hermes rejected the prompt content (${message}), usually because an attachment format or size isn't supported by the active model.`;
+  }
+  if (/\bmodel_resolution_failed\b/i.test(message)) {
+    return `Hermes could not resolve the selected model (${message}). Check that its provider is configured and signed in in Hermes.`;
+  }
+  return undefined;
+}
+
+export const HERMES_ACP_DIALECT: AcpDialect = {
+  id: "hermes",
+  defaultModelArgs: (launchArgs) => {
+    const acp = launchArgs.lastIndexOf("acp");
+    return acp < 0
+      ? undefined
+      : [...launchArgs.slice(0, acp), "config", "get", "model"];
+  },
+  defaultModelName: (stdout) => {
+    const lines = stdout.trim().split(/\r?\n/);
+    const name =
+      lines.find((line) => line.startsWith("default: "))?.slice(9) ??
+      (lines.length === 1 ? lines[0] : undefined);
+    const trimmed = name?.trim().replace(/^(["'])(.*)\1$/, "$2");
+    return trimmed !== undefined &&
+      MODEL_NAME_PATTERN.test(trimmed) &&
+      !["null", "~", "{}", "[]"].includes(trimmed)
+      ? trimmed
+      : undefined;
+  },
+  isBusySession: (message) =>
+    /Session is busy|Gateway draining:\s*update_paused/i.test(message),
+  startError: hermesStartError,
+  formatTurnError: hermesTurnError,
+  switchesModelInPlace: true,
+};
+
 const DIALECTS_BY_ID: ReadonlyMap<string, AcpDialect> = new Map([
   [CURSOR_ACP_DIALECT.id, CURSOR_ACP_DIALECT],
   [GROK_ACP_DIALECT.id, GROK_ACP_DIALECT],
@@ -550,6 +712,7 @@ const DIALECTS_BY_ID: ReadonlyMap<string, AcpDialect> = new Map([
   [KIMI_ACP_DIALECT.id, KIMI_ACP_DIALECT],
   [ANTIGRAVITY_ACP_DIALECT.id, ANTIGRAVITY_ACP_DIALECT],
   [AGENT_ZERO_ACP_DIALECT.id, AGENT_ZERO_ACP_DIALECT],
+  [HERMES_ACP_DIALECT.id, HERMES_ACP_DIALECT],
 ]);
 
 const DIALECT_IDS_BY_COMMAND: Readonly<Record<string, string>> = {
@@ -562,6 +725,8 @@ const DIALECT_IDS_BY_COMMAND: Readonly<Record<string, string>> = {
   kimi: KIMI_ACP_DIALECT.id,
   agy: ANTIGRAVITY_ACP_DIALECT.id,
   a0: AGENT_ZERO_ACP_DIALECT.id,
+  hermes: HERMES_ACP_DIALECT.id,
+  "hermes-acp": HERMES_ACP_DIALECT.id,
 };
 
 export function resolveAcpDialect(launch: {

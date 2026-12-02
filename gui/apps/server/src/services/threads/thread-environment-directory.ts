@@ -35,6 +35,7 @@ import { buildEnvironmentProvisionCommand } from "./thread-create-helpers.js";
 import { findHostDataDir } from "../lib/entity-lookup.js";
 import { foreignProviderOwnedPathRefusal } from "./workspace-path-claims.js";
 import { resolveExistingThreadPermissionMode } from "./thread-execution-plan.js";
+import { continueAfterDirectorySwitch } from "./thread-worktree-move.js";
 import {
   getHostPathFlavorForHost,
   invalidHostPathMessage,
@@ -58,7 +59,7 @@ const updateEnvironmentDirectoryInputSchema = z
 export const UPDATE_ENVIRONMENT_DIRECTORY_TOOL: DynamicTool = {
   name: UPDATE_ENVIRONMENT_DIRECTORY_TOOL_NAME,
   description:
-    "Move this cloudroom thread to a different working directory for subsequent turns. Use this when the user asks to switch to another existing checkout or local directory. For a new worktree, run `room-cli thread worktree` instead; never create one yourself, because Cloudroom never cleans up unmanaged folders. The path must be an absolute existing directory on the current host. The tool reuses this project's existing cloudroom environment for that host/path, otherwise it creates an unmanaged environment after validating the path. Another project may hold its own environment for the same directory; that is allowed, except for a bb-managed worktree owned by another project, which this tool refuses. After a successful switch, stop the current turn because the running provider cwd will not change until the next turn.",
+    "Move this cloudroom thread to a different working directory for subsequent turns. Use this when the user asks to switch to another existing checkout or local directory. For a new worktree, run `room-cli thread worktree` instead; never create one yourself, because Cloudroom never cleans up unmanaged folders. The path must be an absolute existing directory on the current host. The tool reuses this project's existing cloudroom environment for that host/path, otherwise it creates an unmanaged environment after validating the path. Another project may hold its own environment for the same directory; that is allowed, except for a Cloudroom-managed worktree owned by another project, which this tool refuses. After a successful switch, stop the current turn because the running provider cwd will not change until the next turn.",
   inputSchema: {
     type: "object",
     properties: {
@@ -537,6 +538,8 @@ export async function handleUpdateEnvironmentDirectoryToolCall(
 
   switch (attachResult.kind) {
     case "attached":
+      if (attachResult.changed)
+        continueAfterDirectorySwitch(deps, args.thread.id, args.turnId);
       return toolCallSuccess(successMessage(targetEnvironment.path));
     case "environment_changed":
       return toolCallFailure(

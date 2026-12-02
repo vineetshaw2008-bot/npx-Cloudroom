@@ -1,21 +1,18 @@
-import { createHash } from "node:crypto";
 import { and, asc, eq } from "drizzle-orm";
 import {
   createThread,
   events,
   getEnvironment,
   getThreadSectionById,
-  getProjectSourceByHost,
   getProject,
   getThread,
   isSqliteForeignKeyConstraint,
   queuedThreadMessages,
 } from "@cloudroom/db";
+import { requestThreadId } from "@cloudroom/config/spawn-request";
 import type { DbNotifier } from "@cloudroom/db";
 import type { HostDaemonCommand } from "@cloudroom/host-daemon-contract";
 import {
-  GENERATED_ID_ALPHABET,
-  GENERATED_ID_SUFFIX_LENGTH,
   isValidGitBranchName,
   type LocalPathProjectSource,
   type PromptInput,
@@ -23,6 +20,10 @@ import {
 } from "@cloudroom/domain";
 import type { AppDeps } from "../../types.js";
 import { ApiError } from "../../errors.js";
+import {
+  getCachedProjectSourceByHost,
+  type CheckoutInspectionCache,
+} from "../environments/provider-availability.js";
 import { emitPluginThreadCreated } from "../plugins/plugin-thread-events.js";
 import { uploadedAttachmentName } from "../projects/attachments.js";
 import type {
@@ -70,13 +71,20 @@ export function requireSourceForHost(
   deps: Pick<AppDeps, "db">,
   projectId: string,
   hostId: string,
+  checkoutInspectionCache?: CheckoutInspectionCache,
 ): LocalPathProjectSource {
-  const source = getProjectSourceByHost(deps.db, projectId, hostId);
+  const source = getCachedProjectSourceByHost(deps.db, {
+    ...(checkoutInspectionCache !== undefined
+      ? { cache: checkoutInspectionCache }
+      : {}),
+    hostId,
+    projectId,
+  });
   if (!source || source.type !== "local_path") {
     throw new ApiError(
       409,
       "invalid_request",
-      "No project source configured for this host",
+      `No project source configured for this host. Add one with \`room-cli project source add ${projectId} --machine ${hostId} --path <path>\`.`,
     );
   }
   return source;
@@ -108,18 +116,6 @@ export function buildEnvironmentProvisionCommand(
         ? args.hookBaseBranch
         : null,
   };
-}
-
-/** A Local spawn's request ID names its thread within its project, so a retry
- *  after an unanswered request finds that thread instead of a duplicate (#860). */
-export function requestThreadId(projectId: string, requestId: string): string {
-  const digest = createHash("sha256")
-    .update(`spawn:${projectId}:${requestId}`)
-    .digest();
-  const suffix = [...digest.subarray(0, GENERATED_ID_SUFFIX_LENGTH)].map(
-    (byte) => GENERATED_ID_ALPHABET[byte % GENERATED_ID_ALPHABET.length],
-  );
-  return `thr_${suffix.join("")}`;
 }
 
 /** What a spawn asked for. A missing field was not given, so it never conflicts. */
@@ -266,6 +262,7 @@ export function createThreadRecord(
       providerId: args.request.providerId,
       title: args.request.title ?? null,
       titleFallback: args.request.titleFallback,
+      pinned: args.request.pinned,
       sectionId,
       parentThreadId: args.request.parentThreadId ?? null,
       sourceThreadId: args.request.sourceThreadId ?? null,

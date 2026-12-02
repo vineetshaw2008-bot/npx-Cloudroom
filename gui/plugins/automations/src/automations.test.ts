@@ -1,3 +1,4 @@
+import { spawnSync } from "node:child_process";
 import {
   access,
   mkdtemp,
@@ -12,23 +13,30 @@ import {
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import Database from "better-sqlite3";
-import type { PluginCliRegistration } from "@get-bb/plugin-sdk";
+import type { PluginCliRegistration } from "@cloudroom/plugin-sdk";
 import { beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import {
   claimAutomationScheduledRun,
   closeAutomationRun,
+  closeRunForSignIn,
   createAutomation,
   createManualRun,
   decodeAutomationRow,
+  deleteFinishedOnceAutomation,
   getAutomation,
+  getAutomationRun,
   getRunningAutomationRun,
   listAutomationsForProject,
   listDueAutomations,
+  listFinishedOnceAutomations,
   listAutomationRuns,
   migrations,
   addReviewThread,
+  markAutomationThread,
+  releaseSignInHolds,
   setAutomationEnabled,
   setAutomationRunThread,
+  updateAutomation,
   retryPausedAutomations,
   AUTOMATION_RETRY_DELAYS_MS,
   REFUSED,
@@ -45,11 +53,13 @@ import {
   roomBinaryCandidates,
   executeStoredScript,
   isWakeAgentSuppressed,
+  loopWindowsInterpreter,
   mapScriptResultToRun,
   scriptPathEnv,
 } from "./script-runner.js";
 import {
   closeAutomationRunForSettledThread,
+  errorMessage,
   executeAgentRun,
   reconcileRunningAutomationRuns,
 } from "./run.js";
@@ -57,7 +67,10 @@ import { RECOVERY_WAIT_MS, sweepDueAutomations } from "./sweep.js";
 import type { FallbackSdk } from "./fallback.js";
 import { createAutomationService } from "./service.js";
 import { buildReview } from "./review.js";
+import { buildFixLoopPrompt } from "../lib/paused.js";
+import { forgetCloud, loopThreads, pausedCloud } from "./paused.js";
 import { registerAutomationCli } from "./cli.js";
+import { createRpcHandlers } from "./rpc.js";
 import { automationScriptDir } from "./script-files.js";
 
 function createTestDb(): Db {
@@ -367,11 +380,13 @@ describe("startup reconciliation", () => {
     const [turn, status] = token.split(":");
     const named: Record<string, string> = {
       stop: "system/thread/interrupted",
+      archive: "system/thread/interrupted",
       out: "item/completed",
     };
     const type = named[token] ?? (status ? "turn/completed" : "turn/started");
     const parentToolCallId = turn === "k+" ? "c1" : undefined;
-    const data = { status, reason: "manual-stop", parentToolCallId };
+    const archived = token === "archive" || undefined;
+    const data = { status, reason: "manual-stop", parentToolCallId, archived };
     return { type, createdAt: 1500, scope: { turnId: turn!.replace("+", "") }, data };
   }
 
@@ -485,12 +500,13 @@ describe("startup reconciliation", () => {
       ["unreadable", "idle", "boom", "outcome unavailable: boom", 2],
       ["target", "idle", "r+ stop r:interrupted", "succeeded", 0],
       ["follow_up_failed", "failed", "r+ r:failed", "failed", 3],
-      // Archived after its report (#1561): succeeded. A Stop, a Stop then archive, a thread read over 3 s, or the
-      // startup check stays as before.
-      ["archived_reported", "idle", "r+ out stop r:interrupted", "succeeded", 0],
+      // Archived after its report (#1561): succeeded. A Stop, a Stop then archive, a Stop while a self-archive waits
+      // for its turn to end (#2880), a thread read over 3 s, or the startup check stays as before.
+      ["archived_reported", "idle", "r+ out archive r:interrupted", "succeeded", 0],
       ["stop_reported", "idle", "r+ out stop r:interrupted", stopped, 2],
       ["stop_then_archived_reported", "idle", "r+ out stop r:interrupted", stopped, 2],
-      ["archived_slow_reported", "idle", "r+ out stop r:interrupted", stopped, 2],
+      ["archived_then_stop_reported", "idle", "r+ out stop r:interrupted", stopped, 2],
+      ["archived_slow_reported", "idle", "r+ out archive r:interrupted", stopped, 2],
       ["archived_late_reported", "restart", "r+ stop r:interrupted", "interrupted: thread archived_late_reported was archived", 0],
     ] as const;
     // A loop's target thread predates its runs; a spawned thread does not.
@@ -605,6 +621,29 @@ describe("automation data access", () => {
     expect(
       listAutomationRuns(db, { automationId: "auto_test", limit: 10 }),
     ).toHaveLength(1);
+  });
+
+  it("cleans up a finished one-time loop, not one set to a later time (#3004)", () => {
+    const db = createTestDb();
+    for (const id of ["auto_done", "auto_again", "auto_bad", "auto_late"]) {
+      createOnceAutomation(db, 1000, id);
+      const claim = claimAutomationScheduledRun(db, { automationId: id, expectedNextRunAt: 1000, newNextRunAt: null, now: 1000 });
+      if (!claim.advanced) throw new Error("claim failed");
+      closeAutomationRun(db, { runId: claim.run.id, status: "succeeded", now: 1001 });
+    }
+    // Rescheduled, then paused (by hand, or by its thread's archive): its old success is not this time's.
+    const reschedule = (automationId: string) =>
+      updateAutomation(db, { projectId: "proj_test", automationId, patch: { trigger: { triggerType: "once", runAt: 5000 } } });
+    reschedule("auto_again");
+    // An unreadable trigger is kept and doesn't stop the sweep.
+    db.prepare(`UPDATE automations SET trigger_config = '{bad' WHERE id = 'auto_bad'`).run();
+    expect(listFinishedOnceAutomations(db, 2000).map((row) => row.automationId).sort()).toEqual(["auto_done", "auto_late"]);
+    // Rescheduled after it was listed: the delete checks again.
+    reschedule("auto_late");
+    expect(deleteFinishedOnceAutomation(db, { automationId: "auto_late", before: 2000 })).toBe(false);
+    expect(deleteFinishedOnceAutomation(db, { automationId: "auto_done", before: 2000 })).toBe(true);
+    expect(getAutomation(db, "auto_late")).not.toBeNull();
+    expect(listAutomationRuns(db, { automationId: "auto_done", limit: 5 })).toEqual([]);
   });
 
   it("backs off a scheduled automation after dispatch failure", () => {
@@ -845,6 +884,35 @@ describe("automation data access", () => {
     }
   });
 
+  it("a host command timeout keeps a cron agent loop on and asks for its thread once more (#2965)", async () => {
+    const db = createTestDb();
+    const automation = createScheduledAutomation(db, 1000);
+    const asked: string[] = [];
+    const base = createAutomationServiceRoom();
+    const fail = (name: string, code: string) => Object.assign(new Error(`HTTP 504: ${code}`), { name, status: 504, code });
+    const spawn = async (input: { requestId: string }) => {
+      asked.push(input.requestId);
+      // The host times out, then the second ask runs past the SDK's own deadline.
+      throw asked.length % 2 ? fail("RoomHttpError", "command_timeout") : fail("RoomRequestTimeoutError", "late");
+    };
+    const room = { ...base, sdk: { ...base.sdk, threads: { ...base.sdk.threads, spawn } } } as never;
+    for (let now = 1; now <= 11; now += 1) {
+      const { run } = createManualRun(db, { automationId: automation.id, runMode: "agent", now });
+      const onFailure = (error: unknown) => closeAutomationRun(db, { runId: run.id, status: "failed", error: errorMessage(error), now });
+      await executeAgentRun(room, db, { automation, run, execution: automation.execution as never, onFailure });
+      await vi.waitFor(() => expect(getAutomationRun(db, run.id)?.status).toBe("failed"));
+      // The same request ID: a create the host did take answers with its thread, not a second one.
+      expect(asked.splice(0)).toEqual([run.id, run.id]);
+    }
+    // Past 10 outage failures it still stays on, daily, with the outage marker the late second ask didn't replace.
+    expect(getAutomation(db, automation.id)).toMatchObject({
+      enabled: true,
+      consecutiveFailures: 11,
+      nextRunAt: 11 + 24 * 60 * 60_000,
+      lastError: `${UNAVAILABLE}HTTP 504: command_timeout`,
+    });
+  });
+
   it("enforces one running execution per automation", () => {
     const db = createTestDb();
     const automation = createScheduledAutomation(db, 1000);
@@ -990,6 +1058,51 @@ describe("automation data access", () => {
     expect(restored?.runCount).toBe(1);
     expect(restored?.consecutiveFailures).toBe(1);
     expect(restored?.lastRunStatus).toBe("failed");
+
+    // A failed login of a repeating loop's own agent holds it, uncounted, until a turn of that agent works; it goes on
+    // from its next slot. A one-time loop's run, or one on another agent, fails as above (#609).
+    const signIn = (id: string, once: boolean, providerId = "codex") => {
+      if (once) createOnceAutomation(db, 1000, id);
+      else createScheduledAutomation(db, 1000, id);
+      const run = claimAutomationScheduledRun(db, {
+        automationId: id,
+        expectedNextRunAt: 1000,
+        newNextRunAt: once ? null : 60_000,
+        now: 1000,
+      });
+      if (!run.advanced) throw new Error("claim failed");
+      closeRunForSignIn(db, {
+        runId: run.run.id,
+        threadId: "thr_1",
+        providerId,
+        error: "OAuth session expired",
+        now: 1001,
+      });
+    };
+    signIn("auto_signin", true);
+    signIn("auto_daily", false);
+    signIn("auto_fallback", false, "claude-code");
+    expect(getAutomation(db, "auto_signin")).toMatchObject({
+      enabled: false,
+      consecutiveFailures: 1,
+      lastRunStatus: "failed",
+    });
+    expect(getAutomation(db, "auto_fallback")).toMatchObject({
+      enabled: true,
+      consecutiveFailures: 1,
+      lastRunStatus: "failed",
+    });
+    expect(releaseSignInHolds(db, "claude-code", 1002)).toEqual([]);
+    expect(getAutomation(db, "auto_daily")).toMatchObject({
+      enabled: false,
+      consecutiveFailures: 0,
+    });
+    expect(releaseSignInHolds(db, "codex", 1002)).toEqual(["proj_test"]);
+    expect(getAutomation(db, "auto_daily")).toMatchObject({
+      enabled: true,
+      nextRunAt: 60_000,
+      lastError: null,
+    });
   });
 
   it("does not claim due agent automations when no host is connected", async () => {
@@ -997,7 +1110,7 @@ describe("automation data access", () => {
     const automation = createScheduledAutomation(db, 1000);
     const room = {
       sdk: {
-        projects: { list: async () => [] },
+        projects: { list: async () => [], get: async () => ({}) },
         hosts: {
           list: async () => [
             {
@@ -1070,7 +1183,10 @@ describe("automation data access", () => {
     };
     const room = {
       sdk: {
-        projects: { list: async () => [{ id: "proj_test" }] },
+        projects: {
+          list: async () => [{ id: "proj_test" }],
+          get: async () => ({}),
+        },
         hosts: {
           list: async () => [
             {
@@ -1192,7 +1308,10 @@ describe("automation data access", () => {
       let threadStatus: string = "active";
       const room = {
         sdk: {
-          projects: { list: async () => [{ id: "proj_test" }] },
+          projects: {
+            list: async () => [{ id: "proj_test" }],
+            get: async () => ({}),
+          },
           hosts: { list: async () => [{ id: "host_test", status: "connected" }] },
           threads: {
             get: async ({ threadId }: { threadId: string }) => ({
@@ -1262,10 +1381,13 @@ describe("automation data access", () => {
     },
   );
 
-  it("keeps automations of hidden projects and pauses those of deleted ones", async () => {
+  it("keeps automations of hidden or unlisted projects and pauses those of deleted ones", async () => {
     const db = createTestDb();
     const automation = createScheduledAutomation(db, 1000);
+    const second = createScheduledAutomation(db, 1000, "auto_second");
     let hiddenProjects = [{ id: "proj_test" }];
+    let lookup: Error | null = null;
+    let gets = 0;
     const notExpected = async () => {
       throw new Error("not expected");
     };
@@ -1274,6 +1396,11 @@ describe("automation data access", () => {
         projects: {
           list: async ({ hidden }: { hidden?: boolean }) =>
             hidden ? hiddenProjects : [{ id: "proj_personal" }],
+          get: async ({ projectId }: { projectId: string }) => {
+            gets++;
+            if (lookup) throw lookup;
+            return { id: projectId };
+          },
         },
         hosts: { list: async () => [] },
         threads: { get: notExpected, send: notExpected, spawn: notExpected },
@@ -1299,12 +1426,32 @@ describe("automation data access", () => {
       lastError: null,
     });
 
+    // Both lists omit it, but only a lookup that says it's gone pauses (#3279): a live project or an unclear answer runs.
     hiddenProjects = [];
+    await sweep();
+    expect(gets).toBe(1); // One lookup for both of the project's due loops.
+    lookup = Object.assign(new Error("timed out"), {
+      status: 503,
+      code: "unavailable",
+    });
+    await sweep();
+    expect(getAutomation(db, automation.id)).toMatchObject({
+      enabled: true,
+      nextRunAt: 1000,
+      lastError: null,
+    });
+
+    lookup = Object.assign(new Error("Project not found"), {
+      status: 404,
+      code: "project_not_found",
+    });
     await sweep();
     expect(getAutomation(db, automation.id)).toMatchObject({
       enabled: false,
       lastError: "Paused because its project was deleted",
     });
+    expect(getAutomation(db, second.id)).toMatchObject({ enabled: false });
+    expect(gets).toBe(3);
   });
 
   it("does not repeatedly select degraded agent executions for sweeping", () => {
@@ -1797,6 +1944,28 @@ describe("automation service", () => {
     }
   });
 
+  it("a loop aimed at a busy ACP thread waits for it to go idle instead of cancelling its turn (#2877)", async () => {
+    for (const [providerId, waits] of [["acp-antigravity", true], ["acp-fx", false], ["acp-agent-zero", false], ["codex", false]] as const) {
+      const db = createTestDb();
+      createAutomation(db, {
+        id: "auto_a", projectId: "proj_test", name: "wake", enabled: true, origin: "human", createdByThreadId: null, nextRunAt: 1,
+        trigger: { triggerType: "schedule", cron: "0 * * * *", timezone: "UTC" }, runMode: "agent",
+        execution: { mode: "agent", prompt: "check", providerId, model: "m", reasoningLevel: "medium", permissionMode: "full", environment: { type: "project-default" }, targetThreadId: "thr_loop" },
+      } as never);
+      let status = "active";
+      const modes: string[] = [];
+      const base = createAutomationServiceRoom();
+      const get = async () => ({ id: "thr_loop", archivedAt: null, deletedAt: null, status, providerId });
+      const send = async (input: { mode: string }) => (modes.push(`${status}:${input.mode}`), { ok: true, delivery: "sent", requestId: "req_a" });
+      const hosts = { list: async () => [{ status: "connected" }] };
+      const room = { ...base, sdk: { ...base.sdk, hosts, threads: { ...base.sdk.threads, get, send } } } as never;
+      await sweepDueAutomations(room, db, { pluginDataDir: "/tmp", serverUrl: "", now: 1000 });
+      status = "idle";
+      await sweepDueAutomations(room, db, { pluginDataDir: "/tmp", serverUrl: "", now: 1000 });
+      expect(modes, providerId).toEqual([waits ? "idle:steer-if-active" : "active:steer-if-active"]);
+    }
+  });
+
   it("a same-thread loop reports from the turn Core put its message in, after the turn before it settled (#1100)", async () => {
     // Core's rows, newest first: turn "t" accepted these requests, then the records of the requests ("q" = the queued row).
     const turn = (t: string, took: string[], done = false) => [
@@ -1806,6 +1975,11 @@ describe("automation service", () => {
     ];
     const req = (requestId: string, q?: string, ...texts: string[]) =>
       ({ type: "client/turn/requested", scope: {}, data: { requestId, queuedMessageId: q, input: (texts.length ? texts : ["status?"]).map((text) => ({ text, type: "text" })) } });
+    // A provider retry, such as one after a plan limit, re-runs that request (#2763).
+    const retry = (of: string) => ({
+      ...req("req_r", "q_r"),
+      data: { ...req("req_r", "q_r").data, retryOfRequestId: of },
+    });
     const sent = { ok: true, delivery: "sent", requestId: "req_a" };
     const queued = { ok: true, delivery: "queued", queuedMessage: { id: "q_b", content: [{ type: "text", text: "loop b" }] } };
     const rows = [
@@ -1817,6 +1991,9 @@ describe("automation service", () => {
       { name: "two loop messages", settled: "idle" as const, sends: [sent, queued], events: [...turn("t1", ["req_a", "req_q"]), req("req_a"), req("req_q", "q_b", "loop b")], reported: false },
       { name: "record outside the window", settled: "idle" as const, sends: [sent, queued], events: [...turn("t1", ["req_a", "req_q"]), req("req_a")], reported: false },
       { name: "later user turn", settled: "idle" as const, sends: [sent], events: [...turn("t2", ["req_user"]), req("req_user"), ...turn("t1", ["req_a"], true), req("req_a")], reported: false },
+      { name: "retry after a plan limit", settled: "limit" as const, sends: [sent, queued], events: [...turn("t2", ["req_r"]), retry("req_a"), ...turn("t1", ["req_a"], true), req("req_a")], reported: true },
+      { name: "retry of a user turn", settled: "limit" as const, sends: [sent], events: [...turn("t2", ["req_r"]), retry("req_user"), req("req_user")], reported: false },
+      { name: "turn after a retry", settled: "limit" as const, sends: [sent], events: [...turn("t3", ["req_user"]), req("req_user"), ...turn("t2", ["req_r"], true), retry("req_a"), req("req_a")], reported: false },
     ];
     for (const row of rows) {
       const db = createTestDb();
@@ -1840,10 +2017,20 @@ describe("automation service", () => {
         await executeAgentRun(room, db, { automation, run, execution: automation.execution as never, onFailure: () => {} });
       }
       // The busy turn the loop's message did not join ends first and closes the run.
-      await closeAutomationRunForSettledThread(room, db, { threadId: "thr_loop", status: row.settled });
+      const limit = row.settled === "limit";
+      await closeAutomationRunForSettledThread(room, db, {
+        threadId: "thr_loop",
+        status: limit ? "failed" : row.settled,
+        rateLimited: limit,
+      });
       const service = createAutomationService({ bb: room, db, pluginDataDir: "/tmp", serverUrl: "" });
       const report = service.report({ threadId: "thr_loop", outcome: "done", confidence: "high", reason: "ok", actions: [] });
       await (row.reported ? expect(report, row.name).resolves.toEqual({ reported: true }) : expect(report, row.name).rejects.toThrow("Nothing to report"));
+      // A skipped run shows in Review only once it resumed and reported.
+      if (limit)
+        expect((await buildReview(room, db, 2)).items, row.name).toHaveLength(
+          row.reported ? 1 : 0,
+        );
     }
   });
 });
@@ -2362,10 +2549,10 @@ describe("room CLI injection for script runs", () => {
     expect(
       roomBinaryCandidates({
         ROOM_CLI: "/daemon/bundle/room-cli",
-        BB_CLI_DIR: "/other/dir",
+        ROOM_CLI_DIR: "/other/dir",
       })[0],
     ).toBe("/daemon/bundle/room-cli");
-    expect(roomBinaryCandidates({ BB_CLI_DIR: "/daemon/bundle" })[0]).toBe(
+    expect(roomBinaryCandidates({ ROOM_CLI_DIR: "/daemon/bundle" })[0]).toBe(
       "/daemon/bundle/room-cli",
     );
   });
@@ -2390,12 +2577,12 @@ describe("room CLI injection for script runs", () => {
       "/usr/local/bin/room-cli",
     ]);
     expect(
-      roomBinaryCandidates({ ROOM_CLI: "  ", BB_CLI_DIR: "", PATH: "" }),
+      roomBinaryCandidates({ ROOM_CLI: "  ", ROOM_CLI_DIR: "", PATH: "" }),
     ).toEqual(["/opt/homebrew/bin/room-cli", "/usr/local/bin/room-cli"]);
     expect(
       roomBinaryCandidates({
         ROOM_CLI: "./room",
-        BB_CLI_DIR: "rel/dir",
+        ROOM_CLI_DIR: "rel/dir",
         PATH: "",
       }),
     ).toEqual(["/opt/homebrew/bin/room-cli", "/usr/local/bin/room-cli"]);
@@ -2473,6 +2660,111 @@ describe("script process containment", () => {
       await rm(pluginDataDir, { recursive: true, force: true });
     }
   });
+
+  it.skipIf(process.platform === "win32")(
+    "runs the interpreter from the loop's own PATH (#2890)",
+    async () => {
+      const pluginDataDir = await mkdtemp(join(tmpdir(), "bb-auto-path-"));
+      onTestFinished(() => rm(pluginDataDir, { recursive: true, force: true }));
+      const bin = join(pluginDataDir, "bin");
+      await mkdir(bin);
+      await writeFile(join(bin, "python3"), "#!/bin/sh\necho loop-python\n", {
+        mode: 0o755,
+      });
+      const scriptDir = automationScriptDir(pluginDataDir, "auto_path");
+      await mkdir(scriptDir, { recursive: true });
+      await writeFile(join(scriptDir, "script.py"), "print('app-python')\n");
+      const result = await executeStoredScript({
+        pluginDataDir,
+        automationId: "auto_path",
+        runId: "run_path",
+        projectId: "proj_test",
+        scriptFile: "script.py",
+        interpreter: "python3",
+        timeoutMs: 5_000,
+        env: { PATH: ` ${bin}` },
+        serverUrl: "http://127.0.0.1:38886",
+      });
+      expect(result.output).toContain("loop-python");
+
+      // Windows: the loop's own folders win, in order; a venv has only python.exe.
+      const files = new Set([
+        "\\tools\\python.exe",
+        "C:tools\\python.exe",
+        "\\x\\y\\bash.exe",
+        "\\\\.\\pipe\\bash.exe",
+        "C:\\venv\\Scripts\\python.exe",
+        "C:\\tools\\python3.exe",
+        "C:\\msys\\bin\\bash.exe",
+      ]);
+      const isFile = (path: string) => files.has(path);
+      const loopPath =
+        'rel;\\tools;C:tools;\\\\/x\\y;//./pipe;"C:\\venv\\Scripts";C:\\tools;C:\\msys\\bin';
+      expect(loopWindowsInterpreter("python3", loopPath, isFile)).toBe(
+        "C:\\venv\\Scripts\\python.exe",
+      );
+      expect(loopWindowsInterpreter("bash", loopPath, isFile)).toBe(
+        "C:\\msys\\bin\\bash.exe",
+      );
+      expect(loopWindowsInterpreter("node", loopPath, isFile)).toBeNull();
+      expect(loopWindowsInterpreter("bash", undefined, isFile)).toBeNull();
+      const denied = (path: string) => {
+        if (path.startsWith("C:\\venv")) throw new Error("EACCES");
+        return files.has(path);
+      };
+      expect(loopWindowsInterpreter("python3", loopPath, denied)).toBe(
+        "C:\\tools\\python3.exe",
+      );
+      // WSL's System32\bash.exe and the Store's python3.exe alias never win.
+      const system = new Set([
+        "C:\\Windows\\System32\\bash.exe",
+        "C:\\Users\\u\\AppData\\Local\\Microsoft\\WindowsApps\\python3.exe",
+      ]);
+      const systemPath =
+        "C:\\Windows\\System32;C:\\Users\\u\\AppData\\Local\\Microsoft\\WindowsApps\\";
+      for (const name of ["bash", "python3"]) {
+        expect(
+          loopWindowsInterpreter(
+            name,
+            systemPath,
+            (path) => system.has(path),
+            "C:\\WINDOWS",
+          ),
+        ).toBeNull();
+      }
+    },
+  );
+});
+
+describe("script environment", () => {
+  it("drops the app's NODE_ENV, so npm audit sees dev dependencies, but keeps a loop's own (#2945)", async () => {
+    const pluginDataDir = await mkdtemp(join(tmpdir(), "bb-auto-node-env-"));
+    const scriptDir = automationScriptDir(pluginDataDir, "auto_env");
+    await mkdir(scriptDir, { recursive: true });
+    await writeFile(join(scriptDir, "script.sh"), 'printf "NODE_ENV=%s" "${NODE_ENV-unset}"\n');
+    const previous = process.env.NODE_ENV;
+    process.env.NODE_ENV = "production";
+    try {
+      const run = (env?: Record<string, string>) =>
+        executeStoredScript({
+          pluginDataDir,
+          automationId: "auto_env",
+          runId: "run_env",
+          projectId: "proj_test",
+          scriptFile: "script.sh",
+          interpreter: "bash",
+          timeoutMs: 5_000,
+          env,
+          serverUrl: "http://127.0.0.1:38886",
+        });
+      expect((await run()).output).toContain("NODE_ENV=unset");
+      expect((await run({ NODE_ENV: "production" })).output).toContain("NODE_ENV=production");
+    } finally {
+      if (previous === undefined) delete process.env.NODE_ENV;
+      else process.env.NODE_ENV = previous;
+      await rm(pluginDataDir, { recursive: true, force: true });
+    }
+  });
 });
 
 describe("script wake gate", () => {
@@ -2495,7 +2787,34 @@ describe("script wake gate", () => {
     ).toMatchObject({ status: "skipped", skipReason: "wakeAgent false" });
     expect(
       mapScriptResultToRun({ exitCode: 2, output: "bad", timedOut: false }),
+    ).toMatchObject({ status: "failed", error: "bad (exit 2)" });
+    expect(
+      mapScriptResultToRun({ exitCode: 2, output: "", timedOut: false }),
     ).toMatchObject({ status: "failed", error: "Script exited with code 2" });
+    expect(
+      mapScriptResultToRun({
+        exitCode: 1,
+        output:
+          'Traceback (most recent call last):\n  File "report.py", line 76, in payload\n    cell["c"] += b["eventType"]["slug"]\n                 ~~~~~~~~~~~~~~^^^^^^^^\nTypeError: \'NoneType\' object is not subscriptable\n',
+        stderr: "",
+        timedOut: false,
+      }),
+    ).toMatchObject({
+      status: "failed",
+      error: "TypeError: 'NoneType' object is not subscriptable (exit 1)",
+    });
+    expect(
+      mapScriptResultToRun({
+        exitCode: 1,
+        output: "Fetching data...\nError: ENOENT\n",
+        stderr:
+          "\x1b[31mError: ENOENT: no such file\x1b[0m\n    at Object.openSync (node:fs:562:18)\n    at main (file:///app/check.mjs:2:4) {\n  errno: -2,\n  code: 'ENOENT'\n}\n\nNode.js v22.14.0\n",
+        timedOut: false,
+      }),
+    ).toMatchObject({
+      status: "failed",
+      error: "Error: ENOENT: no such file (exit 1)",
+    });
   });
 });
 
@@ -2830,6 +3149,29 @@ describe("loop fallback", () => {
     // If it can't be stopped, this run stays on the last run's agent.
     stopped = false;
     expect(await loopAgent(sdk, db, afterFailure, execution)).toEqual(fable);
+    // A failed login fails the run as any other, never holding the loop: the next agent takes over (#609).
+    stopped = true;
+    createScheduledAutomation(db, 1000, "auto_turns");
+    db.prepare(
+      `UPDATE automations SET execution = json_set(execution, '$.providerId', 'claude-code', '$.agents', json(?))`,
+    ).run(JSON.stringify([fable, gemini]));
+    const claim = claimAutomationScheduledRun(db, {
+      automationId: "auto_turns",
+      expectedNextRunAt: 1000,
+      newNextRunAt: 60_000,
+      now: 1000,
+    });
+    if (!claim.advanced) throw new Error("claim failed");
+    closeRunForSignIn(db, {
+      runId: claim.run.id,
+      threadId: "thr_last",
+      providerId: "claude-code",
+      error: "OAuth session expired",
+      now: 1001,
+    });
+    const turns = getAutomation(db, "auto_turns")!;
+    expect(turns).toMatchObject({ enabled: true, lastRunStatus: "failed" });
+    expect(await loopAgent(sdk, db, turns, execution)).toEqual(gemini);
     // Usage is read again after its one-minute cache.
     claudeFull = true;
     vi.useFakeTimers({ toFake: ["Date"] });
@@ -2840,6 +3182,95 @@ describe("loop fallback", () => {
 });
 
 describe("loop review", () => {
+  it("names the loops that started or wake each thread, for the purpose cards (#1136)", async () => {
+    const now = Date.now();
+    const db = createTestDb();
+    createScheduledAutomation(db, now + 60_000);
+    // Only the open threads the sidebar shows are looked up: an archived run thread gets nothing.
+    for (const threadId of ["thr_run", "thr_archived"])
+      markAutomationThread(db, {
+        threadId,
+        automationId: "auto_test",
+        runId: `run_${threadId}`,
+        now,
+      });
+    for (const [id, name] of [
+      ["auto_a", "Nightly tests"],
+      ["auto_b", "Dependency audit"],
+    ] as const) {
+      createScheduledAutomation(db, now + 60_000, id);
+      db.prepare(
+        "UPDATE automations SET name = ?, target_thread_id = 'thr_target' WHERE id = ?",
+      ).run(name, id);
+    }
+    addReviewThread(db, {
+      threadId: "thr_cloud_run",
+      automationId: null,
+      runId: null,
+      loopName: "PR loop",
+      createdAt: now - 1_000,
+    });
+    // A one-time loop that ran is turned off and wakes nothing, Local or Cloud. A child's Cloud loop names the
+    // sandbox's root thread; it wakes the thread its session belongs to.
+    createOnceAutomation(db, now - 60_000);
+    db.prepare(
+      "UPDATE automations SET target_thread_id = 'thr_reminded', enabled = 0 WHERE id = 'auto_once'",
+    ).run();
+    const cloudLoop = {
+      last_error: null,
+      last_run_at: null,
+      created_at: "2026-11-01T00:00:00Z",
+    };
+    forgetCloud();
+    const website = {
+      automations: vi.fn(async () => ({
+        automations: [
+          {
+            ...cloudLoop,
+            id: "c1",
+            thread_id: "thr_root",
+            session_id: "ses_target",
+            session_thread_id: "thr_target",
+            name: "Cloud check",
+            enabled: true,
+            run_at: null,
+          },
+          // A child whose session isn't synced here yet: marks nothing, never the sandbox's root.
+          {
+            ...cloudLoop,
+            id: "c3",
+            thread_id: "thr_root",
+            session_id: "ses_unsynced",
+            name: "Child check",
+            enabled: true,
+            run_at: null,
+          },
+          {
+            ...cloudLoop,
+            id: "c2",
+            thread_id: "thr_reminded",
+            name: "Check back",
+            enabled: false,
+            run_at: "2026-11-12T10:00:00Z",
+          },
+        ],
+      })),
+    };
+    // A read while the first waits on the website (the sidebar's threads arrived) gets its answer, not an empty one.
+    const [, cloud] = await Promise.all([
+      pausedCloud(website as never, now),
+      pausedCloud(website as never, now),
+    ]);
+    expect(website.automations).toHaveBeenCalledTimes(1);
+    const open = ["thr_run", "thr_target", "thr_cloud_run", "thr_reminded", "thr_root"];
+    expect(loopThreads(db, cloud.woken, open, now)).toEqual({
+      thr_run: "Started by loop: Test",
+      thr_target:
+        "Woken by loops: Nightly tests, Dependency audit, Cloud check",
+      thr_cloud_run: "Started by loop: PR loop",
+    });
+  });
+
   it("shows each run's saved report over its thread's summary (#1078)", async () => {
     const now = Date.now();
     const db = createTestDb();
@@ -2893,5 +3324,515 @@ describe("loop review", () => {
       expect(Object.fromEntries(review.items.map((item) => [item.id, { status: item.status, report: item.report }]))).toEqual(expected);
       expect(automations).toHaveBeenCalledWith({ action: "reports", runs: [run.id], threads: ["thr_cloud", "thr_busy", "thr_quiet"] });
     }
+  });
+});
+
+describe("scans_start on the Free plan (#2645)", () => {
+  async function start(planUsage: Record<string, unknown>, kind: "workflow" | "cyber" = "workflow", blockedAgo: number | false = false, ...vps: Record<string, unknown>[]) {
+    const spawned: { prompt: string; pluginMetadata: unknown }[] = [];
+    const saved = new Map<string, unknown>();
+    const sdk = {
+      cloudroom: {
+        status: async () => ({ plan: "free", planUsage, cloudQueue: blockedAgo === false ? null : { position: 0, total: 0, regionBlocked: true }, cloudQueueAt: Date.now() - (blockedAgo || 0) }),
+        vps: async () => ({ connected: vps.length > 0, useForCloud: vps.length > 0, busy: null, ...vps.shift() }),
+        claudeAuth: async () => null,
+        codexAuth: async () => null,
+      },
+      threads: {
+        spawn: async (input: { prompt: string; pluginMetadata: unknown }) => { spawned.push(input); return { id: "thr_scan" }; },
+        pin: async () => null,
+      },
+    };
+    const kv = { get: async (key: string) => saved.get(key), set: async (key: string, value: unknown) => { saved.set(key, value); } };
+    const rpc = createRpcHandlers({} as never, sdk as never, undefined, () => {}, { kv: kv as never, pluginId: "automations" });
+    const result = await rpc.scans_start({ kind }).catch((e: Error) => e);
+    return { error: result instanceof Error ? result : null, result, spawned, saved };
+  }
+
+  it("keeps the free scan unused when no Cloud threads are left", async () => {
+    const { error, spawned, saved } = await start({ threadsLeft: 0, threadsHourLeft: 5, resetsAt: "2026-12-24T12:00:00.000Z" });
+    expect(error?.message).toMatch(/still unused: try again after Dec 24/);
+    expect(spawned).toHaveLength(0);
+    expect(saved.size).toBe(0);
+  });
+
+  it("fits its readers in the threads left this month and hour", async () => {
+    const { error, spawned } = await start({ threadsLeft: 7, threadsHourLeft: 2 });
+    expect(error).toBeNull();
+    expect(spawned[0]?.prompt).toContain("Free plan: at most 2 readers, and Local loops.");
+    expect(spawned[0]?.pluginMetadata).toEqual({ workflowScan: { stage: "finding", maxReaders: 2 } });
+  });
+
+  it("gives a Cyber scan no Cloud readers in a blocked region, unless the user's VPS is ready for them (#3208)", async () => {
+    // No VPS, busy, and an older website's answer without `state` or a health report: none of them takes readers.
+    for (const vps of [[], [{ state: "busy" }], [{}]]) {
+      const blocked = await start({ threadsLeft: 7, threadsHourLeft: 5 }, "cyber", 0, ...vps);
+      expect(blocked.result).toEqual({ threadId: "thr_scan", readersReason: "region" });
+      expect(blocked.spawned[0]?.pluginMetadata).toEqual({ workflowScan: { stage: "finding", kind: "cyber", maxReaders: 0, readersReason: "region" } });
+    }
+    // Online on the one read it makes, though a second read would say busy and unpaired: uncapped, no reason.
+    const ready = await start({ threadsLeft: 7, threadsHourLeft: 5 }, "cyber", 0, { state: "online" }, { state: "busy", connected: false });
+    expect(ready.result).toEqual({ threadId: "thr_scan" });
+    expect(ready.spawned[0]?.pluginMetadata).toEqual({ workflowScan: { stage: "finding", kind: "cyber" } });
+    // A region answer over 10 minutes old keeps the usual Free cap.
+    const stale = await start({ threadsLeft: 7, threadsHourLeft: 5 }, "cyber", 11 * 60_000);
+    expect(stale.spawned[0]?.pluginMetadata).toEqual({ workflowScan: { stage: "finding", kind: "cyber", maxReaders: 3 } });
+  });
+});
+
+describe("scan readers on Windows (#2810)", () => {
+  it("start the app's ROOM_CLI_CMD when it exists, else room-cli on PATH", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "bb-2810-"));
+    onTestFinished(() => rm(dir, { recursive: true, force: true }));
+    const cmd = join(dir, "room-cli.cmd");
+    await writeFile(cmd, "");
+    const cli = (roomCliCmd: string) =>
+      spawnSync(
+        "python3",
+        [
+          "-B",
+          "-c",
+          "import shutil, sys; sys.platform = 'win32'; shutil.which = lambda c: 'C:/bin/' + c + '.CMD'; sys.path.insert(0, sys.argv[1]); import readers; print(readers.CLI)",
+          join(import.meta.dirname, "../skills/workflow-scan"),
+        ],
+        { encoding: "utf8", env: { ...process.env, ROOM_CLI_CMD: roomCliCmd } },
+      ).stdout.trim();
+    expect(cli(cmd)).toBe(cmd);
+    expect(cli(join(dir, "gone.cmd"))).toBe("C:/bin/room-cli.CMD");
+  });
+});
+
+describe("buildFixLoopPrompt", () => {
+  it("builds a concise fix prompt for paused Local and Cloud loops", () => {
+    expect(
+      buildFixLoopPrompt({
+        name: 'Team "calls"\nchart',
+        id: "auto_123",
+        cloud: false,
+        reason: "TypeError: 'NoneType' object\n  is not subscriptable (exit 1)",
+      }),
+    ).toBe(
+      [
+        'Fix my paused Local loop "Team calls chart" (auto_123).',
+        "Error: TypeError: 'NoneType' object is not subscriptable (exit 1)",
+        "",
+        "Inspect the loop and its latest failed run with `room-cli loop`.",
+        "If the fix is obvious, apply it.",
+        "Verify it works.",
+        "Resume the loop.",
+        "If it needs a secret or a decision, stop and tell me.",
+      ].join("\n"),
+    );
+    expect(
+      buildFixLoopPrompt({
+        name: "Daily digest",
+        id: "11111111-1111-4111-8111-111111111111",
+        cloud: true,
+        reason: "curl: (22) 401 (exit 22)",
+      }),
+    ).toContain('Fix my paused Cloud loop "Daily digest" (11111111-1111-4111-8111-111111111111).');
+  });
+});
+
+describe("cyber scan repo discovery (#2762)", () => {
+  it("checks repos inside a project folder locally without changing the readers' repos, and the newest checked-out copy of a remote", async () => {
+    const dir = await realpath(await mkdtemp(join(tmpdir(), "bb-2762-")));
+    onTestFinished(() => rm(dir, { recursive: true, force: true }));
+    const now = Math.floor(Date.now() / 1000);
+    const env = {
+      ...process.env,
+      HOME: join(dir, "home"),
+      ROOM_ENVIRONMENT_ID: "env_1",
+      GIT_AUTHOR_NAME: "t",
+      GIT_AUTHOR_EMAIL: "t@t",
+      GIT_COMMITTER_NAME: "t",
+      GIT_COMMITTER_EMAIL: "t@t",
+    };
+    // acme/one's newer checkout sorts last, acme/two's sorts first; a3's fresh side branch must not beat b3's newer HEAD.
+    // Readers rank acme/two on b2, as before (#2762); its newer a2 only gets the local checks.
+    // project/one-copy is newest, but acme/one keeps its code-folder copy; acme/listed is also on GitHub's list.
+    const rows: [string, string, number, number?][] = [
+      ["project/nested", "nested", 1],
+      ["project/nested-2", "nested", 2], // a second copy: named once below
+      ["project/listed", "listed", 1],
+      ["project/one-copy", "one", 0],
+      ["home/code/a1", "one", 4],
+      ["home/code/b1", "one", 1],
+      ["home/code/a2", "two", 1],
+      ["home/code/b2", "two", 4],
+      ["home/code/a3", "three", 3, 0],
+      ["home/code/b3", "three", 1],
+    ];
+    for (const [path, name, daysAgo, sideDaysAgo] of rows) {
+      const cwd = join(dir, path);
+      await mkdir(cwd, { recursive: true });
+      const steps: [number, ...string[]][] = [
+        [daysAgo, "init", "-q"],
+        [
+          daysAgo,
+          "remote",
+          "add",
+          "origin",
+          `https://github.com/acme/${name}.git`,
+        ],
+        [daysAgo, "commit", "-q", "--allow-empty", "-m", "x"],
+      ];
+      if (sideDaysAgo !== undefined)
+        steps.push(
+          [sideDaysAgo, "checkout", "-q", "-b", "side"],
+          [sideDaysAgo, "commit", "-q", "--allow-empty", "-m", "side"],
+          [sideDaysAgo, "checkout", "-q", "-"],
+        );
+      for (const [days, ...args] of steps) {
+        const date = `@${now - days * 86400} +0000`; // pinned commit times
+        spawnSync("git", args, {
+          cwd,
+          env: { ...env, GIT_AUTHOR_DATE: date, GIT_COMMITTER_DATE: date },
+        });
+      }
+    }
+    // Two checkouts of acme/one (#2882): the shared lockfile entry and .env list once, under the reader's copy b1;
+    // "pinned" differs by version, so each checkout lists its own version and fix.
+    for (const [path, names] of [
+      ["home/code/a1", ["shared@1.0.0", "left-pad@1.0.0", "pinned@2.0.0"]],
+      ["home/code/b1", ["shared@1.0.0", "pinned@1.0.0"]],
+    ] as const) {
+      const packages = names.map((n) => [
+        `node_modules/${n.split("@")[0]}`,
+        { version: n.split("@")[1] },
+      ]);
+      await writeFile(
+        join(dir, path, "package-lock.json"),
+        JSON.stringify({ packages: Object.fromEntries(packages) }),
+      );
+      await writeFile(join(dir, path, ".env"), "");
+      spawnSync("git", ["add", "."], { cwd: join(dir, path), env });
+    }
+    const script = [
+      "import contextlib, io, json, os, sys, time, types; sys.path.insert(0, sys.argv[1]); import collect",
+      "run, gh = collect.subprocess.run, json.dumps([{'full_name': 'acme/listed', 'pushed_at': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(time.time() - 2 * 86400))}])",
+      "collect.shutil.which, collect.subprocess.run = lambda c: c, lambda a, **k: types.SimpleNamespace(returncode=0, stdout=gh, stderr='') if a[0] == 'gh' else run(a, **k)",
+      "collect.cli = lambda *a, **k: types.SimpleNamespace(returncode=0, stderr='', stdout=json.dumps({'hostId': 'h1'} if a[0] == 'environment' else [{'sources': [{'type': 'local_path', 'hostId': 'h1', 'path': sys.argv[2]}]}]))",
+      "scan = lambda limit: (lambda repos, skipped, errors, private: [[[r['name'], r['path'], r['github']] for r in repos], skipped, errors])(*collect.active_repos(30, limit, 10))",
+      "full, capped = scan(60), scan(3)  # capped: no local room left for project folders' repos",
+      "queried = []; collect.mac, collect.threats = lambda: {}, lambda: {'kev': [], 'github_critical': []}",
+      "collect.osv = lambda p: (queried.extend(x[1] + '@' + x[2] for x in p), ({x: ['GHSA-' + x[1]] for x in p}, 0))[1]",
+      "collect.vuln_details = lambda i: {'id': i, 'cve': None, 'score': 9.8, 'severity': 'CRITICAL', 'summary': '', 'ranges': {i[5:]: [('0', '1.1.0'), ('2.0.0', '2.1.0')]}}",
+      "with contextlib.redirect_stdout(io.StringIO()): collect.main(sys.argv[3], max_readers=3)",
+      "readers = [open(f).readline().split()[1] for f in sorted(collect.glob.glob(sys.argv[3] + '/slices/slice-*.txt'))]",
+      "found = [[r['path'], [f\"{v['package']} {v['version']} -> {v['fixed']}\" for v in r['vulns']], r['secrets']] for r in json.load(open(sys.argv[3] + '/findings.json'))['repos'] if r['vulns'] or r['secrets']]",
+      "os.environ.pop('ROOM_ENVIRONMENT_ID')",
+      "print(json.dumps([full, capped, scan(60), readers, queried, found]))",
+    ].join("\n");
+    const out = spawnSync(
+      "python3",
+      [
+        "-B",
+        "-c",
+        script,
+        join(import.meta.dirname, "../skills/cyber-scan"),
+        join(dir, "project"),
+        join(dir, "out"),
+      ],
+      { encoding: "utf8", env },
+    );
+    expect(out.status, out.stderr).toBe(0);
+    const [full, capped, noHost, readers, queried, found] = JSON.parse(
+      out.stdout,
+    );
+    const readerRepos = [
+      ["acme/one", join(dir, "home/code/b1"), "acme/one"],
+      ["acme/three", join(dir, "home/code/b3"), "acme/three"],
+      ["acme/two", join(dir, "home/code/b2"), "acme/two"],
+      ["acme/listed", null, "acme/listed"], // keeps its GitHub entry and reader
+    ];
+    const newer = ["acme/two", join(dir, "home/code/a2"), null];
+    // Every other active checkout gets the local checks after them, newest first (#2882).
+    const others = [
+      ["acme/three", join(dir, "home/code/a3"), null],
+      ["acme/one", join(dir, "project/one-copy"), null],
+      ["acme/nested", join(dir, "project/nested-2"), null],
+      ["acme/one", join(dir, "home/code/a1"), null],
+    ];
+    expect(full).toEqual([
+      [
+        ...readerRepos,
+        newer, // local checks only
+        ["acme/listed", join(dir, "project/listed"), null],
+        ["acme/nested", join(dir, "project/nested"), null],
+        ...others,
+      ],
+      0,
+      [
+        "1 repos found only inside Cloudroom project folders were checked on this computer, with no cloud code review: acme/nested",
+      ],
+    ]);
+    expect(capped).toEqual([
+      readerRepos,
+      7,
+      [
+        "7 local checkouts past the 3-repo limit were not checked: acme/two (~/code/a2), " +
+          `acme/listed (${join(dir, "project/listed")}), acme/nested (${join(dir, "project/nested")}), acme/three (~/code/a3), ` +
+          `acme/one (${join(dir, "project/one-copy")}), acme/nested (${join(dir, "project/nested-2")}), acme/one (~/code/a1)`,
+      ],
+    ]);
+    expect(noHost).toEqual([
+      [...readerRepos, newer, others[0], others[3]],
+      0,
+      [
+        expect.stringContaining(
+          "so repos inside project folders were not checked",
+        ),
+      ],
+    ]);
+    expect(readers).toEqual(["acme/one", "acme/three", "acme/listed"]); // as before: a2's newer date doesn't rank acme/two
+    expect(queried).toEqual([
+      "left-pad@1.0.0",
+      "pinned@1.0.0",
+      "pinned@2.0.0",
+      "shared@1.0.0",
+    ]); // one lookup per package version
+    expect(found).toEqual([
+      [
+        join(dir, "home/code/b1"),
+        ["npm:pinned 1.0.0 -> 1.1.0", "npm:shared 1.0.0 -> 1.1.0"],
+        [".env tracked .env file"],
+      ],
+      [
+        join(dir, "home/code/a1"),
+        ["npm:left-pad 1.0.0 -> 1.1.0", "npm:pinned 2.0.0 -> 2.1.0"],
+        [],
+      ],
+    ]);
+  });
+});
+
+describe("cyber scan packages (#2948)", () => {
+  it("sends OSV only registry packages: never git, file or URL sources, other crate registries, or private Go modules", async () => {
+    const dir = await realpath(await mkdtemp(join(tmpdir(), "bb-2948-")));
+    onTestFinished(() => rm(dir, { recursive: true, force: true }));
+    const repo = join(dir, "home/code/app");
+    const env = {
+      ...process.env,
+      HOME: join(dir, "home"),
+      GOPRIVATE: "github.com/acme/env-*",
+      GONOSUMDB: "*.acme.example",
+      GONOPROXY: "",
+      GIT_AUTHOR_NAME: "t",
+      GIT_AUTHOR_EMAIL: "t@t",
+      GIT_COMMITTER_NAME: "t",
+      GIT_COMMITTER_EMAIL: "t@t",
+    };
+    const blocks = (rows: string[][]) =>
+      rows
+        .map(
+          ([n, s]) => `[[package]]\nname = "${n}"\nversion = "1.0.0"\n${s}\n`,
+        )
+        .join("\n");
+    const files: Record<string, string> = {
+      "Cargo.lock": blocks([
+        [
+          "serde",
+          'source = "registry+https://github.com/rust-lang/crates.io-index"',
+        ],
+        [
+          "acme-crate-git",
+          'source = "git+https://github.com/acme/acme-crate-git#0123"',
+        ],
+        [
+          "acme-crate-registry",
+          'source = "sparse+https://crates.acme.example/"',
+        ],
+        ["app", ""], // a path crate: the user's own code
+      ]),
+      // Public modules on any host go out. GONOSUMDB, GOPRIVATE, `go env`'s GOPRIVATE and private GitHub repos stay.
+      "go.sum": [
+        "github.com/gin-gonic/gin",
+        "gitlab.com/uniget-org/cli",
+        "github.com/acme/goenv-public",
+        "git.acme.example/svc",
+        "github.com/acme/env-tool",
+        "github.com/acme/goenv-tool",
+        "github.com/acme/gh-private/v2",
+      ]
+        .map((m) => `${m} v1.0.0 h1:x=\n${m} v1.0.0/go.mod h1:x=`)
+        .join("\n"),
+      "package-lock.json": JSON.stringify({
+        packages: {
+          "node_modules/lodash": {
+            version: "1.0.0",
+            resolved: "https://registry.npmjs.org/lodash/-/lodash-1.0.0.tgz",
+          },
+          "node_modules/acme-npm-git": {
+            version: "1.0.0",
+            resolved: "git+ssh://git@github.com/acme/acme-npm-git.git#0123",
+          },
+          "node_modules/acme-npm-tgz": {
+            version: "1.0.0",
+            resolved: "file:../acme-npm-tgz-1.0.0.tgz",
+          },
+          "packages/acme-workspace": {
+            name: "acme-workspace",
+            version: "1.0.0",
+          },
+        },
+      }),
+      "web/yarn.lock": [
+        "minimist@^1.0.0",
+        '"acme-yarn-git@git+https://github.com/acme/acme-yarn-git.git"',
+        "acme-yarn-github@acme/acme-yarn-github",
+        '"acme-yarn-file@file:../acme-yarn-file"',
+      ]
+        .map((h) => `${h}:\n  version "1.0.0"\n`)
+        .join("\n"),
+      "py/uv.lock": blocks([
+        ["requests", 'source = { registry = "https://pypi.org/simple" }'],
+        [
+          "acme-uv-git",
+          'source = { git = "https://github.com/acme/acme-uv-git#0123" }',
+        ],
+        [
+          "acme-uv-url",
+          'source = { url = "https://files.acme.example/acme_uv_url-1.0.0.whl" }',
+        ],
+      ]),
+      "py2/poetry.lock": blocks([
+        ["six", ""],
+        [
+          "acme-poetry-git",
+          '\n[package.source]\ntype = "git"\nurl = "https://github.com/acme/x"',
+        ],
+      ]),
+      "Gemfile.lock":
+        "GIT\n  remote: https://github.com/acme/acme-gem.git\n  specs:\n    acme-gem (1.0.0)\n\n" +
+        "PATH\n  remote: .\n  specs:\n    acme-path (1.0.0)\n\nGEM\n  remote: https://rubygems.org/\n  specs:\n    rack (1.0.0)\n",
+      "composer.lock": JSON.stringify({
+        packages: [
+          {
+            name: "monolog/monolog",
+            version: "1.0.0",
+            "notification-url": "https://packagist.org/downloads/",
+          },
+          { name: "acme/vcs", version: "1.0.0" },
+          { name: "acme/path", version: "1.0.0", dist: { type: "path" } },
+        ],
+      }),
+    };
+    for (const [path, text] of Object.entries(files)) {
+      await mkdir(join(repo, path, ".."), { recursive: true });
+      await writeFile(join(repo, path), text);
+    }
+    for (const args of [
+      ["init", "-q"],
+      ["add", "."],
+      ["commit", "-qm", "x"],
+    ])
+      spawnSync("git", args, { cwd: repo, env });
+    const script = [
+      "import contextlib, io, json, sys, types; sys.path.insert(0, sys.argv[1]); import collect",
+      "run, goenv = collect.subprocess.run, []",
+      "gh = json.dumps([{'full_name': 'Acme/GH-Private', 'pushed_at': '2020-01-01T00:00:00Z', 'private': True}])",
+      "fake = {'gh': lambda k: gh, 'go': lambda k: goenv.append([k['cwd'], k['env']['GOTOOLCHAIN']]) or 'github.com/acme/goenv-[^p]*\\n\\n'}", // go env: a Go [^p] glob on stdout, a "*" warning on stderr
+      "collect.shutil.which, collect.subprocess.run = lambda c: c, lambda a, **k: types.SimpleNamespace(returncode=0, stdout=fake[a[0]](k), stderr='*') if a[0] in fake else run(a, **k)",
+      "collect.cli = lambda *a, **k: types.SimpleNamespace(returncode=0, stderr='', stdout='[]')",
+      "queried = []; collect.mac, collect.threats = lambda: {}, lambda: {'kev': [], 'github_critical': []}",
+      "collect.osv = lambda p: (queried.extend(x[1] for x in p), ({}, 0))[1]",
+      "with contextlib.redirect_stdout(io.StringIO()): collect.main(sys.argv[2])",
+      "print(json.dumps([sorted(queried), goenv, [l.strip() for l in open(sys.argv[2] + '/summary.md') if 'never sent out' in l]]))",
+    ].join("\n");
+    const out = spawnSync(
+      "python3",
+      [
+        "-B",
+        "-c",
+        script,
+        join(import.meta.dirname, "../skills/cyber-scan"),
+        join(dir, "out"),
+      ],
+      { encoding: "utf8", env },
+    );
+    expect(out.status, out.stderr).toBe(0);
+    expect(JSON.parse(out.stdout)).toEqual([
+      [
+        "github.com/acme/goenv-public",
+        "github.com/gin-gonic/gin",
+        "gitlab.com/uniget-org/cli",
+        "lodash",
+        "minimist",
+        "monolog/monolog",
+        "rack",
+        "requests",
+        "serde",
+        "six",
+      ],
+      [["/", "local"]], // `go env` can't start a toolchain download for a go.mod where the scan runs
+      ["- 16 packages from private, git, file or URL sources (never sent out)"],
+    ]);
+  });
+});
+
+describe("cyber scan certificate errors (#2993)", () => {
+  it("says once that this Python could not verify HTTPS and for which feeds, not after a retry recovers or without SSL", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "bb-2993-"));
+    onTestFinished(() => rm(dir, { recursive: true, force: true }));
+    const script = [
+      "import contextlib, io, json, ssl, sys, types, urllib.error; sys.path.insert(0, sys.argv[1]); import collect",
+      "def fail(*a, **k): raise urllib.error.URLError(ssl.SSLCertVerificationError(1, 'certificate verify failed'))",
+      "collect.urllib.request.urlopen, collect.time.sleep, collect.mac, collect.shutil.which = fail, print, dict, lambda c: None",
+      "collect.cli = lambda *a, **k: types.SimpleNamespace(returncode=0, stderr='', stdout='[]')",
+      "sys.executable = '/opt/py\\udcff/python3'  # not valid UTF-8: the report is still written",
+      "with contextlib.redirect_stdout(io.StringIO()): collect.main(sys.argv[2])",
+      "lines = [l.strip() for l in open(sys.argv[2] + '/summary.md', encoding='utf-8') if 'HTTPS' in l]",
+      "calls = []; collect.CERT_FAILED.clear()",
+      "collect.urllib.request.urlopen = lambda *a, **k: calls.append(1) or (fail() if len(calls) == 1 else io.BytesIO(b'{}'))",
+      "with contextlib.redirect_stdout(io.StringIO()): collect.osv([('npm', 'lodash', '1.0.0')])",
+      "after_retry = sorted(collect.CERT_FAILED)",
+      "sys.modules['ssl'] = None; del sys.modules['collect']; import collect",
+      "print(json.dumps([lines, len(calls), after_retry, collect.CertError]))",
+    ].join("\n");
+    const args = ["-B", "-c", script, join(import.meta.dirname, "../skills/cyber-scan"), join(dir, "out")];
+    const out = spawnSync("python3", args, { encoding: "utf8", env: { ...process.env, HOME: dir } });
+    expect(out.status, out.stderr).toBe(0);
+    const [lines, ...rest] = JSON.parse(out.stdout);
+    expect(lines).toHaveLength(1);
+    expect(lines[0]).toMatch(/^- this Python \(\/opt\/py\?\/python3\) could not verify HTTPS certificates for api\.github\.com, raw\.githubusercontent\.com, so those lookups failed\. .+ HTTPS$/);
+    expect(rest).toEqual([2, [], []]); // the retry recovered: nothing noted; no ssl module: never matches
+  });
+});
+
+describe("cyber scan headline (#3144)", () => {
+  it("never shows a clean headline when no computer, local checkout or reader check completed", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "bb-3144-"));
+    onTestFinished(() => rm(dir, { recursive: true, force: true }));
+    const script = [
+      "import contextlib, io, json, re, sys, types; sys.path[:0] = [sys.argv[1], sys.argv[1] + '/../workflow-scan']; import collect, report, readers",
+      "collect.sys.platform, collect.mac, collect.shutil.which = 'win32', dict, lambda c: None",
+      "collect.threats = lambda: {'kev': [], 'github_critical': []}",
+      "collect.cli = lambda *a, **k: types.SimpleNamespace(returncode=0, stderr='', stdout='[]')",
+      "collect.active_repos = lambda *a: ([{'name': 'gone', 'github': None, 'path': sys.argv[2] + '/gone', 'last': 0}], 0, [], set())  # git can't read it",
+      "with contextlib.redirect_stdout(io.StringIO()): collect.main(sys.argv[2])",
+      "d = sys.argv[2]; json.dump({'scope': 'Nothing checked', 'findings': []}, open(d + '/report.json', 'w'))",
+      "readers.cli, readers.time.sleep = lambda *a, **k: None, print",
+      "def scan(output=None):  # a GitHub-only repo's reader on its last try, through readers.wait()",
+      "  readers.read = lambda errors, *a: [{'id': 't1', 'status': 'idle'}] if a[1] == 'list' else {'output': output}",
+      "  if output is not None: open(d + '/slices/slice-01.txt', 'w').write('Repo: acme/x\\nLocal copy: no\\n'); json.dump({'readers': {'01': {'id': 't1', 'tries': 2}}, 'all': ['t1'], 'title': 'Cyber scan'}, open(d + '/readers.json', 'w'))",
+      "  with contextlib.redirect_stdout(io.StringIO()): output is None or readers.wait(d)",
+      "  with contextlib.redirect_stdout(io.StringIO()) as o: report.main(d)",
+      "  return head(open(o.getvalue().split()[1]).read())",
+      "head = lambda h: re.search(r'class=\"count\">(.*?)</span>', h).group(1)",
+      "print(json.dumps([scan(), scan(''), scan('fatal: clone failed | x'), scan('HIGH | app.py:3 | a finding | auth')] + [head(report.render({'checked': c})) for c in ({'computer': True, 'repos': 0}, None)]))",
+    ].join("\n");
+    const args = ["-B", "-c", script, join(import.meta.dirname, "../skills/cyber-scan"), join(dir, "out")];
+    const env = { ...process.env, HOME: dir, ROOM_THREAD_STORAGE: "", BB_THREAD_STORAGE: "" };
+    const out = spawnSync("python3", args, { encoding: "utf8", env });
+    expect(out.status, out.stderr).toBe(0);
+    expect(JSON.parse(out.stdout)).toEqual([
+      "Incomplete: nothing checked", // its only local checkout: git couldn't list its files
+      "Incomplete: nothing checked", // its only reader failed
+      "Incomplete: nothing checked", // a clone error is never a read
+      "No serious problems found in what was checked", // its reader read the GitHub-only repo
+      "No serious problems found",
+      "No serious problems found", // no findings.json: as before
+    ]);
   });
 });

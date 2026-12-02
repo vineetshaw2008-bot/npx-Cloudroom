@@ -2,26 +2,37 @@ import { StrictMode, useEffect } from "react";
 import { COMPUTER } from "@cloudroom/domain";
 import { createRoot } from "react-dom/client";
 import { QueryClientProvider } from "@tanstack/react-query";
-import { BrowserRouter } from "react-router";
+import { AppBrowserRouter } from "./components/ui/app-route-anchor";
 import { App } from "./App";
 import {
   isPhoneRelay,
   keepOfflineCopy,
   macIsOff,
   macOffline,
+  registerPhoneWorker,
   reloadWhenMacGoesOffline,
 } from "./cloud/cloud-mode";
 import { installCloudServer } from "./cloud/cloud-server";
 import { viewingOtherMac } from "./cloud/mac-connection";
 import { keepOtherMacOnScreen } from "./cloud/other-mac";
-import { AppErrorBoundary } from "./components/AppErrorBoundary";
+import {
+  AppErrorBoundary,
+  reloadForMissingCode,
+} from "./components/AppErrorBoundary";
 import { AppToaster } from "./components/AppToaster";
 import { HumanClickRequests } from "./components/plugin/HumanClickRequests";
 import { isFirefoxAndroid } from "./components/layout/useMobileVisualViewportHeight";
 import { appToast } from "./components/ui/app-toast";
+import { useCloudroomAccount } from "./hooks/queries/cloudroom-queries";
+import { useThisComputer } from "./hooks/useHostDaemon";
+import { sdk } from "./lib/sdk";
 import { registerProviderCliInstallQueryClient } from "./components/provider-cli/provider-cli-install-store";
 import { initializeCloudIconStyle } from "./hooks/useCloudIconStyle";
 import { initializeCorners } from "./hooks/useCorners";
+import {
+  getSlowBackgroundAnimations,
+  subscribeSlowBackgroundAnimations,
+} from "./hooks/useSlowBackgroundAnimations";
 import { initializePreferredTheme } from "./hooks/useTheme";
 import { initializeFavicon } from "./lib/favicon-color-preference";
 import { installForeignDomMutationGuard } from "./lib/foreign-dom-mutation-guard";
@@ -41,33 +52,28 @@ installTimeInApp();
 
 Error.stackTraceLimit = 50;
 
-// A page left open across an app update asks for old chunk names that no
-// longer exist. Reload to pick up the new build, at most once per minute so a
-// truly missing file can't cause a reload loop.
-window.addEventListener("vite:preloadError", () => {
-  if (macIsOff()) return;
-  const lastReload = Number(sessionStorage.getItem("cloudroom:preload-reload"));
-  if (Date.now() - lastReload < 60_000) return;
-  sessionStorage.setItem("cloudroom:preload-reload", String(Date.now()));
-  window.location.reload();
-});
+window.addEventListener("vite:preloadError", reloadForMissingCode);
 
 document.documentElement.toggleAttribute(
   "data-firefox-android",
   isFirefoxAndroid(navigator),
 );
 
-// Pause looping animations only when Electron and the page both say the
-// window is unfocused. Either signal alone can be wrong: the page loses focus
-// to the in-app browser view, and Electron's state can disagree with the page.
+// Throttle/pause unfocused animations only when the user opts in (ADR 20261128-224732)
+// and both Electron and the page say the window is unfocused. Either signal alone can
+// be wrong: the page loses focus to the in-app browser view, and Electron's state can
+// disagree with the page.
 const desktopApi = getRoomDesktopInfo();
 let nativeFocused: boolean | undefined;
 const updateWindowBlurred = () => {
   document.documentElement.toggleAttribute(
     "data-window-blurred",
-    nativeFocused === false && !document.hasFocus(),
+    getSlowBackgroundAnimations() &&
+      nativeFocused === false &&
+      !document.hasFocus(),
   );
 };
+subscribeSlowBackgroundAnimations(updateWindowBlurred);
 const setNativeFocused = ({ isFocused }: { isFocused?: boolean }) => {
   nativeFocused = isFocused;
   updateWindowBlurred();
@@ -111,21 +117,75 @@ function CloudModeNotice() {
   return null;
 }
 
+const SKILLS_OWNER_NOTICE_KEY = "cloudroom:skills-owner-notice";
+const SKILLS_OWNER_TOAST_ID = "cloudroom-skills-owner";
+
+function SkillsOwnerNotice() {
+  const { data } = useCloudroomAccount();
+  const here = useThisComputer();
+  const accountId = data?.account?.id ?? null;
+  const owner = data?.skillsOwnedBy ?? null;
+  useEffect(() => {
+    if (!accountId || !owner) {
+      appToast.dismiss(SKILLS_OWNER_TOAST_ID);
+      return;
+    }
+    const key = `${accountId}:${owner.id}`;
+    try {
+      if (localStorage.getItem(SKILLS_OWNER_NOTICE_KEY) === key) return;
+      localStorage.setItem(SKILLS_OWNER_NOTICE_KEY, key);
+    } catch {
+      // Ignore storage access errors in restricted environments.
+    }
+    appToast.message(`Cloud skills are synced from ${owner.name}`, {
+      id: SKILLS_OWNER_TOAST_ID,
+      duration: 15_000,
+      description: `Skills on ${here} won’t overwrite them.`,
+      action: {
+        label: `Use ${here}`,
+        onClick: () => {
+          void sdk.cloudroom.setCloudSkills({ claim: true }).then(
+            (next) => {
+              void appQueryClient.invalidateQueries({ queryKey: ["cloudroom-account"] });
+              void appQueryClient.invalidateQueries({ queryKey: ["cloudroom-environment"] });
+              void appQueryClient.invalidateQueries({ queryKey: ["cloudroom-cloud-skills"] });
+              if (next.issue) appToast.warning(`Cloud skills switched to ${here}`, { description: next.issue });
+              else appToast.success(`Cloud skills now sync from ${here}`);
+            },
+            (error: unknown) => {
+              appToast.error("Could not switch Cloud skills", {
+                description: error instanceof Error ? error.message : String(error),
+              });
+            },
+          );
+        },
+      },
+    });
+  }, [accountId, owner, here]);
+  return null;
+}
+
 function render() {
   root.render(
     <StrictMode>
       <AppErrorBoundary>
         <QueryClientProvider client={appQueryClient}>
-          <BrowserRouter>
+          <AppBrowserRouter>
             <App />
             <AppToaster />
             {macIsOff() ? (
               <CloudModeNotice />
             ) : (
               // Only the desktop app on this computer can answer, so a phone or another Mac never asks.
-              !isPhoneRelay() && !viewingOtherMac() && <HumanClickRequests />
+              !isPhoneRelay() &&
+              !viewingOtherMac() && (
+                <>
+                  <HumanClickRequests />
+                  <SkillsOwnerNotice />
+                </>
+              )
             )}
-          </BrowserRouter>
+          </AppBrowserRouter>
         </QueryClientProvider>
       </AppErrorBoundary>
     </StrictMode>,
@@ -139,10 +199,14 @@ if (viewingOtherMac()) {
   render();
 } else if (isPhoneRelay()) {
   document.documentElement.dataset.cloudroomPhone = "true";
-  keepOfflineCopy();
   void macOffline().then((offline) => {
-    if (offline) installCloudServer();
-    else reloadWhenMacGoesOffline();
+    if (offline) {
+      installCloudServer();
+      registerPhoneWorker();
+    } else {
+      keepOfflineCopy();
+      reloadWhenMacGoesOffline();
+    }
     render();
   });
 } else {

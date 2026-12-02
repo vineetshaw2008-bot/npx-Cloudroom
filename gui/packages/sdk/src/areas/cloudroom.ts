@@ -19,6 +19,8 @@ export type CloudroomThreadStatus = { model: string; reasoning: string; error?: 
 /** A thread's Cloud Credits from the last 7 days, split by what used them (docs/scopes/thread-purpose.md). `credits` is
  *  null when they can't be known yet; `pending`: billed, but the split isn't ready; `partial`: the thread is older than 7 days. */
 export type CloudroomThreadCredits = { credits: number | null; pending: boolean; awakeMinutes: number; partial: boolean; rows: { name: string; credits: number; ms: number | null; rest?: true }[] };
+/** `room-cli usage`'s website answer (web/lib/data.ts usageAnswer). Null plan: billing is off; null credits: still counting. */
+export type CloudroomUsage = { plan: string | null; credits?: number | null; credits_limit?: number; extra_credits?: number; text?: string; history?: unknown };
 
 export interface CloudroomStatus {
   storage?: CloudroomStorage | null;
@@ -52,20 +54,26 @@ export interface CloudroomStatus {
   signInError: string | null;
   /** The account's place in the cloud queue, or a blocked region: new Cloud threads wait. Null when it may start them. */
   cloudQueue?: { position: number; total: number; regionBlocked: boolean } | null;
+  /** When the website last answered the check behind `cloudQueue` (ms). Missing from older servers. */
+  cloudQueueAt?: number | null;
   /** Non-null when Metal capacity is temporarily reserved for higher plans and this account's tier waits. */
   cloudCapacity?: "paid" | "priority" | null;
+  /** Free's Cloud is used up (credits or its 10 threads a month) until `resetsAt`. Missing from older servers. */
+  cloudLimit?: { kind: "credits" | "threads"; resetsAt: string | null } | null;
   /** The website's database can't answer (an outage or planned work): Cloud waits and Local works. Missing from older servers. */
   cloudPaused?: boolean;
   /** The account's plan (free, pro, super, ultra) from the website's mode check; null while billing is off or unknown. */
   plan?: string | null;
   /** The account's Cloud Credits this credit period and when they refill (`resetsAt`, ADR 20261108-142517): Free's sidebar
    *  card, paid plans' meter from 75%. Null while billing is off or in the cloud queue; null credits while metering is stale. */
-  planUsage?: { plan: string; credits: number | null; creditsLimit: number; resetsAt?: string | null; extraCredits?: number; extraCreditsTotal?: number } | null;
+  planUsage?: { plan: string; credits: number | null; creditsLimit: number; resetsAt?: string | null; extraCredits?: number; extraCreditsTotal?: number; callEligible?: boolean; threadsLeft?: number | null; threadsHourLeft?: number | null } | null;
   /** Thread families burning Cloud Credits fast, by top thread: credits in the last hour, and how many subagents used most
    *  of them (0: the thread itself). The sidebar shows a red line under each (docs/scopes/credit-burn.md). */
   burning?: Record<string, { credits: number; subagents: number }>;
   /** The switch in Settings → General → DeepAPI. Null hides it. */
   deepapi?: { enabled: boolean } | null;
+  /** Set when another computer owns this account's Cloud skills, so this computer can show a one-time notice. */
+  skillsOwnedBy?: CloudSkillsSource | null;
 }
 
 export interface CloudroomCodexAuth {
@@ -100,6 +108,39 @@ export interface CloudroomGithubAccount {
   avatarUrl: string | null;
   /** Set when the login reaches only the repos its owner picked: GitHub's page for changing them. */
   reposUrl?: string;
+  /** A classic `gh` login without the `workflow` scope: it can't push GitHub Actions workflow changes (#623). */
+  missingWorkflowScope?: boolean;
+}
+
+/** The single computer whose skills and global instructions sync to Cloud. */
+export interface CloudSkillsSource {
+  id: string;
+  name: string;
+}
+
+/** Summary of one named Cloud environment (ADR 20261201-163000). */
+export interface CloudEnvironmentSummary {
+  id: string;
+  name: string;
+  githubAccountId: string | null;
+  matchOrgs: string[];
+  matchRepos: string[];
+  inheritSkills: boolean;
+  skills: string[];
+  variableCount: number;
+  repoCount: number;
+  mcpCount: number;
+  hasSetup: boolean;
+}
+
+/** One connected GitHub account stored for Cloud environments (tokens never returned). */
+export interface CloudGithubAccountSummary {
+  id: string;
+  login: string;
+  name: string | null;
+  avatarUrl: string | null;
+  mode: "app" | "token";
+  reposUrl?: string;
 }
 
 /** Every new cloud thread starts with these (synced with the website). Values are never returned; `hint` is the
@@ -107,7 +148,7 @@ export interface CloudroomGithubAccount {
 export interface CloudEnvironment {
   variables: { name: string; hint: string }[];
   setup: string;
-  /** `owner/name` GitHub repos every sandbox clones into /repos/<name>. */
+  /** `owner/name` GitHub repos every sandbox clones into /repos/<owner>/<name>. */
   repos: string[];
   /** MCP servers copied from this Mac into every sandbox, by name. */
   mcp: string[];
@@ -125,6 +166,22 @@ export interface CloudEnvironment {
   login?: string;
   /** How many Cloud loops picked each API key (ADR 0342); keys no loop picked are missing. */
   loops?: Record<string, number>;
+  /** The email cloud agents commit with; empty means the GitHub account's private noreply address. */
+  commitEmail: string;
+  /** Opt-in server-side SSH commit signing for Cloud sandboxes. */
+  commitSigning?: { enabled: boolean; publicKey?: string };
+  /** The computer whose skills sync to Cloud; missing until an upgraded app uploads or claims skills. */
+  skillsSource?: CloudSkillsSource;
+  /** Selected named environment ID, or null/missing for Default. */
+  envId?: string | null;
+  envName?: string;
+  githubAccountId?: string | null;
+  matchOrgs?: string[];
+  matchRepos?: string[];
+  inheritSkills?: boolean;
+  skills?: string[];
+  environments?: CloudEnvironmentSummary[];
+  githubAccounts?: CloudGithubAccountSummary[];
 }
 
 /** A repo that is not a Cloudroom project yet: a Git folder on this Mac, or a GitHub repo. */
@@ -134,19 +191,27 @@ export type RepoSuggestion =
   | { source: "github" | "gitlab"; name: string; repo: string; updatedAt: number | null };
 export type CloudRepoSync = { repo: string; branch: string; every: number; on: boolean };
 export type CloudEnvironmentChange =
-  | { action: "repoSync"; repo: string; on?: boolean; branch?: string; every?: number; remove?: boolean }
-  | { action: "githubBranches"; repo: string }
-  | { action: "set"; variables: Record<string, string> }
-  | { action: "remove"; name: string }
-  | { action: "setup"; setup: string }
-  | { action: "addRepo"; repo: string }
-  | { action: "removeRepo"; repo: string }
-  | { action: "githubRepos" };
+  | { action: "repoSync"; envId?: string | null; repo: string; on?: boolean; branch?: string; every?: number; remove?: boolean }
+  | { action: "githubBranches"; envId?: string | null; repo: string }
+  | { action: "set"; envId?: string | null; variables: Record<string, string> }
+  | { action: "remove"; envId?: string | null; name: string }
+  | { action: "setup"; envId?: string | null; setup: string }
+  | { action: "commitEmail"; envId?: string | null; email: string }
+  | { action: "commitSigning"; envId?: string | null; mode: "enable" | "disable" | "rotate" }
+  | { action: "addRepo"; envId?: string | null; repo: string }
+  | { action: "removeRepo"; envId?: string | null; repo: string }
+  | { action: "githubRepos"; envId?: string | null }
+  | { action: "createEnv"; name: string; githubAccountId?: string | null; matchOrgs?: string[]; matchRepos?: string[]; inheritSkills?: boolean; skills?: string[] }
+  | { action: "updateEnv"; envId: string; name?: string; githubAccountId?: string | null; matchOrgs?: string[]; matchRepos?: string[]; inheritSkills?: boolean; skills?: string[] }
+  | { action: "deleteEnv"; envId: string }
+  | { action: "removeGithubAccount"; accountId: string; envId?: string | null };
 export type AutoDeleteDays = 30 | 90 | 180 | 365 | null;
 /** A plan's name and how long it keeps unused cloud threads, in days and in words. */
 export type AutoDeleteLimit = { name: string; days: number; label: string };
 /** The setting, the days unused threads really stay, the plan limit that caps them, and the plan that allows longer. Null from older websites. */
 export type AutoDeleteSetting = { days: AutoDeleteDays; kept: number | null; plan: AutoDeleteLimit | null; upgrade: AutoDeleteLimit | null };
+/** What Cloud agents may do with the user's other threads, outside their own thread tree (ADR 0286). */
+export type ThreadAccessLevel = "off" | "read" | "full";
 
 /** The user's own VPS for Cloud threads (ADR 0319). `health` is live, null while the VPS is offline; `busy` names what
  *  is over its limit, when new threads would go to Cloud instead. `critical`: memory or disk so full that its threads
@@ -165,6 +230,8 @@ export interface CloudAutomation {
   id: string;
   thread_id: string;
   session_id: string | null;
+  /** The thread `session_id` belongs to on this Mac: a shared-sandbox child, whose `thread_id` is the sandbox's root. */
+  session_thread_id?: string;
   name: string;
   prompt: string;
   cron: string | null;
@@ -200,6 +267,8 @@ export interface CloudAutomation {
   /** A Jev loop's action script (docs/scopes/loops.md, Jev loops): it runs no agent, its `prompt` holds Jev's questions
    *  as JSON, and its `agent` is the provider `jev`. Missing from ordinary loops and older websites. */
   jev_action?: string | null;
+  /** Optional named Cloud environment override for this loop's runs (ADR 20261201-163000). */
+  environment_id?: string | null;
 }
 /** A Cloud loop's agent: the app's provider ID; a null model is the agent's default. */
 export type CloudLoopAgent = { provider: string; model: string | null; reasoning: string | null };
@@ -215,7 +284,7 @@ export interface CloudLoopRun {
   actions: string[] | null;
 }
 /** `harness` is Core's harness name or the app's provider ID; only fresh-thread loops pick an agent. */
-export type CloudAutomationFields = { name?: string; prompt?: string; cron?: string | null; timezone?: string; run_at?: string | null; enabled?: boolean; script?: string | null; new_thread?: boolean; webhook?: true; harness?: string; model?: string; reasoning?: string; agents?: { harness: string; model: string; reasoning?: string }[]; priority?: number; secrets?: string[] | null; jev_action?: string };
+export type CloudAutomationFields = { name?: string; prompt?: string; cron?: string | null; timezone?: string; run_at?: string | null; enabled?: boolean; script?: string | null; new_thread?: boolean; webhook?: true; harness?: string; model?: string; reasoning?: string; agents?: { harness: string; model: string; reasoning?: string }[]; priority?: number; secrets?: string[] | null; jev_action?: string; environment_id?: string | null };
 /** Webhook events the website holds for one Local webhook loop on this Mac (ADR 0262). Ack the batch once its run starts. */
 export interface CloudHookBatch {
   local: string;
@@ -257,15 +326,33 @@ export interface CloudSkill {
   description: string;
   cloud: boolean;
 }
-/** `auto`: skills added to this Mac later go to the cloud too. `issue`: why the last upload failed. */
+/** `auto`: skills added to this Mac later go to the cloud too. `issue`: why the last upload failed.
+ *  `leftOut`: dependency and cache folders the last good upload left out, as `skill/folder`. `copiedAt`: when it happened (ms). */
 export interface CloudSkills {
   auto: boolean;
   skills: CloudSkill[];
   issue: string | null;
+  /** Missing from older servers' answers. */
+  leftOut?: string[];
+  copiedAt?: number | null;
+  /** The computer that currently owns Cloud skills for this account, or null when not yet known. */
+  owner?: CloudSkillsSource | null;
+  /** This computer's ID, compared with `owner.id` to tell whether this computer syncs Cloud skills. */
+  computerId?: string | null;
+  /** True in dev builds signed into production cloudroom.dev, where skill sync is turned off. */
+  devBlocked?: boolean;
 }
-export type CloudSkillsChange = { names: string[]; cloud: boolean } | { auto: boolean };
+export type CloudSkillsChange = { names: string[]; cloud: boolean } | { auto: boolean } | { claim: true };
 /** An MCP server on this Mac (Claude Code or Codex). `macOnly`: it runs a program or uses a path only this Mac has.
  *  `signIn`: a cloud server that uses OAuth, "needed" until the user signs in once for the cloud. */
+/** One MCP server in a thread's harness, from `/mcp` (docs/scopes/skills.md). */
+export interface ThreadMcpServer {
+  name: string;
+  status: "connected" | "needs-auth" | "failed" | "pending" | "disabled" | "configured";
+  toolCount: number | null;
+  error: string | null;
+}
+
 export interface MacMcpServer {
   name: string;
   macOnly: boolean;
@@ -314,15 +401,15 @@ export interface CloudroomArea {
   githubAuth(signal?: AbortSignal): Promise<CloudroomGithubAuth>;
   /** Copies this computer's local `gh` login to Cloud once after explicit user confirmation (ADR 20261124-215124). */
   copyMacGithub(expectedLogin?: string | null): Promise<CloudroomGithubAuth>;
-  /** With `repos`, Cloud gets only the repos the user then picks on GitHub. While they pick, the answer is `waiting` with GitHub's page and no code. */
-  githubLogin(requestId: string, repos?: boolean): Promise<CloudroomCodexAuth>;
+  /** Runs the GitHub App device flow, then waits for the user to pick repos on GitHub (all or selected) unless already installed. */
+  githubLogin(requestId: string, options?: { mode?: "default" | "add"; envId?: string | null }): Promise<CloudroomCodexAuth>;
   cancelGithubLogin(requestId: string): Promise<CloudroomCodexAuth>;
   /** Null when GitHub can't tell right now. */
   githubAccount(signal?: AbortSignal): Promise<CloudroomGithubAccount | null>;
   /** Removes the cloud GitHub login and stops copying this Mac's `gh` login. */
   disconnectGithub(): Promise<void>;
   /** Disconnect: signs the agent's login out on this Mac and removes it from Cloud. `remove` also hides the agent (ADR 0327). */
-  disconnectAgent(providerId: string, input?: { remove?: boolean }): Promise<void>;
+  disconnectAgent(providerId: string, input?: { remove?: boolean; macOnly?: boolean }): Promise<void>;
   /** Shows a removed agent again and lets its login copy again. */
   restoreAgent(providerId: string): Promise<void>;
   checkPreviews(): Promise<void>;
@@ -360,7 +447,7 @@ export interface CloudroomArea {
   copyLoginsNow(): Promise<void>;
   /** Whether DeepAPI is paid from the account's Cloud Credits (Settings → General → DeepAPI). */
   setDeepapi(enabled: boolean): Promise<void>;
-  environment(signal?: AbortSignal): Promise<CloudEnvironment>;
+  environment(signal?: AbortSignal, envId?: string | null): Promise<CloudEnvironment>;
   updateEnvironment(change: CloudEnvironmentChange): Promise<CloudEnvironment>;
   autoDelete(signal?: AbortSignal): Promise<AutoDeleteSetting>;
   vps(signal?: AbortSignal): Promise<CloudVps>;
@@ -376,15 +463,19 @@ export interface CloudroomArea {
   org(input: { action: string } & Record<string, unknown>): Promise<unknown>;
   /** Shared projects (docs/scopes/shared-projects.md): passes one request to the website's `/api/desktop/project-shares`, signed in as this account. */
   projectShares(input: { action: string } & Record<string, unknown>): Promise<unknown>;
+  /** The Director's lessons, settings, and Cloud state (docs/scopes/director.md): passes one request to the website's `/api/desktop/director`, signed in as this account. */
+  director(input: { action: "read" | "teach" | "sync" | "claim_ping" | "save_scan" } & Record<string, unknown>): Promise<unknown>;
   /** GPUs (docs/scopes/gpus.md): one `room-cli gpu` step for `/api/desktop/gpu`, signed in as this account. */
   gpu(input: { argv: string[]; thread?: string }): Promise<unknown>;
   /** Cloudroom Agent (docs/scopes/cloudroom-agent.md): a token from `/api/desktop/inference` that can only buy inference. */
   inference(): Promise<unknown>;
   setAutoDelete(days: AutoDeleteDays): Promise<AutoDeleteSetting>;
+  threadAccess(signal?: AbortSignal): Promise<{ level: ThreadAccessLevel }>;
+  setThreadAccess(level: ThreadAccessLevel): Promise<{ level: ThreadAccessLevel }>;
   /** Names of API keys and tokens set in this Mac's login shell, never their values. */
   macVariables(signal?: AbortSignal): Promise<{ names: string[] }>;
   /** Copies the named variables from this Mac's login shell into the Cloud environment. */
-  importMacVariables(names: string[]): Promise<CloudEnvironment>;
+  importMacVariables(names: string[], envId?: string | null): Promise<CloudEnvironment>;
   /** This Mac's skills and which of them new cloud threads get. */
   cloudSkills(signal?: AbortSignal): Promise<CloudSkills>;
   /** Adds or removes skills, or sets whether new skills go to the cloud. Uploads in the background. */
@@ -393,8 +484,11 @@ export interface CloudroomArea {
   macClis(signal?: AbortSignal): Promise<{ clis: MacCli[] }>;
   /** This Mac's MCP servers. `CloudEnvironment.mcp` says which ones every new cloud thread gets. */
   macMcpServers(signal?: AbortSignal): Promise<{ servers: MacMcpServer[] }>;
+  /** `servers: null`: the harness reports no MCP status. `asleep`: the Cloud sandbox sleeps and was not woken.
+   *  `configured`: the agent reports no status (ACP), so these are the servers set up on this computer. */
+  threadMcpServers(threadId: string, signal?: AbortSignal): Promise<{ servers: ThreadMcpServer[] | null; asleep?: true; configured?: true }>;
   /** Copies MCP servers from this Mac to the Cloud environment, or removes them. */
-  setCloudMcp(change: { names: string[]; cloud: boolean }): Promise<CloudEnvironment>;
+  setCloudMcp(change: { names: string[]; cloud: boolean; envId?: string | null }): Promise<CloudEnvironment>;
   /** Starts a one-time cloud sign-in to an MCP server; open `url` in the browser. */
   startMcpSignIn(name: string): Promise<{ url: string }>;
   /** Mac → cloud: runs a shell command as the agent account of the VM, or of `threadId`'s sandbox. Input and output bytes are hex. */
@@ -406,6 +500,8 @@ export interface CloudroomArea {
    *  say why its start or messages aren't going through yet (older apps send neither); `waiting` is the website's
    *  words while its sandbox's server restarts or is full. */
   threadStatus(threadId: string, signal?: AbortSignal): Promise<CloudroomThreadStatus | null>;
+  /** `room-cli usage`: the account's Cloud Credits and, with a view (days, threads, or a thread ID), the last 7 days' `text`. */
+  usage(view?: string): Promise<CloudroomUsage>;
   /** One website read per thread a minute at most (the app server caches it). */
   threadCredits(threadId: string, signal?: AbortSignal): Promise<CloudroomThreadCredits>;
   retryStart(threadId: string): Promise<void>;
@@ -416,11 +512,11 @@ export interface CloudroomArea {
   /** During an outage, continues a Cloud thread from its older copy instead of waiting; newer work is lost. */
   continueFromCopy(threadId: string): Promise<void>;
   /** `choice` runs the cloud thread on another model when the cloud cannot offer the local one. */
-  teleport(threadId: string, action?: "start" | "cancel", choice?: { model: string; reasoning: string }): Promise<TeleportProgress>;
+  teleport(threadId: string, action?: "start" | "cancel", choice?: { model?: string; reasoning?: string; defer?: boolean }): Promise<TeleportProgress & { deferred?: boolean }>;
   teleportStatus(threadId: string, signal?: AbortSignal): Promise<TeleportProgress | null>;
   teleportCheck(threadId: string, choice?: { model: string; reasoning: string }): Promise<{ model: string; reasoning: string; warnings: string[] }>;
   /** Moves a Cloud thread back to this Mac. `conflicts` counts cloud files saved under `.cloudroom/teleport/` because the local copy also changed. */
-  teleportLocal(threadId: string): Promise<{ conflicts: number }>;
+  teleportLocal(threadId: string, options?: { defer?: boolean }): Promise<{ conflicts: number; deferred?: boolean }>;
   /** Copies a cloud thread's branch into the Mac project without stopping its agent. */
   copyToMac(threadId: string): Promise<{ branch: string }>;
   /** Downloads a file from a cloud thread's machine into ~/Downloads and opens it. */
@@ -447,6 +543,8 @@ export interface CloudroomArea {
   threadShare(threadId: string, signal?: AbortSignal, fresh?: boolean): Promise<ThreadShare | null>;
   /** Shares the thread's messages (no tool output or files, secrets removed), or updates its shared copy. */
   shareThread(threadId: string): Promise<ThreadShare>;
+  /** Turns automatic after-reply updates on or off for an already-shared thread. */
+  setShareAutoUpdate(threadId: string, enabled: boolean): Promise<ThreadShare>;
   /** Turns the thread's share link off and deletes its shared copy. */
   stopSharingThread(threadId: string): Promise<void>;
   /** Copies a shared thread into a new Local thread that starts by reading it. */
@@ -460,6 +558,8 @@ export interface CloudroomArea {
 export interface ThreadShare {
   url: string;
   updatedAt: string;
+  autoUpdate?: boolean;
+  canUpdate?: boolean;
 }
 
 export interface RoomImportResult {
@@ -520,7 +620,7 @@ export function createCloudroomArea({ transport }: CreateSdkAreaArgs): Cloudroom
     deepSearch: (input, signal) => transport.readJson(request("/deep-search", input, signal)) as Promise<{ threads: ThreadListEntry[] }>,
     projectBranches: (projectId, signal) => transport.readJson(request(`/project-branches?project=${encodeURIComponent(projectId)}`, undefined, signal)) as Promise<{defaultBranch:string|null;branches:string[]}>,
     githubBranches: (projectId, signal) => transport.readJson(request(`/github-branches?project=${encodeURIComponent(projectId)}`, undefined, signal)) as Promise<{ defaultBranch: string | null; branches: string[] }>,
-    githubLogin: (requestId, repos) => transport.readJson(request("/github/login", repos ? { requestId, repos } : { requestId })) as Promise<CloudroomCodexAuth>,
+    githubLogin: (requestId, options) => transport.readJson(request("/github/login", { requestId, ...(options?.mode ? { mode: options.mode } : {}), ...(options?.envId ? { envId: options.envId } : {}) })) as Promise<CloudroomCodexAuth>,
     cancelGithubLogin: (requestId) => transport.readJson(request("/github/cancel", { requestId })) as Promise<CloudroomCodexAuth>,
     githubAccount: (signal) => transport.readJson(request("/github/account", undefined, signal)) as Promise<CloudroomGithubAccount | null>,
     disconnectGithub: () => transport.readVoid(request("/github/disconnect", {})),
@@ -535,7 +635,7 @@ export function createCloudroomArea({ transport }: CreateSdkAreaArgs): Cloudroom
     setCopyLogins: (enabled) => transport.readVoid(request("/copy-logins", { enabled })),
     copyLoginsNow: () => transport.readVoid(transport.fetch(`${transport.baseUrl}/api/v1/cloudroom/mac/logins`, { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" })),
     setDeepapi: (enabled) => transport.readVoid(request("/deepapi", { enabled })),
-    environment: (signal) => transport.readJson(request("/environment", undefined, signal)) as Promise<CloudEnvironment>,
+    environment: (signal, envId) => transport.readJson(request(envId ? `/environment?envId=${encodeURIComponent(envId)}` : "/environment", undefined, signal)) as Promise<CloudEnvironment>,
     updateEnvironment: (change) => transport.readJson(request("/environment", change)) as Promise<CloudEnvironment>,
     autoDelete: (signal) => transport.readJson(request("/auto-delete", undefined, signal)) as Promise<AutoDeleteSetting>,
     vps: (signal) => transport.readJson(request("/vps", undefined, signal)) as Promise<CloudVps>,
@@ -545,11 +645,14 @@ export function createCloudroomArea({ transport }: CreateSdkAreaArgs): Cloudroom
     snippets: (input) => transport.readJson(request("/snippets", input)),
     org: (input) => transport.readJson(request("/org", input)),
     projectShares: (input) => transport.readJson(request("/project-shares", input)),
+    director: (input) => transport.readJson(request("/director", input)),
     gpu: (input) => transport.readJson(request("/gpu", input)),
     inference: () => transport.readJson(request("/inference", {})),
     setAutoDelete: (days) => transport.readJson(request("/auto-delete", { days })) as Promise<AutoDeleteSetting>,
+    threadAccess: (signal) => transport.readJson(request("/thread-access", undefined, signal)) as Promise<{ level: ThreadAccessLevel }>,
+    setThreadAccess: (level) => transport.readJson(request("/thread-access", { level })) as Promise<{ level: ThreadAccessLevel }>,
     macVariables: (signal) => transport.readJson(request("/environment/mac", undefined, signal)) as Promise<{ names: string[] }>,
-    importMacVariables: (names) => transport.readJson(request("/environment/mac", { names })) as Promise<CloudEnvironment>,
+    importMacVariables: (names, envId) => transport.readJson(request("/environment/mac", envId ? { names, envId } : { names })) as Promise<CloudEnvironment>,
     cloudSkills: (signal) => transport.readJson(request("/skills", undefined, signal)) as Promise<CloudSkills>,
     setCloudSkills: (change) => transport.readJson(request("/skills", change)) as Promise<CloudSkills>,
     macClis: (signal) => transport.readJson(request("/clis", undefined, signal)) as Promise<{ clis: MacCli[] }>,
@@ -559,12 +662,14 @@ export function createCloudroomArea({ transport }: CreateSdkAreaArgs): Cloudroom
     runOnVm: (input) => transport.readJson(transport.fetch(`${transport.baseUrl}/api/v1/cloudroom/vm/run`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(input) })) as Promise<{ code: number | null; stdout: string; stderr: string; truncated: boolean }>,
     logout: () => transport.readVoid(request("/logout", {})),
     threadStatus: (threadId, signal) => transport.readJson(transport.fetch(`${transport.baseUrl}/api/v1/cloudroom/threads/${encodeURIComponent(threadId)}`, { signal })) as Promise<CloudroomThreadStatus | null>,
+    usage: (view) => transport.readJson(transport.fetch(`${transport.baseUrl}/api/v1/cloudroom/account/usage${view ? `?view=${encodeURIComponent(view)}` : ""}`)) as Promise<CloudroomUsage>,
+    threadMcpServers: (threadId, signal) => transport.readJson(transport.fetch(`${transport.baseUrl}/api/v1/cloudroom/threads/${encodeURIComponent(threadId)}/mcp`, { signal })) as Promise<{ servers: ThreadMcpServer[] | null; asleep?: true; configured?: true }>,
     threadCredits: (threadId, signal) => transport.readJson(transport.fetch(`${transport.baseUrl}/api/v1/cloudroom/threads/${encodeURIComponent(threadId)}/credits`, { signal })) as Promise<CloudroomThreadCredits>,
     threadWorkspace: (threadId, signal) => transport.readJson(transport.fetch(`${transport.baseUrl}/api/v1/cloudroom/threads/${encodeURIComponent(threadId)}/workspace`, { signal })) as Promise<CloudroomThreadWorkspace | null>,
-    teleport: (threadId, action = "start", choice) => transport.readJson(transport.fetch(`${transport.baseUrl}/api/v1/cloudroom/threads/${encodeURIComponent(threadId)}/teleport`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action, ...choice }) })) as Promise<TeleportProgress>,
+    teleport: (threadId, action = "start", choice) => transport.readJson(transport.fetch(`${transport.baseUrl}/api/v1/cloudroom/threads/${encodeURIComponent(threadId)}/teleport`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action, ...choice }) })) as Promise<TeleportProgress & { deferred?: boolean }>,
     teleportCheck: (threadId, choice) => transport.readJson(transport.fetch(`${transport.baseUrl}/api/v1/cloudroom/threads/${encodeURIComponent(threadId)}/teleport`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action: "check", ...choice }) })) as Promise<{ model: string; reasoning: string; warnings: string[] }>,
     teleportStatus: (threadId, signal) => transport.readJson(transport.fetch(`${transport.baseUrl}/api/v1/cloudroom/threads/${encodeURIComponent(threadId)}/teleport`, { signal })) as Promise<TeleportProgress | null>,
-    teleportLocal: (threadId) => transport.readJson(transport.fetch(`${transport.baseUrl}/api/v1/cloudroom/threads/${encodeURIComponent(threadId)}/teleport`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action: "local" }) })) as Promise<{ conflicts: number }>,
+    teleportLocal: (threadId, options) => transport.readJson(transport.fetch(`${transport.baseUrl}/api/v1/cloudroom/threads/${encodeURIComponent(threadId)}/teleport`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action: "local", ...options }) })) as Promise<{ conflicts: number; deferred?: boolean }>,
     moveToSandbox: (threadId) => transport.readJson(transport.fetch(`${transport.baseUrl}/api/v1/cloudroom/threads/${encodeURIComponent(threadId)}/teleport`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action: "move" }) })) as Promise<TeleportProgress>,
     copyToMac: (threadId) => transport.readJson(transport.fetch(`${transport.baseUrl}/api/v1/cloudroom/threads/${encodeURIComponent(threadId)}/teleport`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action: "copy" }) })) as Promise<{ branch: string }>,
     openCloudFile: (threadId, path) => transport.readJson(transport.fetch(`${transport.baseUrl}/api/v1/cloudroom/threads/${encodeURIComponent(threadId)}/open-file`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ path }) })) as Promise<{ path: string }>,
@@ -580,6 +685,7 @@ export function createCloudroomArea({ transport }: CreateSdkAreaArgs): Cloudroom
     continueFromCopy: (threadId) => transport.readVoid(transport.fetch(`${transport.baseUrl}/api/v1/cloudroom/threads/${encodeURIComponent(threadId)}/from-copy`, { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" })),
     threadShare: (threadId, signal, fresh) => transport.readJson(transport.fetch(`${transport.baseUrl}/api/v1/cloudroom/threads/${encodeURIComponent(threadId)}/share${fresh ? "?fresh=1" : ""}`, { signal })) as Promise<ThreadShare | null>,
     shareThread: (threadId) => transport.readJson(transport.fetch(`${transport.baseUrl}/api/v1/cloudroom/threads/${encodeURIComponent(threadId)}/share`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action: "save" }) })) as Promise<ThreadShare>,
+    setShareAutoUpdate: (threadId, enabled) => transport.readJson(transport.fetch(`${transport.baseUrl}/api/v1/cloudroom/threads/${encodeURIComponent(threadId)}/share`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action: "auto-update", enabled }) })) as Promise<ThreadShare>,
     stopSharingThread: (threadId) => transport.readVoid(transport.fetch(`${transport.baseUrl}/api/v1/cloudroom/threads/${encodeURIComponent(threadId)}/share`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action: "stop" }) })),
     continueShare: (link) => transport.readJson(transport.fetch(`${transport.baseUrl}/api/v1/cloudroom/shares/continue`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ link }) })) as Promise<{ threadId: string; projectId: string }>,
     connectAccount: () => transport.readJson(transport.fetch(`${transport.baseUrl}/api/v1/cloudroom/connect`)) as Promise<{ accountId: string | null; blocked?: string }>,

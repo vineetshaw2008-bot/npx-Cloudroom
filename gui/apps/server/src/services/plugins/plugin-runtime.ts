@@ -4,7 +4,7 @@ import {
   assertAiServiceRegistrable,
   providerWithoutBridgeMessage,
   type NormalizedPluginProviderDeclaration,
-} from "@get-bb/plugin-sdk/internal/host-policy";
+} from "@cloudroom/plugin-sdk/internal/host-policy";
 import { createHash, randomUUID } from "node:crypto";
 import {
   createReadStream,
@@ -37,8 +37,8 @@ import {
 } from "@cloudroom/plugin-build";
 import { PluginHostArtifactRegistry } from "./plugin-host-artifact-registry.js";
 import { getPluginBuildToolchain } from "./build-toolchain.js";
-import { createNodeRoomSdk, type BbSdk } from "@cloudroom/sdk";
-import { experimental_aiServicesHostContract } from "@get-bb/plugin-sdk/ai-services";
+import { createNodeRoomSdk, type RoomSdk } from "@cloudroom/sdk";
+import { experimental_aiServicesHostContract } from "@cloudroom/plugin-sdk/ai-services";
 import {
   getInstalledPlugin,
   getPluginSafeMode,
@@ -74,7 +74,7 @@ import type {
   PluginHookName,
   PluginSettingDescriptors,
   PluginTelemetryValue,
-} from "@get-bb/plugin-sdk";
+} from "@cloudroom/plugin-sdk";
 import type { PluginHookRegistration } from "./plugin-hook-registry.js";
 import type { PluginEnvironmentProviderRecord } from "./plugin-environment-provider-registry.js";
 import type { PluginMachineProviderRecord } from "./plugin-machine-provider-registry.js";
@@ -85,7 +85,8 @@ import {
 import {
   createPluginApi,
   isNeedsConfigurationError,
-  type BbPluginApi,
+  PluginContextStaleError,
+  type RoomPluginApi,
   type PluginApiHandle,
   type PluginThreadEventName,
   type PluginThreadEventPayloads,
@@ -112,25 +113,45 @@ const pluginSdkRuntimePath = join(
   dirname(fileURLToPath(import.meta.url)),
   "plugin-sdk-runtime.js",
 );
-const PLUGIN_SDK_SPECIFIER = "@get-bb/plugin-sdk";
+const PLUGIN_SDK_SPECIFIER = "@cloudroom/plugin-sdk";
 
+const LEGACY_GET_BB_PLUGIN_SDK_SPECIFIER = "@get-bb/plugin-sdk";
 const LEGACY_PLUGIN_SDK_SPECIFIER = "@bb/plugin-sdk";
+
+function isPluginSdkSpecifier(specifier: string): boolean {
+  return (
+    specifier === PLUGIN_SDK_SPECIFIER ||
+    specifier === LEGACY_GET_BB_PLUGIN_SDK_SPECIFIER ||
+    specifier === LEGACY_PLUGIN_SDK_SPECIFIER
+  );
+}
 
 async function hashFile(
   path: string,
-): Promise<{ digest: string; byteLength: number }> {
+  keepBytes = false,
+): Promise<{
+  digest: string;
+  byteLength: number;
+  bytes?: Buffer<ArrayBuffer>;
+}> {
   const hash = createHash("sha256");
+  const chunks: Buffer[] = [];
   let byteLength = 0;
   for await (const chunk of createReadStream(path)) {
     byteLength += chunk.byteLength;
     hash.update(chunk);
+    if (keepBytes) chunks.push(chunk);
   }
-  return { digest: hash.digest("hex"), byteLength };
+  const digest = hash.digest("hex");
+  return keepBytes
+    ? { digest, byteLength, bytes: Buffer.concat(chunks) }
+    : { digest, byteLength };
 }
 
 export function pluginSdkAliasFor(runtimePath: string): Record<string, string> {
   return {
     [PLUGIN_SDK_SPECIFIER]: runtimePath,
+    [LEGACY_GET_BB_PLUGIN_SDK_SPECIFIER]: runtimePath,
     [LEGACY_PLUGIN_SDK_SPECIFIER]: runtimePath,
   };
 }
@@ -159,7 +180,7 @@ interface MutableRoot {
 }
 
 const mutableRoots = new Map<string, MutableRoot>();
-const MUTABLE_ROOT_MARKER = /[?&]bbPluginLoad=(\d+)\.(\d+)/;
+const MUTABLE_ROOT_MARKER = /[?&](?:room|bb)PluginLoad=(\d+)\.(\d+)/;
 let nextMutableRootId = 1;
 let nextMutableRootEpoch = 1;
 let mutableRootHooks: { deregister: () => void } | null = null;
@@ -186,8 +207,7 @@ function registerMutableRootHooks(): void {
       }
       if (
         pluginSdkRuntimeUrl !== null &&
-        (specifier === PLUGIN_SDK_SPECIFIER ||
-          specifier === LEGACY_PLUGIN_SDK_SPECIFIER) &&
+        isPluginSdkSpecifier(specifier) &&
         mutableRootFor(context.parentURL ?? "") !== undefined
       ) {
         return { url: pluginSdkRuntimeUrl, shortCircuit: true };
@@ -205,7 +225,7 @@ function registerMutableRootHooks(): void {
       const separator = resolved.url.includes("?") ? "&" : "?";
       return {
         ...resolved,
-        url: `${resolved.url}${separator}bbPluginLoad=${match.id}.${epoch}`,
+        url: `${resolved.url}${separator}roomPluginLoad=${match.id}.${epoch}`,
         shortCircuit: true,
       };
     },
@@ -400,7 +420,7 @@ export function createPluginRuntime(context: PluginRuntimeContext) {
     string,
     { attempt: number; timer: NodeJS.Timeout }
   >();
-  let boundSdk: BbSdk | undefined;
+  let boundSdk: RoomSdk | undefined;
   let boundLoopbackBaseUrl: string | undefined;
   let boundCallerToken: string | undefined;
 
@@ -497,6 +517,8 @@ export function createPluginRuntime(context: PluginRuntimeContext) {
   }
 
   const serviceContext = new AsyncLocalStorage<ServiceInstance>();
+  /** Plugins already logged for a stale detached callback; it repeats per tick. */
+  const staleCallbackPluginIds = new Set<string>();
 
   function runService(id: string, service: ServiceRuntime): void {
     const controller = new AbortController();
@@ -531,7 +553,18 @@ export function createPluginRuntime(context: PluginRuntimeContext) {
 
   function handleUncaughtException(error: unknown): boolean {
     const instance = serviceContext.getStore();
-    if (instance === undefined) return false;
+    if (instance === undefined) {
+      // A factory timer or other detached callback outlived its reloaded or
+      // disabled plugin; the handle already refused the call.
+      if (!(error instanceof PluginContextStaleError)) return false;
+      if (!staleCallbackPluginIds.has(error.pluginId)) {
+        staleCallbackPluginIds.add(error.pluginId);
+        logger.warn(
+          `Contained a detached callback error, logged once per plugin: ${error.message}`,
+        );
+      }
+      return true;
+    }
     const { id, service, controller } = instance;
     const name = service.record.name;
     const message = error instanceof Error ? error.message : String(error);
@@ -859,29 +892,37 @@ export function createPluginRuntime(context: PluginRuntimeContext) {
    * announce" — a `turn.failed` on a thread that never dispatched a turn, say.
    * The builder runs only when a handler is listening, so that second look
    * costs nothing on a stock install.
+   *
+   * The returned promise settles once every handler it reached has; callers that don't need that ignore it.
    */
   function emitThreadEvent<E extends PluginThreadEventName>(
     event: E,
     buildPayload: () => PluginThreadEventPayloads[E] | null,
-  ): void {
-    if (!hasThreadEventHandlers(event)) return;
-    setImmediate(() => {
-      let payload: PluginThreadEventPayloads[E] | null;
-      try {
-        payload = buildPayload();
-      } catch (error) {
-        logger.warn(
-          `failed to build ${event} plugin event payload: ${error instanceof Error ? error.message : String(error)}`,
-        );
-        return;
-      }
-      if (payload === null) return;
-      const delivered = payload;
-      for (const [id, plugin] of loaded) {
-        for (const handler of [...plugin.handle.threadEventHandlers[event]]) {
-          void invokeWrapped(id, `${event} handler`, () => handler(delivered));
+  ): Promise<void> {
+    if (!hasThreadEventHandlers(event)) return Promise.resolve();
+    return new Promise((resolve) => {
+      setImmediate(() => {
+        let payload: PluginThreadEventPayloads[E] | null;
+        try {
+          payload = buildPayload();
+        } catch (error) {
+          logger.warn(
+            `failed to build ${event} plugin event payload: ${error instanceof Error ? error.message : String(error)}`,
+          );
+          return resolve();
         }
-      }
+        if (payload === null) return resolve();
+        const delivered = payload;
+        const handled: Promise<unknown>[] = [];
+        for (const [id, plugin] of loaded) {
+          for (const handler of [...plugin.handle.threadEventHandlers[event]]) {
+            handled.push(
+              invokeWrapped(id, `${event} handler`, () => handler(delivered)),
+            );
+          }
+        }
+        void Promise.all(handled).then(() => resolve());
+      });
     });
   }
 
@@ -901,9 +942,9 @@ export function createPluginRuntime(context: PluginRuntimeContext) {
   }
 
   function checkPluginSdkRange(manifest: PluginManifest): string | undefined {
-    if (!manifest.bbPluginSdkRange) return undefined;
-    if (!isPluginSdkRangeSatisfied(manifest.bbPluginSdkRange)) {
-      return pluginSdkRangeProblem(manifest.bbPluginSdkRange);
+    if (!manifest.pluginSdkRange) return undefined;
+    if (!isPluginSdkRangeSatisfied(manifest.pluginSdkRange)) {
+      return pluginSdkRangeProblem(manifest.pluginSdkRange);
     }
     return undefined;
   }
@@ -939,8 +980,8 @@ export function createPluginRuntime(context: PluginRuntimeContext) {
   }
 
   async function runFactoryTimeBoxed(
-    factory: (api: BbPluginApi) => unknown,
-    api: BbPluginApi,
+    factory: (api: RoomPluginApi) => unknown,
+    api: RoomPluginApi,
   ): Promise<void> {
     await raceTimeout(
       Promise.resolve(factory(api)),
@@ -1186,15 +1227,13 @@ export function createPluginRuntime(context: PluginRuntimeContext) {
   ): Promise<PluginHostArtifactSnapshot | null> {
     if (manifest.hostEntry === undefined) return null;
     const kind = row.sourceKind;
-    if (
-      (kind === "path" || kind === "builtin") &&
-      !isPackagedBuiltinEntry({
-        kind,
-        manifest,
-        rootDir: row.rootDir,
-        artifact: "host",
-      })
-    ) {
+    const packaged = isPackagedBuiltinEntry({
+      kind,
+      manifest,
+      rootDir: row.rootDir,
+      artifact: "host",
+    });
+    if ((kind === "path" || kind === "builtin") && !packaged) {
       await buildPluginHost(
         row.rootDir,
         deps.appVersion,
@@ -1215,7 +1254,9 @@ export function createPluginRuntime(context: PluginRuntimeContext) {
       );
     }
     const [artifact, rawMeta] = await Promise.all([
-      hashFile(jsPath),
+      // A packaged builtin lives in the app's install folder, which an update can
+      // swap under a running server; keep the bytes it loaded (#3275).
+      hashFile(jsPath, packaged),
       readFile(metaPath, "utf8"),
     ]).catch((error) => {
       throw new Error(
@@ -1255,6 +1296,7 @@ export function createPluginRuntime(context: PluginRuntimeContext) {
       byteLength: artifact.byteLength,
       digest,
       generation: randomUUID(),
+      ...(artifact.bytes === undefined ? {} : { bytes: artifact.bytes }),
     };
   }
 
@@ -1526,6 +1568,7 @@ export function createPluginRuntime(context: PluginRuntimeContext) {
       getLoopbackBaseUrl: () => boundLoopbackBaseUrl,
       getCallerToken: () => boundCallerToken,
       ...(row.id === "accounts" && { claudeSetupToken: deps.claudeSetupToken }),
+      completeInference: deps.completeInference,
       rpcCaller: rpcCallers.issue(row.id),
       publishSignal: (channel, payload) => {
         deps.hub.notifyPluginSignal(row.id, channel, payload);
@@ -1728,7 +1771,7 @@ export function createPluginRuntime(context: PluginRuntimeContext) {
         );
       }
       await runFactoryTimeBoxed(
-        factory as (api: BbPluginApi) => unknown,
+        factory as (api: RoomPluginApi) => unknown,
         handle.api,
       );
     } catch (error) {

@@ -6,13 +6,18 @@ import { join } from "node:path";
 import { eq } from "drizzle-orm";
 import { expect, it, vi } from "vitest";
 import * as sync from "../../src/services/cloudroom/sync.js";
-import { listQueuedCommands } from "../helpers/commands.js";
+import {
+  listQueuedCommands,
+  reportQueuedCommandError,
+  reportQueuedCommandSuccess,
+  waitForQueuedCommand,
+} from "../helpers/commands.js";
 import { cloudroom } from "../../src/services/cloudroom/commands.js";
 import { appRequestId, installTag, readInstallTag } from "../../src/services/cloudroom/cloud-threads.js";
-import { binding, command, coreStates, saveBinding, saveCommandState, saveStatus, saveTeleportProgress } from "../../src/services/cloudroom/store.js";
-import { projectRecords } from "../../src/services/cloudroom/events.js";
+import { binding, command, coreStates, saveBinding, saveCommandState, saveStatus, saveTeleportProgress, teleportProgress } from "../../src/services/cloudroom/store.js";
+import { appendStartProgress, projectRecords } from "../../src/services/cloudroom/events.js";
 import type { SessionRecord } from "../../src/services/cloudroom/client.js";
-import { getLastThreadOutput } from "../../src/services/threads/thread-data.js";
+import { getLastThreadOutput, getOpenTurnWarning } from "../../src/services/threads/thread-data.js";
 import { teleports } from "../../src/services/cloudroom/teleport.js";
 import { SandboxDirectory } from "../../src/services/cloudroom/sandboxes.js";
 import { createTestAppHarness } from "../helpers/test-app.js";
@@ -20,7 +25,7 @@ import { beginProjectDeletion } from "../../src/services/projects/project-deleti
 import { availableModelFixture } from "../helpers/available-models.js";
 import { registerProviderHostRpcResponder } from "../helpers/host-rpc.js";
 import { seedEnvironment, seedEvent, seedHostSession, seedPrimaryHost, seedProjectWithSource, seedThread, seedThreadRuntimeState, seedTurnStarted } from "../helpers/seed.js";
-import { turnScope } from "@cloudroom/domain";
+import { THREAD_HARNESS_SWITCH_OPERATION, threadScope, turnScope } from "@cloudroom/domain";
 import { archiveThread, unarchiveThread, createThread, listQueuedThreadMessages, getThread, setProjectGitRemoteUrlIfMissing, upsertProjectExecutionDefaults, events, cloudroomThreads, cloudroomCommands } from "@cloudroom/db";
 
 /** The app tags each prompt, steer, edit and rewind with its install (#237): `tagged` names one, `untagged` reads one. */
@@ -110,6 +115,11 @@ it("reports storage before models and preserves transiently blocked messages thr
     const response = await request("/threads", input);
     expect(response.status).toBe(201);
     const thread = await response.json();
+    // #3106: the response and the agent's prompt say it runs on the user's own Core server, with no virtual desktop.
+    expect(thread.cloudDestination).toBe("vm");
+    expect(JSON.parse(command(harness.db, `first_${thread.id}`)!.input).system_prompt).toContain("It has no virtual desktop");
+    // Only the spawn says so: a read, which `thread wait` repeats, never looks it up.
+    expect(await (await request(`/threads/${thread.id}`)).json()).not.toHaveProperty("cloudDestination");
     await expect.poll(() => prompts.length).toBe(1);
     rejectPrompt = true;
     await request(`/threads/${thread.id}/send`, { requestId: "storage-follow", mode: "auto", input: [{ type: "text", text: "Keep this follow-up", mentions: [] }] });
@@ -206,12 +216,12 @@ it.each(["pi", "codex"])("recovers an idle %s stream without sending messages or
     const beforeReconnect = streams.length;
     streams.at(-1)!.destroy();
     await expect.poll(() => streams.length, { timeout: 5000 }).toBeGreaterThan(beforeReconnect);
-    expect(await status()).toMatchObject({ error: expect.stringContaining(rejectionMessage), reconnecting: false });
+    await poll().toMatchObject({ error: expect.stringContaining(rejectionMessage), reconnecting: false });
     expect(cursors.at(-1)).toBe(1);
     expect(posts).toBe(1);
     service.stop(); service.start();
     await expect.poll(() => streams.length, { timeout: 5000 }).toBeGreaterThan(beforeReconnect + 1);
-    expect(await status()).toMatchObject({ error: expect.stringContaining(rejectionMessage), reconnecting: false });
+    await poll().toMatchObject({ error: expect.stringContaining(rejectionMessage), reconnecting: false });
     expect(posts).toBe(1);
     expect(warn).toHaveBeenCalledWith(expect.objectContaining({ threadId: thread.id, phase: "stream", networkCode: "UND_ERR_SOCKET" }), "Cloudroom connection state changed");
     expect(warn).toHaveBeenCalledWith(expect.objectContaining({ phase: "replay", errorType: "ZodError" }), "Cloudroom connection state changed");
@@ -496,6 +506,8 @@ it("routes Cloud through the core, projects conversations, pauses queues, and re
     await expect.poll(() => getThread(harness.db, thread.id)?.status).toBe("active");
     // Codex retries, then recovers: the retry folds into the finished turn, not a stale Reconnecting row (#949).
     native("error", { turnId: active, willRetry: true, error: { message: "Reconnecting... 1/5", codexErrorInfo: null, additionalDetails: "stream disconnected" } });
+    // A parent's `thread wait --children` says the child is retrying, not just running (#2676).
+    await expect.poll(() => getOpenTurnWarning(harness.db, thread.id)).toBe("The provider is retrying: Reconnecting... 1/5: stream disconnected");
     finish();
     await expect.poll(() => getThread(harness.db, thread.id)?.status).toBe("idle");
     expect((await (await request(`/threads/${thread.id}/timeline`)).json()).rows.filter((row: { systemKind?: string }) => row.systemKind === "reconnect")).toEqual([]);
@@ -589,7 +601,12 @@ it.each([true, false, null])("starts without copying local files or waiting for 
   let starts = 0;
   const paths: string[] = [];
   let requestText = "";
-  const setup = vi.spyOn(sync, "setupSync").mockRejectedValue(new Error("Sync is broken"));
+  let markSetupCalled!: () => void;
+  const setupCalled = new Promise<void>((resolve) => { markSetupCalled = resolve; });
+  const setup = vi.spyOn(sync, "setupSync").mockImplementation(async () => {
+    markSetupCalled();
+    throw new Error("Sync is broken");
+  });
   const core = createServer(async (req, res) => {
     const json = (body: unknown, status = 200) => { res.writeHead(status, { "Content-Type": "application/json" }); res.end(JSON.stringify(body)); };
     if (!available) return json({}, 503);
@@ -652,13 +669,14 @@ it.each([true, false, null])("starts without copying local files or waiting for 
     expect(requestText).not.toContain("SECRET-URL-CANARY");
     expect(requestText).not.toContain("github.com/example/project");
     expect(JSON.parse(originalMessage!.data).input[0].text).toBe("Keep my message");
+    await setupCalled;
     expect(setup).toHaveBeenCalled();
     expect(listQueuedCommands(harness, "workspace.status")).toHaveLength(0);
   } finally {
     setup.mockRestore();
     service.stop(); core.closeAllConnections(); await new Promise<void>((resolve) => core.close(() => resolve())); await harness.cleanup();
   }
-});
+}, 20000);
 
 // #337: the plan's first request drops. #1040: the sandbox answers only after both of the plan's first tries timed out,
 // so it is planned again once the thread's stream connects.
@@ -1010,6 +1028,65 @@ it("keeps an archived Cloud child under its archived parent, so the parent resto
   } finally { service.stop(); website.close(); await harness.cleanup(); }
 });
 
+it("keeps a Cloud child restored with --keep-parent under its archived parent across syncs, until a move or the parent's delete (#2928)", async () => {
+  const harness = await createTestAppHarness();
+  const service = cloudroom(harness.deps);
+  const [parentId, keptId, plainId, otherId] = ["thr_56789abcde", "thr_56789abcdf", "thr_56789abcdg", "thr_56789abcdh"];
+  const states: Record<string, string> = { [parentId]: "open", [keptId]: "open", [plainId]: "open", [otherId]: "open" };
+  const links: Record<string, string | null> = { [keptId]: parentId, [plainId]: parentId, [otherId]: parentId };
+  let here = "", quiet: string[] = [];
+  const website = createServer(async (req, res) => {
+    let text = ""; for await (const chunk of req) text += chunk;
+    const input = text ? JSON.parse(text) : {};
+    const row = (thread: string) => ({ thread, session: `cr_${thread}`, project: here, project_name: "App", repository: null, title: thread, state: states[thread], sandbox: states[thread] === "open" ? "asleep" : null, harness: "codex", model: "test-model", reasoning: "medium", parent: links[thread] ?? null, parent_state: links[thread] ? (states[links[thread]!] === "open" ? "open" : "closed") : null, loop: false, created_at: new Date(Date.now() - 3_600_000).toISOString(), woke_at: null, updated_at: new Date().toISOString() });
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify(input.action === "threads" ? { threads: Object.keys(states).filter((id) => !quiet.includes(id)).map(row), next: `${new Date().toISOString()}~`, more: false } : {}));
+  });
+  website.listen(0, "127.0.0.1"); await once(website, "listening");
+  const address = website.address(); if (!address || typeof address === "string") throw new Error("fixture did not listen");
+  const parentOf = (id: string) => getThread(harness.db, id)?.parentThreadId;
+  const kept = async () => JSON.parse(await readFile(join(harness.config.dataDir, "cloudroom-thread-sync.json"), "utf8")).keptParents;
+  try {
+    const { host } = seedHostSession(harness.deps);
+    here = seedProjectWithSource(harness.deps, { hostId: host.id }).project.id;
+    await service.configure(null, { id: "11111111-1111-4111-8111-111111111111", email: "two@example.com" }, undefined, `http://127.0.0.1:${address.port}`, "a".repeat(64));
+    await service.sync.run();
+    for (const id of Object.keys(states)) states[id] = "archived";
+    await service.sync.run();
+    // A quick restore (Undo): a list applies the open row while the restore still waits to read the list's state.
+    const sync = service.sync as unknown as { state: () => Promise<unknown> }, read = sync.state.bind(service.sync);
+    let release = () => {}, held = false;
+    sync.state = () => held || getThread(harness.db, keptId)?.archivedAt ? read() : (held = true, new Promise((resolve) => { release = () => resolve(read()); }));
+    const restoring = harness.app.request(`/api/v1/threads/${keptId}/unarchive?keepParent=true`, { method: "POST" });
+    await vi.waitFor(() => expect(held).toBe(true));
+    states[keptId] = "open";
+    await service.sync.run();
+    expect(parentOf(keptId)).toBe(parentId);
+    release();
+    expect((await restoring).status).toBe(200);
+    for (const [id, keep] of [[plainId, false], [otherId, true]] as const) {
+      expect((await harness.app.request(`/api/v1/threads/${id}/unarchive${keep ? "?keepParent=true" : ""}`, { method: "POST" })).status).toBe(200);
+      states[id] = "open";
+    }
+    // The parent stays archived: the kept children stay under it through two lists, the plain restore stays top-level.
+    await service.sync.run();
+    await service.sync.run();
+    expect([parentOf(keptId), parentOf(plainId), parentOf(otherId)]).toEqual([parentId, null, parentId]);
+    expect(await kept()).toEqual({ [keptId]: parentId, [otherId]: parentId });
+    // Another computer moved one to the top level: it follows.
+    links[keptId] = null;
+    await service.sync.run();
+    expect(parentOf(keptId)).toBeNull();
+    // The parent is deleted, in a list without the child's row: the choice still ends, and the child's next row moves it.
+    states[parentId] = "deleted"; quiet = [otherId];
+    await service.sync.run();
+    expect(await kept()).toEqual({});
+    quiet = [];
+    await service.sync.run();
+    expect(parentOf(otherId)).toBeNull();
+  } finally { service.stop(); website.close(); await harness.cleanup(); }
+});
+
 it("gives a Cloud child or fork only the keys of the sandbox its source runs in, and no .env files without them (ADR 0342)", async () => {
   const harness = await createTestAppHarness();
   const service = cloudroom(harness.deps);
@@ -1134,6 +1211,9 @@ it("keeps each queued follow-up's reasoning and rejects locked or conflicting ch
     record("native_event", { method: "error" }, { method: "error", params: { threadId: "native", turnId: "t", willRetry: false, error: { message: full, codexErrorInfo: "contextWindowExceeded", additionalDetails: null } } });
     record("receipt", { request_id: "xhigh-turn", command: "prompt", state: "failed", error: full });
     await expect.poll(() => harness.db.select().from(events).all().filter((event) => event.type === "system/error" && event.data.includes("context window")).map((event) => JSON.parse(event.data))).toMatchObject([{ code: "contextWindowExceeded", message: "Codex error (contextWindowExceeded)", detail: full }]);
+    // A model at capacity says how to continue on Cloud, where `thread retry` is refused (#903).
+    record("native_event", { method: "error" }, { method: "error", params: { threadId: "native", turnId: "t", willRetry: false, error: { message: "Selected model is at capacity. Please try a different model.", codexErrorInfo: "serverOverloaded", additionalDetails: null } } });
+    await expect.poll(() => harness.db.select().from(events).all().filter((event) => event.data.includes("serverOverloaded")).map((event) => JSON.parse(event.data).detail)).toEqual(["Reported by Codex (serverOverloaded).\n\nSend a follow-up to try again."]);
   } finally {
     service.stop();
     core.closeAllConnections();
@@ -1260,6 +1340,107 @@ it("starts Cloud Claude with no level at the Mac catalog default, after a retry'
     expect(picked.status, await picked.clone().text()).toBe(200);
     for (const unavailable of ["absent", "declined"]) expect((await pick(unavailable)).status).toBe(409);
     expect(service.threadStatus(thread.id)).toMatchObject({ model: "opus", sessionId: "cr_shortcut" });
+  } finally {
+    service.stop();
+    core.closeAllConnections();
+    await new Promise<void>((resolve) => core.close(() => resolve()));
+    await harness.cleanup();
+  }
+});
+
+it("skips live capabilities on cached Cloud model picks and rolls back via ?models=false on an older Core 404", async () => {
+  const harness = await createTestAppHarness();
+  const { host } = seedHostSession(harness.deps);
+  const { project } = seedProjectWithSource(harness.deps, { hostId: host.id });
+  const service = cloudroom(harness.deps);
+  let oldCore = false;
+  let hitModelEndpoint = false;
+  const seenCapabilities: string[] = [];
+  const core = createServer(async (req, res) => {
+    for await (const _chunk of req) { /* drain */ }
+    if (req.url?.startsWith("/v1/capabilities")) {
+      seenCapabilities.push(req.url);
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({ version: 1, repository: "/code/test", stop: true, resume: true, launch_settings: true, direct_workspaces: true, command_guard: true, harnesses: [{ id: "claude-code", model: "test-model", set_model: !oldCore, idle_set_model: !oldCore, models: ["test-model", "opus"].map((model) => ({ model, reasoning_levels: ["medium", "high"] })) }] }));
+      return;
+    }
+    if (req.url === "/v1/sessions/cr_old/model") {
+      hitModelEndpoint = true;
+      res.writeHead(404);
+      res.end();
+      return;
+    }
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end("{}");
+  });
+  core.listen(0, "127.0.0.1"); await once(core, "listening");
+  const address = core.address();
+  if (!address || typeof address === "string") throw new Error("fixture did not listen");
+  try {
+    await service.configure({ url: `http://127.0.0.1:${address.port}`, token: "x".repeat(40), projectId: project.id });
+    await service.status();
+    seenCapabilities.length = 0;
+    oldCore = true;
+    const thread = createThread(harness.db, harness.hub, { projectId: project.id, providerId: "claude-code", executionTarget: "cloud", status: "idle" });
+    harness.db.insert(cloudroomThreads).values({ threadId: thread.id, coreUrl: `http://127.0.0.1:${address.port}`, sessionId: "cr_old", startRequestId: "old", model: "test-model", reasoning: "medium" }).run();
+    const res = await harness.app.request(`/api/v1/threads/${thread.id}`, {
+      method: "PATCH", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ model: "opus" }),
+    });
+    expect(res.status, await res.clone().text()).toBe(200);
+    await vi.waitFor(() => expect(service.threadStatus(thread.id)?.model).toBe("test-model"));
+    expect(hitModelEndpoint).toBe(true);
+    expect(seenCapabilities).toContain("/v1/capabilities?models=false");
+  } finally {
+    service.stop();
+    core.closeAllConnections();
+    await new Promise<void>((resolve) => core.close(() => resolve()));
+    await harness.cleanup();
+  }
+});
+
+it("switches an older Cloud thread to the folder Core saved on its session, and refuses one with no known folder (#2934)", async () => {
+  const harness = await createTestAppHarness();
+  const { host } = seedHostSession(harness.deps);
+  const { project } = seedProjectWithSource(harness.deps, { hostId: host.id });
+  const service = cloudroom(harness.deps);
+  const continued: { continue_from?: string; workspace?: string }[] = [];
+  const core = createServer(async (req, res) => {
+    let text = ""; for await (const chunk of req) text += chunk;
+    const json = (body: unknown, status = 200) => { res.writeHead(status, { "Content-Type": "application/json" }); res.end(JSON.stringify(body)); };
+    if (req.url?.includes("/stream?")) { res.writeHead(200, { "Content-Type": "text/event-stream" }); return; }
+    if (req.url?.startsWith("/v1/capabilities")) return json({ version: 1, repository: "/code/test", stop: true, resume: true, launch_settings: true, direct_workspaces: true, cloud_threads: true, harnesses: [{ id: "claude-code", model: "opus" }, { id: "codex", model: "gpt-5.4" }] });
+    if (req.method === "POST" && req.url === "/v1/sessions") {
+      const body = JSON.parse(text); continued.push(body);
+      return json({ session_id: "cr_new", receipt: { request_id: body.request_id, command: "start", state: "accepted", input: {} }, saving: {}, pending: false }, 202);
+    }
+    const id = req.url?.match(/^\/v1\/sessions\/(cr_[a-z]+)$/)?.[1];
+    // An older thread's start receipt has no folder; Core's startup repair saves its legacy folder on the session.
+    if (id) return json({ session: { session_id: id, harness: "claude-code", state: "idle", native_id: null, current_request: null, last_sequence: 0, queue: [], receipts: { start: { request_id: "start", command: "start", state: "completed", input: {} } }, workspace: id === "cr_none" ? null : { id: "legacy", path: "/code/old" } }, saving: {} });
+    json({});
+  });
+  core.listen(0, "127.0.0.1"); await once(core, "listening");
+  const address = core.address();
+  if (!address || typeof address === "string") throw new Error("fixture did not listen");
+  try {
+    await service.configure({ url: `http://127.0.0.1:${address.port}`, token: "x".repeat(40), projectId: project.id });
+    const switchTo = async (sessionId: string) => {
+      const thread = createThread(harness.db, harness.hub, { projectId: project.id, providerId: "claude-code", executionTarget: "cloud", status: "idle" });
+      harness.db.insert(cloudroomThreads).values({ threadId: thread.id, coreUrl: `http://127.0.0.1:${address.port}`, sessionId, startRequestId: "start", model: "opus", reasoning: "medium" }).run();
+      const res = await harness.app.request(`/api/v1/threads/${thread.id}`, { method: "PATCH", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ providerId: "codex", model: "gpt-5.4" }) });
+      return { thread, res };
+    };
+    const legacy = await switchTo("cr_legacy");
+    expect(legacy.res.status, await legacy.res.clone().text()).toBe(200);
+    // Core continues the same conversation in the same folder, and the thread keeps its ID.
+    expect(continued).toMatchObject([{ continue_from: "cr_legacy", workspace: "root" }]);
+    expect(getThread(harness.db, legacy.thread.id)?.providerId).toBe("codex");
+    expect(service.threadStatus(legacy.thread.id)).toMatchObject({ sessionId: "cr_new" });
+    const unknown = await switchTo("cr_none");
+    expect(unknown.res.status).toBe(409);
+    expect(await unknown.res.text()).toContain("cloud folder is unknown");
+    expect(continued).toHaveLength(1);
+    expect(service.threadStatus(unknown.thread.id)).toMatchObject({ sessionId: "cr_none" });
   } finally {
     service.stop();
     core.closeAllConnections();
@@ -1603,21 +1784,39 @@ it("shows Teleport the moment it starts, and never leaves a failed or interrupte
   seedThreadRuntimeState(harness.deps, { threadId: thread.id, environmentId: environment.id, providerThreadId: "native-1", model: "test-model" });
   const service = cloudroom(harness.deps);
   const heldChecks: ((body: unknown) => void)[] = [];
+  let passChecks = false;
   const core = createServer(async (req, res) => {
     const json = (body: unknown) => { res.writeHead(req.method === "POST" ? 202 : 200, { "Content-Type": "application/json" }); res.end(JSON.stringify(body)); };
     if (req.url === "/v1/health") return json({});
     if (req.url === "/v1/ready") return json({ ready: true });
     if (req.url === "/v1/capabilities") return json({ version: 1, repository: "/test", stop: true, resume: true, launch_settings: true, teleport: true, harnesses: [{ id: "codex", model: "test-model" }] });
-    if (req.url === "/v1/teleports/check") return void heldChecks.push(json);
+    if (req.url === "/v1/teleports/check")
+      return passChecks ? json({ ok: true }) : void heldChecks.push(json);
     res.writeHead(404); res.end();
   });
   core.listen(0, "127.0.0.1"); await once(core, "listening");
   const address = core.address(); if (!address || typeof address === "string") throw new Error("fixture did not listen");
   const api = (path: string, body?: unknown) => harness.app.request(`/api/v1${path}`, body === undefined ? {} : { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
   const phase = async () => ((await (await api(`/threads/${thread.id}`)).json()) as { teleport?: { phase: string } }).teleport?.phase;
+  const hostCommand = (type: string) =>
+    waitForQueuedCommand(harness, ({ command }) => command.type === type);
+  // The host's answer to the saved-conversation size query.
+  const sizes = async (size = 1) =>
+    reportQueuedCommandSuccess(harness, await hostCommand("thread.teleport"), {
+      files: [
+        {
+          path: thread.id,
+          size,
+          sha256: "",
+          kind: "native",
+          executable: false,
+        },
+      ],
+    });
   try {
     await service.configure({ url: `http://127.0.0.1:${address.port}`, token: "x".repeat(40) });
     const started = api(`/cloudroom/threads/${thread.id}/teleport`, { action: "start" });
+    await sizes();
     await vi.waitFor(() => expect(heldChecks).toHaveLength(1));
     expect(await phase()).toBe("checking");
     teleports(harness.deps).recover();
@@ -1641,12 +1840,46 @@ it("shows Teleport the moment it starts, and never leaves a failed or interrupte
     expect(await phase()).toBe("cancelled");
 
     const stopped = api(`/cloudroom/threads/${thread.id}/teleport`, { action: "start" });
+    await sizes();
     await vi.waitFor(() => expect(heldChecks).toHaveLength(2));
     teleports(harness.deps).abandon(thread.id);
     heldChecks[1]!({ ok: true });
     const response = await stopped;
     expect(response.status).toBe(409);
     expect(await response.json()).toMatchObject({ code: "teleport_interrupted", message: expect.stringContaining("stopped or archived") });
+
+    // A saved conversation over the host's limit is refused before anything stops (#2280).
+    for (const action of ["check", "start"]) {
+      const big = api(`/cloudroom/threads/${thread.id}/teleport`, { action });
+      await sizes(300 * 1024 * 1024);
+      expect(await (await big).json()).toMatchObject({
+        code: "teleport_history_size",
+        message: expect.stringContaining("at most 256 MB"),
+      });
+    }
+    // One the host still refuses after the stop ends like a Cancel: the thread works locally again and says why.
+    passChecks = true;
+    const late = api(`/cloudroom/threads/${thread.id}/teleport`, {
+      action: "start",
+    });
+    await sizes();
+    expect((await late).status).toBe(202);
+    const stop = await hostCommand("thread.stop");
+    await reportQueuedCommandSuccess(harness, stop, {
+      providerCheckpointId: null,
+    });
+    const capture = await hostCommand("thread.teleport");
+    await reportQueuedCommandError(harness, capture, {
+      errorCode: "command_failed",
+      errorMessage: "Native history exceeds the bounded capture size",
+    });
+    await vi.waitFor(() =>
+      expect(teleportProgress(harness.db, thread.id)).toMatchObject({
+        phase: "cancelled",
+        error: expect.stringContaining("stays local"),
+      }),
+    );
+    expect(harness.db.select().from(cloudroomThreads).all()).toHaveLength(0);
 
     harness.db
       .insert(events)
@@ -1666,6 +1899,7 @@ it("shows Teleport the moment it starts, and never leaves a failed or interrupte
           await api(`/cloudroom/threads/${thread.id}/teleport`, { action })
         ).json(),
       ).toMatchObject({ code: "teleport_history_size" });
+    // Refused sizes never reach Cloud.
     expect(heldChecks).toHaveLength(2);
   } finally {
     service.stop(); core.closeAllConnections(); await new Promise<void>((resolve) => core.close(() => resolve())); await harness.cleanup();
@@ -2038,6 +2272,55 @@ it("tells a Local parent why its Cloud child's turn failed", async () => {
   } finally { await harness.cleanup(); }
 });
 
+// #247, #1015: Core leaves a `thread tell --parent` for a parent on this computer in the child's records.
+it("sends a Cloud child's tell --parent to its parent once and in order, however old the record", async () => {
+  const harness = await createTestAppHarness();
+  try {
+    const { host } = seedHostSession(harness.deps);
+    const { project } = seedProjectWithSource(harness.deps, { hostId: host.id });
+    const environment = seedEnvironment(harness.deps, { hostId: host.id, projectId: project.id });
+    const parent = seedThread(harness.deps, { environmentId: environment.id, projectId: project.id });
+    seedThreadRuntimeState(harness.deps, { environmentId: environment.id, providerThreadId: "provider-parent", threadId: parent.id });
+    const cloudChild = (parentThreadId: string, sessionId: string) => {
+      const child = createThread(harness.db, harness.hub, { projectId: project.id, parentThreadId, executionTarget: "cloud", providerId: "codex", status: "active" });
+      harness.db.insert(cloudroomThreads).values({ threadId: child.id, coreUrl: `sandbox:${child.id}`, sessionId, startRequestId: `start_${sessionId}`, nativeId: "native", model: "m", reasoning: "medium" }).run();
+      return child;
+    };
+    const child = cloudChild(parent.id, "cr_child");
+    const service = cloudroom(harness.deps) as unknown as { childTold: unknown; rt: { me(): Promise<string>; state(id: string): { actFrom: number | null } }; stream: { handleStreamRecord(...args: unknown[]): Promise<unknown> }; children: { tellParent(id: string, data: unknown): void } };
+    const state = Object.assign(service.rt.state(child.id), { actFrom: 0 });
+    // Written hours ago, while this computer was off, one right after the other.
+    const texts = ["Step 1 of 2 done.", "Step 2 of 2 done."];
+    const tell = (sequence: number) => ({ sequence, timestamp_ms: 1, session_id: "cr_child", kind: "parent_tell", data: { text: texts[sequence - 1], queue: true } });
+    const handle = (sequence: number, handled: number) => service.stream.handleStreamRecord(binding(harness.db, child.id), null, tell(sequence), new AbortController().signal, false, false, null, 0, handled, () => state, () => {});
+    // What the parent got, in order: its turns, then its queue.
+    const told = () => [
+      ...harness.db.select().from(events).where(eq(events.threadId, parent.id)).all().filter((row) => row.type === "client/turn/requested").map((row) => ({ data: row.data, fromChild: row.data.includes(child.id) })),
+      ...listQueuedThreadMessages(harness.db, parent.id).map((row) => ({ data: row.content, fromChild: row.senderThreadId === child.id })),
+    ].flatMap(({ data, fromChild }) => texts.filter((text) => data.includes(text)).map((text) => ({ text, fromChild })));
+    await handle(1, 0); await handle(2, 1);
+    await vi.waitFor(() => expect(told()).toEqual(texts.map((text) => ({ text, fromChild: true }))));
+    // The stream replays a record after a reconnect: past what this computer handled, so nothing is sent again.
+    await handle(1, 2);
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    expect(told()).toHaveLength(2);
+    // A Cloud parent (a stale move mark, or one sharing a sandbox) gets it too; blank text never goes.
+    const cloudParent = createThread(harness.db, harness.hub, { projectId: project.id, executionTarget: "cloud", providerId: "codex", status: "idle" });
+    harness.db.insert(cloudroomThreads).values({ threadId: cloudParent.id, coreUrl: `sandbox:${cloudParent.id}`, sessionId: "cr_parent", startRequestId: "start_parent", nativeId: "native", model: "m", reasoning: "medium" }).run();
+    const kid = cloudChild(cloudParent.id, "cr_kid");
+    let resolve: (args: unknown[]) => void = () => {};
+    const called = new Promise<unknown[]>((done) => { resolve = done; });
+    const sent = vi.fn(async (...args: unknown[]) => { resolve(args); return {}; });
+    service.childTold = sent;
+    // Only the child's home sends to a Cloud parent: this computer, once it knows its own tag.
+    await service.rt.me();
+    service.children.tellParent(kid.id, { text: "   " });
+    service.children.tellParent(kid.id, { text: "From a Cloud child." });
+    expect(await called).toEqual([expect.objectContaining({ id: cloudParent.id }), kid.id, "From a Cloud child.", false]);
+    expect(sent).toHaveBeenCalledTimes(1);
+  } finally { await harness.cleanup(); }
+});
+
 it("tells a Cloud parent once when Core keeps refusing its child's start for now, and keeps it trying (#865)", async () => {
   const harness = await createTestAppHarness(), service = cloudroom(harness.deps);
   const { project } = seedProjectWithSource(harness.deps, { hostId: seedHostSession(harness.deps).host.id });
@@ -2067,6 +2350,73 @@ it("tells a Cloud parent once when Core keeps refusing its child's start for now
       expect({ id, after, sent: notices().length, first: command(harness.db, `first_${id}`)?.state }).toEqual({ id, after, sent, first: "sending" });
     }
     expect(notices()[0]).toMatch(/has not started: Cloud model discovery is unavailable.*don't spawn a replacement/);
+  } finally { service.stop(); core.closeAllConnections(); core.close(); await harness.cleanup(); }
+});
+
+it("shows why a new Cloud thread's start can't reach Core on its start step, and keeps the first prompt (#865)", async () => {
+  const harness = await createTestAppHarness(), service = cloudroom(harness.deps);
+  const { project } = seedProjectWithSource(harness.deps, { hostId: seedHostSession(harness.deps).host.id });
+  // Every start is cut off before Core answers, as on a computer whose TLS to the sandbox fails; at first, every check too.
+  let cutAll = false;
+  const core = createServer((req, res) => { if (cutAll || req.url === "/v1/sessions") return void req.socket.destroy(); res.writeHead(200, { "Content-Type": "application/json" }); res.end(JSON.stringify({ version: 1, repository: "/code/test", stop: true, resume: true, launch_settings: true, direct_workspaces: true, harnesses: [{ id: "codex", model: "test-model" }] })); });
+  core.listen(0, "127.0.0.1"); await once(core, "listening");
+  const url = `http://127.0.0.1:${(core.address() as { port: number }).port}`;
+  try {
+    await service.configure({ url, token: "x".repeat(40), projectId: project.id });
+    const thread = createThread(harness.db, harness.hub, { projectId: project.id, executionTarget: "cloud", providerId: "codex", status: "pending" });
+    harness.db.insert(cloudroomThreads).values({ threadId: thread.id, coreUrl: url, startRequestId: `start_${thread.id}`, model: "test-model", reasoning: "medium" }).run();
+    harness.db.insert(cloudroomCommands).values({ id: `first_${thread.id}`, threadId: thread.id, command: "prompt", input: JSON.stringify({ text: "Start" }), state: "sending", createdAt: Date.now() }).run();
+    harness.db.transaction((tx) => appendStartProgress(tx, thread.id, [], "active", true));
+    const step = (key: string) => harness.db.select().from(events).where(eq(events.threadId, thread.id)).all().filter(row => row.type === "system/thread-provisioning")
+      .flatMap(row => JSON.parse(row.data).entries as { key: string; text: string; status: string }[]).filter(entry => entry.key === key).at(-1);
+    const deliver = () => expect((service as unknown as { delivery: { deliver(id: string): Promise<void> } }).delivery.deliver(thread.id)).rejects.toThrow();
+    // No capabilities known yet: Core's first check fails before the agent's step opens, so the cloud step says why.
+    cutAll = true;
+    harness.db.transaction((tx) => appendStartProgress(tx, thread.id, [{ key: "cloud", text: "Connecting to cloud VM", status: "started" }]));
+    await deliver();
+    expect(step("cloud")).toEqual(expect.objectContaining({ status: "started", text: expect.stringMatching(/^Connecting to cloud VM \(Cloudroom is unreachable .+\)$/) }));
+    cutAll = false;
+    for (let attempt = 0; attempt < 2; attempt++) await deliver();
+    expect(step("agent")).toEqual(expect.objectContaining({ status: "started", text: expect.stringMatching(/^Starting Codex \(Cloudroom is unreachable .+\)$/) }));
+    expect(command(harness.db, `first_${thread.id}`)?.state).toBe("sending");
+  } finally { service.stop(); core.closeAllConnections(); core.close(); await harness.cleanup(); }
+});
+
+it("tells a Local parent once when its Cloud child hasn't started after 10 minutes, and keeps it trying (ADR 20261128-121637)", async () => {
+  const harness = await createTestAppHarness(), service = cloudroom(harness.deps);
+  const { project } = seedProjectWithSource(harness.deps, { hostId: seedHostSession(harness.deps).host.id });
+  // Cloud is down: every start gets a 503, which retries by itself; `refuse` makes it a permanent 400 instead.
+  let refuse = false;
+  const core = createServer((req, res) => { const ok = req.url === "/v1/capabilities"; res.writeHead(req.url === "/v1/sessions" ? refuse ? 400 : 503 : 200, { "Content-Type": "application/json" }); res.end(JSON.stringify(ok ? { version: 1, repository: "/code/test", stop: true, resume: true, launch_settings: true, direct_workspaces: true, harnesses: [{ id: "codex", model: "test-model" }] } : { error: "Cloud sandboxes can't start right now" })); });
+  core.listen(0, "127.0.0.1"); await once(core, "listening");
+  const url = `http://127.0.0.1:${(core.address() as { port: number }).port}`;
+  try {
+    await service.configure({ url, token: "x".repeat(40), projectId: project.id });
+    const parent = createThread(harness.db, harness.hub, { projectId: project.id, providerId: "codex", status: "idle" });
+    const child = createThread(harness.db, harness.hub, { projectId: project.id, parentThreadId: parent.id, executionTarget: "cloud", providerId: "codex", status: "pending" });
+    harness.db.insert(cloudroomThreads).values({ threadId: child.id, coreUrl: url, startRequestId: `start_${child.id}`, model: "test-model", reasoning: "medium" }).run();
+    harness.db.insert(cloudroomCommands).values({ id: `first_${child.id}`, threadId: child.id, command: "prompt", input: JSON.stringify({ text: "Start" }), state: "sending", createdAt: child.createdAt }).run();
+    const told = vi.fn();
+    service.childNotStarted = told;
+    const deliver = async (after: number, retry = false) => {
+      const clock = vi.spyOn(Date, "now").mockReturnValue(child.createdAt + after);
+      if (retry) await service.retryStart(child.id).catch(() => {});
+      else await expect((service as unknown as { delivery: { deliver(id: string): Promise<void> } }).delivery.deliver(child.id)).rejects.toThrow();
+      clock.mockRestore();
+    };
+    for (const after of [0, 9, 10, 20]) await deliver(after * 60_000);
+    expect(told.mock.calls).toEqual([[child.id, expect.stringContaining("can't start right now")]]);
+    expect(command(harness.db, `first_${child.id}`)?.state).toBe("sending");
+    // A permanent refusal fails the start and says nothing more; a retry 31 minutes in waits a fresh 10 minutes.
+    refuse = true;
+    await deliver(30 * 60_000);
+    expect(command(harness.db, `first_${child.id}`)?.state).toBe("failed");
+    refuse = false;
+    await deliver(31 * 60_000, true);
+    await deliver(40 * 60_000);
+    expect(told).toHaveBeenCalledTimes(1);
+    await deliver(41 * 60_000);
+    expect(told).toHaveBeenCalledTimes(2);
   } finally { service.stop(); core.closeAllConnections(); core.close(); await harness.cleanup(); }
 });
 
@@ -2118,4 +2468,178 @@ it("never takes the website's copy of an untitled Cloud thread's fallback as its
     await service.sync.run();
     expect(getThread(harness.db, thread.id)?.title).toBe("Rename broken");
   } finally { service.stop(); website.close(); await harness.cleanup(); }
+});
+
+it("blocks dev builds from auto-syncing with production cloudroom.dev unless CLOUDROOM_DEV_SYNC=1", async () => {
+  const { devProdSyncBlocked, HOSTED_WEBSITE } = await import("../../src/services/cloudroom/protocol.js");
+  const saved = process.env.CLOUDROOM_DEV_SYNC;
+  delete process.env.CLOUDROOM_DEV_SYNC;
+  try {
+    expect(devProdSyncBlocked(true, HOSTED_WEBSITE)).toBe(true);
+    expect(devProdSyncBlocked(true, "https://cloudroom.dev")).toBe(true);
+    expect(devProdSyncBlocked(true, "http://127.0.0.1:3000")).toBe(false);
+    expect(devProdSyncBlocked(false, HOSTED_WEBSITE)).toBe(false);
+    process.env.CLOUDROOM_DEV_SYNC = "1";
+    expect(devProdSyncBlocked(true, HOSTED_WEBSITE)).toBe(false);
+  } finally {
+    if (saved === undefined) delete process.env.CLOUDROOM_DEV_SYNC;
+    else process.env.CLOUDROOM_DEV_SYNC = saved;
+  }
+});
+
+it("emits a classified turn.failed event for live Cloud plan limits after storing system/error", async () => {
+  const { setPluginThreadEventEmitter } = await import("../../src/services/plugins/plugin-thread-events.js");
+  const { buildTurnFailedEvent } = await import("../../src/services/threads/turn-failed.js");
+  const { projectRecords } = await import("../../src/services/cloudroom/events.js");
+  const harness = await createTestAppHarness();
+  const emitted: Array<{ threadId: string; event: ReturnType<typeof buildTurnFailedEvent> }> = [];
+  setPluginThreadEventEmitter({
+    emitThreadEvents: () => {},
+    emitTerminalInput: () => {},
+    emitThreadCreated: () => {},
+    emitThreadActive: () => {},
+    emitThreadIdle: () => {},
+    emitThreadFailed: () => {},
+    emitThreadArchived: () => {},
+    emitThreadUnarchived: () => {},
+    emitThreadParentChanged: () => {},
+    emitThreadDeleted: () => {},
+    emitInteractionPending: () => {},
+    emitMessageQueued: () => {},
+    emitMessageDispatched: () => {},
+    emitMessageCancelled: () => {},
+    emitTurnFailed: (threadId) => {
+      emitted.push({ threadId, event: buildTurnFailedEvent(harness.db, threadId) });
+    },
+    turnFailuresSettled: () => null,
+  });
+  try {
+    const { host } = seedHostSession(harness.deps);
+    const { project } = seedProjectWithSource(harness.deps, { hostId: host.id });
+    const limit = "Claude's plan limit (not Cloudroom's). Switch accounts to keep working.";
+
+    const live = createThread(harness.db, harness.hub, { executionTarget: "cloud", projectId: project.id, providerId: "claude-code", status: "active" });
+    harness.db.insert(cloudroomThreads).values({ threadId: live.id, coreUrl: `sandbox:${live.id}`, sessionId: "cr_live", startRequestId: "start_live", nativeId: "nat_live", model: "claude-opus-5-5", reasoning: "medium" }).run();
+    projectRecords(harness.db, live.id, [
+      { sequence: 1, timestamp_ms: 1000, session_id: "cr_live", kind: "state", data: { state: "failed", reason: limit } },
+    ]);
+    expect(emitted).toHaveLength(1);
+    expect(emitted[0]).toMatchObject({
+      threadId: live.id,
+      event: {
+        threadId: live.id,
+        errorInfo: { category: "rate-limit", providerCode: "cloud_plan_limit", httpStatusCode: null },
+      },
+    });
+
+    // Catch-up batch where the thread already resumed to idle must not emit turn.failed.
+    const caughtUp = createThread(harness.db, harness.hub, { executionTarget: "cloud", projectId: project.id, providerId: "claude-code", status: "active" });
+    harness.db.insert(cloudroomThreads).values({ threadId: caughtUp.id, coreUrl: `sandbox:${caughtUp.id}`, sessionId: "cr_old", startRequestId: "start_old", nativeId: "nat_old", model: "claude-opus-5-5", reasoning: "medium" }).run();
+    projectRecords(harness.db, caughtUp.id, [
+      { sequence: 1, timestamp_ms: 1000, session_id: "cr_old", kind: "state", data: { state: "failed", reason: limit } },
+      { sequence: 2, timestamp_ms: 2000, session_id: "cr_old", kind: "state", data: { state: "idle" } },
+    ]);
+    expect(emitted).toHaveLength(1);
+
+    // Non-plan-limit Cloud failure must not emit turn.failed.
+    const crash = createThread(harness.db, harness.hub, { executionTarget: "cloud", projectId: project.id, providerId: "claude-code", status: "active" });
+    harness.db.insert(cloudroomThreads).values({ threadId: crash.id, coreUrl: `sandbox:${crash.id}`, sessionId: "cr_crash", startRequestId: "start_crash", nativeId: "nat_crash", model: "claude-opus-5-5", reasoning: "medium" }).run();
+    projectRecords(harness.db, crash.id, [
+      { sequence: 1, timestamp_ms: 1000, session_id: "cr_crash", kind: "state", data: { state: "failed", reason: "sandbox crashed" } },
+    ]);
+    expect(emitted).toHaveLength(1);
+  } finally {
+    setPluginThreadEventEmitter(undefined);
+    await harness.cleanup();
+  }
+});
+
+it("rewinds a Cloud ACP turn without a saved checkpoint by falling back to turn/input/accepted", async () => {
+  const harness = await createTestAppHarness();
+  const { host } = seedHostSession(harness.deps);
+  const { project } = seedProjectWithSource(harness.deps, { hostId: host.id });
+  const service = cloudroom(harness.deps);
+  const records: object[] = [];
+  const streams = new Set<ServerResponse>();
+  const commands: { url?: string; request_id?: string; before?: string; replacement?: { request_id: string; text: string } }[] = [];
+  const sid = "cr_acp_edit";
+  const record = (kind: string, data: object) => {
+    const value = { sequence: records.length + 1, timestamp_ms: 1700000000000 + records.length, session_id: sid, kind, data };
+    records.push(value);
+    for (const stream of streams) stream.write(`id: ${value.sequence}\nevent: record\ndata: ${JSON.stringify(value)}\n\n`);
+  };
+  const core = createServer(async (req, res) => {
+    const json = (body: unknown, status = 200) => { res.writeHead(status, { "Content-Type": "application/json" }); res.end(JSON.stringify(body)); };
+    if (req.url === "/v1/health") return json({});
+    if (req.url?.startsWith("/v1/capabilities")) return json({
+      version: 1, repository: "/code/test", stop: true, resume: true, launch_settings: true, direct_workspaces: true,
+      structured_prompt: true, attachments: true, steer: true, rewind: true, compact: true,
+      harnesses: [{ id: "antigravity", model: "gemini-4-neon", reasoning_levels: ["high"], models: [{ model: "gemini-4-neon", reasoning_levels: ["high"] }], steer: true, compact: true, rewind: true }],
+    });
+    if (req.url === "/v1/ready") return json({ ready: true });
+    if (req.method === "GET" && req.url === `/v1/sessions/${sid}`) {
+      return json({ session: { session_id: sid, harness: "antigravity", state: "idle", native_id: "agy-native-1", current_request: null, last_sequence: records.length, queue: [], receipts: {} } });
+    }
+    if (req.url?.includes("/stream?")) {
+      res.writeHead(200, { "Content-Type": "text/event-stream" });
+      const after = Number(new URL(req.url, "http://fixture").searchParams.get("after"));
+      for (const [index, value] of records.entries()) if (index + 1 > after) res.write(`id: ${index + 1}\nevent: record\ndata: ${JSON.stringify(value)}\n\n`);
+      res.flushHeaders(); streams.add(res); res.on("close", () => streams.delete(res)); return;
+    }
+    let text = ""; for await (const chunk of req) text += chunk;
+    const body = text ? JSON.parse(text) : {};
+    commands.push({ url: req.url, ...body });
+    if (req.url === "/v1/sessions") {
+      record("native_identity", { id: "agy-native-1" });
+      record("state", { state: "idle" });
+      return json({ session_id: sid, receipt: { request_id: body.request_id, command: "start", state: "completed", input: {} }, saving: {} }, 202);
+    }
+    const commandName = String(req.url).endsWith("/prompts") ? "prompt" : String(req.url).split("/").pop() ?? "unknown";
+    const receipt = { request_id: body.request_id, command: commandName, state: "accepted", input: body };
+    record("receipt", receipt);
+    if (commandName === "prompt") {
+      // Intentionally omit `checkpoint` to cover older ACP turns created before turn checkpoints.
+      record("state", { state: "starting_turn", request_id: body.request_id });
+      record("state", { state: "running", request_id: body.request_id });
+      record("receipt", { ...receipt, state: "completed" });
+      record("state", { state: "idle" });
+    }
+    return json({ session_id: sid, receipt, saving: {} }, 202);
+  });
+  core.listen(0, "127.0.0.1"); await once(core, "listening");
+  const address = core.address(); if (!address || typeof address === "string") throw new Error("fixture did not listen");
+  const url = `http://127.0.0.1:${address.port}`;
+  const reqApi = (path: string, body: unknown) => harness.app.request(`/api/v1${path}`, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+  try {
+    await service.configure({ url, token: "x".repeat(40), projectId: project.id });
+    const created = await reqApi("/threads", { requestId: "acp-start", origin: "app", projectId: project.id, providerId: "acp-antigravity", model: "gemini-4-neon", reasoningLevel: "high", executionTarget: "cloud", environment: { type: "project-default" }, input: [{ type: "text", text: "original acp", mentions: [] }] });
+    expect(created.status, await created.clone().text()).toBe(201);
+    const thread = await created.json() as { id: string };
+    await expect.poll(() => harness.db.select().from(events).all().filter((e) => e.threadId === thread.id).map((e) => e.type)).toContain("turn/completed");
+    const requested = harness.db.select().from(events).all().find((e) => e.threadId === thread.id && e.type === "client/turn/requested");
+    const editPromise = reqApi(`/threads/${thread.id}/edit-message`, { operationId: "acp-edit-1", expectedRequestSequence: requested?.sequence, input: [{ type: "text", text: "edited acp", mentions: [] }] });
+    await expect.poll(() => commands.some((item) => item.url?.endsWith("/rewind"))).toBe(true);
+    const rewind = commands.find((item) => item.url?.endsWith("/rewind"))!;
+    expect(rewind.before).toBe(`first_${thread.id}`);
+    expect(rewind.replacement?.text).toBe("edited acp");
+    record("rewind", { id: "agy-native-2", request_id: rewind.request_id, before: rewind.before, replacement: { request_id: rewind.replacement!.request_id, input: rewind.replacement } });
+    record("state", { state: "starting_turn", request_id: rewind.replacement!.request_id });
+    record("state", { state: "idle" });
+    expect((await editPromise).status).toBe(200);
+    await expect.poll(() => getThread(harness.db, thread.id)?.status).toBe("idle");
+    await expect.poll(() => harness.db.select().from(events).all().filter((e) => e.threadId === thread.id && e.type === "client/turn/requested").map((e) => JSON.parse(e.data).input[0].text)).toEqual(["edited acp"]);
+    // A message before a completed harness switch cannot be rewound in the new Cloud session.
+    const threadEvents = harness.db.select().from(events).all().filter((e) => e.threadId === thread.id);
+    const editedRequested = threadEvents.find((e) => e.type === "client/turn/requested");
+    const nextSequence = Math.max(...threadEvents.map((e) => e.sequence)) + 1;
+    seedEvent(harness.deps, { threadId: thread.id, sequence: nextSequence, type: "system/operation", scope: threadScope(), data: { operation: THREAD_HARNESS_SWITCH_OPERATION, status: "completed", message: "Switched harness", operationId: "switch-1" } });
+    const rejected = await reqApi(`/threads/${thread.id}/edit-message`, { operationId: "acp-edit-before-switch", expectedRequestSequence: editedRequested?.sequence, input: [{ type: "text", text: "nope", mentions: [] }] });
+    expect(rejected.status).toBe(409);
+    expect(await rejected.text()).toContain("harness switch");
+  } finally {
+    service.stop();
+    for (const stream of streams) stream.destroy();
+    core.close();
+    await harness.cleanup();
+  }
 });

@@ -7,7 +7,7 @@ import {
 } from "./agents.js";
 import { acpProviderDeclaration } from "./declaration.js";
 import { KNOWN_ACP_AGENTS, RESERVED_ACP_PROVIDER_IDS } from "./known-agents.js";
-import { experimental_acpLaunchSpecSchema } from "@get-bb/plugin-sdk/provider-bridge/acp";
+import { experimental_acpLaunchSpecSchema } from "@cloudroom/plugin-sdk/provider-bridge/acp";
 
 const reserved = RESERVED_ACP_PROVIDER_IDS;
 
@@ -261,7 +261,20 @@ describe("acpProviderDeclaration", () => {
       acpDialect: "kimi",
     });
     expect(
+      byId.get("acp-hermes-agent")?.experimental_bridgeOptions,
+    ).toMatchObject({
+      acpInstaller: {
+        scriptUrl: "https://hermes-agent.nousresearch.com/install.sh",
+        powershellUrl: "https://hermes-agent.nousresearch.com/install.ps1",
+        args: ["--non-interactive"],
+        powershellArgs: ["-NonInteractive"],
+      },
+    });
+    expect(
       byId.get("acp-opencode")?.capabilities.supportsManualCompaction,
+    ).toBe(true);
+    expect(
+      byId.get("acp-antigravity")?.capabilities.supportsManualCompaction,
     ).toBe(true);
     expect(byId.get("acp-cursor")?.capabilities.supportsManualCompaction).toBe(
       false,

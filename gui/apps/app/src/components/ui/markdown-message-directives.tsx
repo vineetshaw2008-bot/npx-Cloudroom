@@ -6,9 +6,9 @@ import {
 } from "react";
 import type { Nodes, Parent, RootContent } from "mdast";
 import type {
-  BbNavigate,
+  RoomNavigate,
   PluginMessageDirectiveProps,
-} from "@get-bb/plugin-sdk";
+} from "@cloudroom/plugin-sdk";
 import { visit } from "./markdown-visit.js";
 import { PluginSlotMount } from "@/components/plugin/PluginSlotMount.js";
 import { PluginThreadPanelNavigationProvider } from "@/components/plugin/plugin-thread-panel-navigation.js";
@@ -20,7 +20,7 @@ import type { PluginMessageDirectiveSlot } from "@/lib/plugin-slots.js";
 
 export const MESSAGE_DIRECTIVE_MOUNT_LIMIT = 32;
 
-const MESSAGE_DIRECTIVE_HAST_NAME = "bb-message-directive";
+const MESSAGE_DIRECTIVE_HAST_NAME = "room-message-directive";
 const MESSAGE_DIRECTIVE_INDEX_PROPERTY = "dataDirectiveIndex";
 
 type MessageDirectiveRegistryEntry = ResolvedMessageDirective;
@@ -45,7 +45,7 @@ export interface MarkdownMessageDirectives {
 }
 
 export type MarkdownMessageDirectiveOpenThreadPanel = (
-  options: Parameters<BbNavigate["openThreadPanel"]>[0] & {
+  options: Parameters<RoomNavigate["openThreadPanel"]>[0] & {
     pluginId: string;
   },
 ) => boolean;
@@ -72,14 +72,14 @@ interface RemarkMessageDirectiveFile {
   value: unknown;
 }
 
-interface MessageDirectiveElementProps {
+export interface MessageDirectiveElementProps {
   "data-directive-index"?: string;
 }
 
 declare module "react" {
   namespace JSX {
     interface IntrinsicElements {
-      "bb-message-directive": MessageDirectiveElementProps;
+      "room-message-directive": MessageDirectiveElementProps;
     }
   }
 }
@@ -278,49 +278,66 @@ export const MessageDirectiveMountsContext = createContext<
   readonly MountedMessageDirective[]
 >(EMPTY_MOUNTED_MESSAGE_DIRECTIVES);
 
+export type MessageDirectiveViewProps = MessageDirectiveElementProps &
+  BuildMessageDirectiveComponentArgs;
+
+export function MessageDirectiveView({
+  message,
+  openWorkspaceFile,
+  openThreadPanel,
+  ...props
+}: MessageDirectiveViewProps) {
+  const mounts = useContext(MessageDirectiveMountsContext);
+  const rawIndex = props["data-directive-index"];
+  if (rawIndex === undefined) {
+    return null;
+  }
+  const mount = mounts[Number(rawIndex)];
+  if (mount === undefined) {
+    return null;
+  }
+  const { slot, attributes, source } = mount;
+  const Component = slot.component;
+  const element = (
+    <Component
+      attributes={attributes}
+      source={source}
+      message={message}
+      openWorkspaceFile={openWorkspaceFile}
+    />
+  );
+  return (
+    <PluginSlotMount
+      key={`${slot.pluginId}/${slot.id}/${slot.generation}`}
+      pluginId={slot.pluginId}
+      slotKind="messageDirective"
+      slotId={slot.id}
+      crashFallback={source}
+    >
+      {openThreadPanel === null ? (
+        element
+      ) : (
+        <PluginThreadPanelNavigationProvider openThreadPanel={openThreadPanel}>
+          {element}
+        </PluginThreadPanelNavigationProvider>
+      )}
+    </PluginSlotMount>
+  );
+}
+
 export function buildMessageDirectiveComponent({
   message,
   openWorkspaceFile,
   openThreadPanel,
 }: BuildMessageDirectiveComponentArgs): ComponentType<MessageDirectiveElementProps> {
   function MessageDirectiveElement(props: MessageDirectiveElementProps) {
-    const mounts = useContext(MessageDirectiveMountsContext);
-    const rawIndex = props["data-directive-index"];
-    if (rawIndex === undefined) {
-      return null;
-    }
-    const mount = mounts[Number(rawIndex)];
-    if (mount === undefined) {
-      return null;
-    }
-    const { slot, attributes, source } = mount;
-    const Component = slot.component;
-    const element = (
-      <Component
-        attributes={attributes}
-        source={source}
+    return (
+      <MessageDirectiveView
+        {...props}
         message={message}
         openWorkspaceFile={openWorkspaceFile}
+        openThreadPanel={openThreadPanel}
       />
-    );
-    return (
-      <PluginSlotMount
-        key={`${slot.pluginId}/${slot.id}/${slot.generation}`}
-        pluginId={slot.pluginId}
-        slotKind="messageDirective"
-        slotId={slot.id}
-        crashFallback={source}
-      >
-        {openThreadPanel === null ? (
-          element
-        ) : (
-          <PluginThreadPanelNavigationProvider
-            openThreadPanel={openThreadPanel}
-          >
-            {element}
-          </PluginThreadPanelNavigationProvider>
-        )}
-      </PluginSlotMount>
     );
   }
 

@@ -6,6 +6,7 @@ import {
   getLastStoredTurnRequestEvent,
   getStoredTurnRequestEventForTurn,
   getThread,
+  hasOpenTurnContextCompaction,
   listStoredTurnStartedKeys,
   noopNotifier,
   updateThread,
@@ -30,6 +31,7 @@ import type {
   ClientTurnRequestId,
   ClientTurnLifecycleEventData,
   PromptInput,
+  PromptMode,
   ProvisioningTranscriptEntry,
   RecordedThreadExecutionOptions,
   SystemThreadProvisioningStatus,
@@ -88,6 +90,8 @@ interface ClientTurnRequestedEventArgs {
   initiator: ThreadTurnInitiator;
   input: PromptInput[];
   inputGroups?: PromptInput[][];
+  /** Set when a Codex turn is sent in Plan mode: the next turns stay in it (#3077). */
+  promptMode?: PromptMode;
   requestMethod: "thread/start" | "turn/start";
   senderThreadId: string | null;
   source: "spawn" | "tell";
@@ -165,6 +169,7 @@ interface AppendThreadInterruptedEventArgs {
   reason: SystemThreadInterruptedReason;
   threadId: string;
   memory?: SystemThreadInterruptedEventData["memory"];
+  archived?: true;
 }
 
 const LEGACY_THREAD_START_TARGET = {
@@ -208,6 +213,14 @@ function buildClientTurnRequestedEventData(
 ): TurnRequestEventData {
   return {
     ...buildClientTurnBaseEventData(args),
+    ...(args.promptMode !== undefined
+      ? {
+          request: {
+            method: args.requestMethod,
+            params: { promptMode: args.promptMode },
+          },
+        }
+      : {}),
     requestId,
     ...(args.retryOf !== undefined
       ? {
@@ -747,6 +760,7 @@ export function appendThreadInterruptedEventInTransaction(
     data: {
       reason: args.reason,
       ...(args.memory ? { memory: args.memory } : {}),
+      ...(args.archived ? { archived: true } : {}),
     },
   });
 }
@@ -874,6 +888,15 @@ export function isManualCompactionActive(
   }
 
   const activeTurnId = getActiveStoredTurnId(deps.db, thread.id);
+  if (
+    activeTurnId !== null &&
+    hasOpenTurnContextCompaction(deps.db, {
+      threadId: thread.id,
+      turnId: activeTurnId,
+    })
+  ) {
+    return true;
+  }
   const requestRow = activeTurnId
     ? (getStoredTurnRequestEventForTurn(deps.db, {
         threadId: thread.id,
@@ -885,10 +908,10 @@ export function isManualCompactionActive(
   }
 
   const request = parseStoredTurnRequestEvent(requestRow);
-  return (
-    request.target.kind === "new-turn" &&
-    isStandaloneBuiltinCompactCommand(request.input)
-  );
+  const startsNewTurn =
+    request.target.kind === "new-turn" ||
+    (request.target.kind === "auto" && request.target.expectedTurnId === null);
+  return startsNewTurn && isStandaloneBuiltinCompactCommand(request.input);
 }
 
 export function getLastProviderThreadId(

@@ -83,6 +83,8 @@ const installedPluginRowFields = {
   removedAt: z.number().int().nullable(),
   installedAt: z.number().int(),
   updatedAt: z.number().int(),
+  // Snapshots taken before this column existed don't have it.
+  changedAt: z.number().int().nullable().default(null),
 } as const;
 const installedPluginRowSchema = z
   .object({
@@ -161,7 +163,7 @@ export async function createPluginStateSnapshotOnDisk(args: {
     status: "pending",
     rollbackCandidateVersion: null,
     rollbackSourceFingerprint: null,
-    rollbackBbVersion: null,
+    rollbackRoomVersion: null,
     rollbackSdkVersion: null,
     rollbackDetail: null,
     createdAt: args.now,

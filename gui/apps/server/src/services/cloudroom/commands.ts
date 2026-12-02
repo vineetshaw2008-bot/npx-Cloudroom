@@ -92,6 +92,7 @@ class CloudroomService {
     this.statusPreviews = new CloudStatusPreviews(this.rt, {
       syncLogins: () => this.auth.syncLogins(),
       uploadMacConfig: () => this.auth.uploadMacConfig(),
+      devProdSyncBlocked: () => this.auth.devProdSyncBlocked(),
     });
     this.transfers = new CloudTransfers(this.rt, {
       deliver: (threadId) => this.delivery.deliver(threadId),
@@ -148,8 +149,14 @@ class CloudroomService {
   set archiveRequest(fn) { this.host.hooks.archiveRequest = fn; }
   get childTurnEnded() { return this.host.hooks.childTurnEnded; }
   set childTurnEnded(fn) { this.host.hooks.childTurnEnded = fn; }
+  get childNotStarted() { return this.host.hooks.childNotStarted; }
+  set childNotStarted(fn) { this.host.hooks.childNotStarted = fn; }
   get moveRequest() { return this.host.hooks.moveRequest; }
   set moveRequest(fn) { this.host.hooks.moveRequest = fn; }
+  get teleportLocalRequest() { return this.host.hooks.teleportLocalRequest; }
+  set teleportLocalRequest(fn) { this.host.hooks.teleportLocalRequest = fn; }
+  get childTold() { return this.host.hooks.childTold; }
+  set childTold(fn) { this.host.hooks.childTold = fn; }
 
   // Runtime & connections
   me() { return this.rt.me(); }
@@ -167,10 +174,12 @@ class CloudroomService {
   runOnVm(input: VmRun, threadId?: string, signal?: AbortSignal) { return this.rt.runOnVm(input, threadId, signal); }
   threadWorkspace(threadId: string, signal?: AbortSignal) { return this.rt.threadWorkspace(threadId, signal); }
   runInCheckout(threadId: string, script: string, stdin?: Buffer, signal?: AbortSignal) { return this.rt.runInCheckout(threadId, script, stdin, signal); }
+  runInSandbox(threadId: string, script: string, signal?: AbortSignal) { return this.rt.runInSandbox(threadId, script, signal); }
   wakeAhead(threadId: string, trigger: SandboxWakeTrigger) { return this.rt.wakeAhead(threadId, trigger); }
   preload(threadIds: string[]) { return this.rt.preload(threadIds); }
 
   // Account & logins
+  devProdSyncBlocked() { return this.auth.devProdSyncBlocked(); }
   configure(raw: unknown, account?: CloudroomAccount, signal?: AbortSignal, websiteUrl?: string, sandboxToken?: string) { return this.auth.configure(raw, account, signal, websiteUrl, sandboxToken); }
   disconnect(refused?: string) { return this.auth.disconnect(refused); }
   copyLoginsNow() { return this.auth.copyLoginsNow(); }
@@ -224,7 +233,7 @@ class CloudroomService {
 
   // Messaging, queue & controls
   create(request: CreateThreadRequest, awaitingCore?: boolean, fork?: { sourceThreadId: string; endSequence: number }) { return this.messaging.create(request, awaitingCore, fork); }
-  keyList(threadId: string) { return this.messaging.keyList(threadId); }
+  keyList(threadId: string) { return this.rt.keyList(threadId); }
   threadStatus(threadId: string) { return this.messaging.threadStatus(threadId); }
   updateReasoningOverride(thread: Thread, reasoningLevel: ReasoningLevel | null) { return this.messaging.updateReasoningOverride(thread, reasoningLevel); }
   changeModel(thread: Thread, model: string, reasoningLevel: ReasoningLevel | null, checkIdleSession?: () => void) { return this.messaging.changeModel(thread, model, reasoningLevel, checkIdleSession); }

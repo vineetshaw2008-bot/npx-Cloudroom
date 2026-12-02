@@ -2,7 +2,7 @@ import { useMemo, useState } from "react";
 import {
   definePluginApp,
   type PluginPendingInteractionProps,
-} from "@get-bb/plugin-sdk/app";
+} from "@cloudroom/plugin-sdk/app";
 import { Button } from "@cloudroom/shared-ui/button";
 import { Input } from "@cloudroom/shared-ui/input";
 import { Label } from "@cloudroom/shared-ui/label";
@@ -102,6 +102,12 @@ function SecretRequestInteraction({
         void submitValues();
       }}
     >
+      <p className="min-w-0 text-xs text-muted-foreground">
+        Writes to{" "}
+        <code className="break-all font-mono text-foreground" translate="no">
+          {payload.destination.path}
+        </code>
+      </p>
       <div className="space-y-2 font-mono text-sm">
         {payload.purpose ? (
           <p className="text-pretty text-subtle-foreground">

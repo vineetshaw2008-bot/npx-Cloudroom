@@ -1,5 +1,7 @@
 import { describe, expect, it } from "vitest";
 import {
+  dropOwnAppImageMountPaths,
+  dropStaleAppImageMountPaths,
   ensurePackagedUserShellPath,
   type DesktopShellPathLogger,
   type ShellPathSpawnResult,
@@ -93,7 +95,7 @@ describe("desktop shell PATH loading", () => {
       {
         args: [
           "-ilc",
-          'printf "%s\\0%s\\0%s\\0%s" "$PATH" "$DO_NOT_TRACK" "$CLOUDROOM_TELEMETRY" "$BB_TELEMETRY"',
+          'printf "%s\\0%s\\0%s\\0%s" "$PATH" "$DO_NOT_TRACK" "$CLOUDROOM_TELEMETRY" "$ROOM_TELEMETRY"',
         ],
         command: "/bin/zsh",
         timeoutMs: 4_000,
@@ -104,7 +106,7 @@ describe("desktop shell PATH loading", () => {
   it("imports telemetry opt-out variables from the login shell without overriding explicit ones", async () => {
     const env: NodeJS.ProcessEnv = {
       PATH: "/usr/bin:/bin",
-      BB_TELEMETRY: "true",
+      ROOM_TELEMETRY: "true",
     };
     const shellPath = "/opt/homebrew/bin:/usr/bin:/bin";
     const fakeSpawn = createFakeSpawn({
@@ -124,7 +126,7 @@ describe("desktop shell PATH loading", () => {
     expect(env.PATH).toBe(shellPath);
     expect(env.DO_NOT_TRACK).toBe("1");
     expect(env.CLOUDROOM_TELEMETRY).toBe("false");
-    expect(env.BB_TELEMETRY).toBe("true");
+    expect(env.ROOM_TELEMETRY).toBe("true");
   });
 
   it("leaves PATH alone in desktop dev mode", async () => {
@@ -214,7 +216,7 @@ describe("desktop shell PATH loading", () => {
       {
         args: [
           "-ilc",
-          'printf "%s\\0%s\\0%s\\0%s" "$PATH" "$DO_NOT_TRACK" "$CLOUDROOM_TELEMETRY" "$BB_TELEMETRY"',
+          'printf "%s\\0%s\\0%s\\0%s" "$PATH" "$DO_NOT_TRACK" "$CLOUDROOM_TELEMETRY" "$ROOM_TELEMETRY"',
         ],
         command: "/usr/bin/fish",
         timeoutMs: 4_000,
@@ -255,5 +257,35 @@ describe("desktop shell PATH loading", () => {
       reason: "unsupported-platform",
     });
     expect(env.PATH).toBe("C:\\Windows\\System32");
+  });
+
+  it("drops only earlier AppRun roots at startup, and this app's own at the update handoff (#3010)", () => {
+    const old = "/tmp/.mount_CloudrOLD123";
+    const now = "/tmp/.mount_CloudrNEW456";
+    // Shares the old root's prefix but is another directory: it stays.
+    const sibling = `${old}x/bin`;
+    // Looks like an AppRun pair but is no AppImage mount: it stays.
+    const tool = "/opt/toolchain:/opt/toolchain/usr/sbin";
+    // Another AppImage's mount in the same folder: it stays.
+    const other = "/tmp/.mount_OtherAAAAAA:/tmp/.mount_OtherAAAAAA/usr/sbin";
+    const env: NodeJS.ProcessEnv = {
+      APPDIR: now,
+      APPIMAGE: "/home/me/Cloudroom.AppImage",
+      CLOUDROOM_SHELL_PATH: `${old}:${old}/usr/sbin:/usr/bin`,
+      LD_LIBRARY_PATH: `${now}/usr/lib:${old}/usr/lib:`,
+      PATH: `${now}:${now}/usr/sbin:${old}:${old}/usr/sbin:${sibling}:${tool}:${other}:/usr/bin`,
+    };
+
+    dropStaleAppImageMountPaths(env);
+    expect(env.PATH).toBe(
+      `${now}:${now}/usr/sbin:${sibling}:${tool}:${other}:/usr/bin`,
+    );
+    expect(env.LD_LIBRARY_PATH).toBe(`${now}/usr/lib:`);
+    expect(env.CLOUDROOM_SHELL_PATH).toBe("/usr/bin");
+
+    dropOwnAppImageMountPaths(env);
+    expect(env.PATH).toBe(`${sibling}:${tool}:${other}:/usr/bin`);
+    // Only a separator was left.
+    expect(env.LD_LIBRARY_PATH).toBeUndefined();
   });
 });

@@ -34,6 +34,7 @@ import {
   bufferedTextKey,
   buildAcceptedClientRequestById,
   buildRejectedClientRequestById,
+  dropRecoveredHostLossEndings,
   getEventParentToolCallId,
   getEventProviderThreadId,
   getEventTurnId,
@@ -694,11 +695,31 @@ function buildPendingSteerRows(
     const accepted = acceptedById.get(event.requestId);
     if (accepted !== undefined) continue;
 
-    const rejMeta =
-      rejectedById.get(event.requestId) ?? legacyRejectedMeta.get(event.requestId);
-    if (rejMeta) {
+    const rejected = rejectedById.get(event.requestId);
+    if (rejected) {
+      if (rejected.reason !== "turn_busy") {
+        out.push(
+          ...buildClientUserRows(
+            event,
+            rejected.meta,
+            "rejected",
+            undefined,
+            threadStatus,
+          ),
+        );
+      }
+      continue;
+    }
+    const legacyMeta = legacyRejectedMeta.get(event.requestId);
+    if (legacyMeta) {
       out.push(
-        ...buildClientUserRows(event, rejMeta, "rejected", undefined, threadStatus),
+        ...buildClientUserRows(
+          event,
+          legacyMeta,
+          "rejected",
+          undefined,
+          threadStatus,
+        ),
       );
       continue;
     }
@@ -881,7 +902,8 @@ export function foldEvents(
       });
       state.closedTurnIds.add(completedId);
       state.openTurnIds.delete(completedId);
-      if (event.status === "interrupted") {
+      // A failed turn won't finish its open tools either, so a later turn must not show them pending again (#2690).
+      if (event.status === "interrupted" || event.status === "failed") {
         state.interruptedTurnCompletedAt.set(completedId, meta.createdAt);
       }
       const rStatus = event.status === "completed" ? "completed" : "interrupted";
@@ -935,6 +957,7 @@ export function foldEvents(
 
     // Rejected client request
     if (event.type === "client/turn/rejected") {
+      if (event.reason === "turn_busy") continue;
       const req = clientReqById.get(event.requestId);
       if (req) {
         for (const r of buildClientUserRows(
@@ -1407,7 +1430,7 @@ export interface ThreadTimelineFromEventsResult {
 export function buildThreadTimelineFromEvents(
   args: BuildThreadTimelineFromEventsArgs,
 ): ThreadTimelineFromEventsResult {
-  const ordered = orderEvents(args.events);
+  const ordered = dropRecoveredHostLossEndings(orderEvents(args.events));
   const folded =
     ordered.length === 0
       ? {
@@ -1500,7 +1523,7 @@ export type ThreadTimelineTurnDetailsFromEventsResult =
 export function buildThreadTimelineTurnDetailsFromEvents(
   args: BuildThreadTimelineTurnDetailsFromEventsArgs,
 ): ThreadTimelineTurnDetailsFromEventsResult {
-  const ordered = orderEvents(args.events);
+  const ordered = dropRecoveredHostLossEndings(orderEvents(args.events));
   const folded =
     ordered.length === 0
       ? {
