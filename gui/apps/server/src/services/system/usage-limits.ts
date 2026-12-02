@@ -14,6 +14,7 @@ import {
 } from "../hosts/primary-host.js";
 import { resolvePluginProviderEnvHealth } from "../plugins/plugin-agent-contributions.js";
 import { resolveBridgeLaunchForProviderId } from "./provider-bridge-launch.js";
+import { isCloudroomLowMemoryMode } from "./low-memory-mode.js";
 import { mapProviderMaintenanceRequests } from "./provider-maintenance-concurrency.js";
 
 export async function getProviderUsageLimits(
@@ -22,6 +23,11 @@ export async function getProviderUsageLimits(
 ): Promise<ProviderUsageResponse> {
   const hostId = query.hostId ?? requirePrimaryHostId(deps);
   assertUsableHostId(deps, { hostId });
+  // Low-memory npx mode skips the all-provider usage fan-out on page load;
+  // explicit providerId queries still return usage.
+  if (isCloudroomLowMemoryMode() && query.providerId === undefined) {
+    return {};
+  }
   const registrations =
     query.providerId !== undefined
       ? (() => {

@@ -15,6 +15,7 @@ import {
   isHostUnavailableApiError,
 } from "../hosts/online-rpc.js";
 import { listSystemProviderInfos } from "./execution-options.js";
+import { isCloudroomLowMemoryMode } from "./low-memory-mode.js";
 import { resolveBridgeLaunchForProviderId } from "./provider-bridge-launch.js";
 import { mapProviderMaintenanceRequests } from "./provider-maintenance-concurrency.js";
 
@@ -98,6 +99,11 @@ export async function getProviderInstallations(
   args: { hostId: string; providerIds?: readonly string[] },
 ): Promise<ProviderCliStatusResponse> {
   const deadline = Date.now() + PROVIDER_INSTALLATION_STATUS_TIMEOUT_MS;
+  // Low-memory npx mode skips the all-provider installation fan-out on page
+  // load. Targeted providerIds checks still load the real CLI status.
+  if (isCloudroomLowMemoryMode() && args.providerIds === undefined) {
+    return {};
+  }
   // A targeted check needs only these installation probes, not discovery of every CLI.
   await deps.providerRegistry.whenRegistrationsSettled();
   const providers = args.providerIds

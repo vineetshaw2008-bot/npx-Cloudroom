@@ -2753,6 +2753,10 @@ export function createAgentRuntime(options: AgentRuntimeOptions): AgentRuntime {
       return providerProcesses.listRunningProviders();
     },
 
+    async shutdownIdleMaintenanceProviders() {
+      await providerProcesses.shutdownIdleMaintenanceProviders();
+    },
+
     getActiveTurnId(threadId) {
       return turnState.getActiveTurnId(threadId);
     },

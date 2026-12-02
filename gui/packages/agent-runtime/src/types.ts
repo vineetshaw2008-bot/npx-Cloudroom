@@ -361,6 +361,9 @@ export interface AgentRuntime {
 
   listRunningProviders(): string[];
 
+  /** Releases maintenance-only provider bridges while preserving provider sessions that own threads. */
+  shutdownIdleMaintenanceProviders?(): Promise<void>;
+
   getActiveTurnId(threadId: string): string | null;
 
   waitForActiveTurn(
