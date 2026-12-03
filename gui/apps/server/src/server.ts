@@ -575,7 +575,7 @@ export function createApp(
       });
     };
   app.get("/install/room-runtime.tgz", serveHostRuntimeTarball("room-runtime"));
-  // Compat alias for previously joined machines fetching the pre-rename tarball URL.
+  // Machines joined before the rename keep updating npm's bb-app package (#3421).
   app.get("/install/bb-app.tgz", serveHostRuntimeTarball("bb-app"));
   // Outside /api/v1 so the caller gate does not block the one-time exchange,
   // and before the static app routes so the HTML fallback cannot swallow it.
