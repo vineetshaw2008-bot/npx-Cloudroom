@@ -10,10 +10,16 @@ This repository is a personal/self-hosted distribution of [Cloudroom](https://gi
 
 ## Quick start
 
-Run Cloudroom locally with one command:
+Run the stable channel (recommended):
 
 ```bash
 npx cloudroom-npx@latest
+```
+
+Or run the nightly channel, built from the latest synced `npx` branch:
+
+```bash
+npx cloudroom-npx@nightly
 ```
 
 The launcher starts the web app, local server, and host daemon, then prints a one-time `open` URL in a `Cloudroom is ready` block:
@@ -56,6 +62,7 @@ Nightly releases move independently and never move `latest`. If a nightly build 
    ```bash
    npx cloudroom-npx@latest
    ```
+   Use `npx cloudroom-npx@nightly` to try the nightly channel instead.
 2. **Open the printed URL**: Open the `open` URL printed in the terminal to set your local caller cookie.
 3. **Choose or add a project**: Select a local repository or add an existing project folder.
 4. **Pick a provider and model**: Choose your configured provider (e.g. OpenCode) and model.
@@ -76,10 +83,11 @@ Nightly releases move independently and never move `latest`. If a nightly build 
 
 npm 12 blocks dependency install scripts by default. On Linux x64, the native modules ship prebuilt binaries, so the bare command works directly; any blocked-script warnings printed by npm do not prevent the app from running.
 
-The verified explicit command is:
+The verified explicit commands are:
 
 ```bash
 npx --allow-scripts=better-sqlite3,node-pty,@parcel/watcher cloudroom-npx@latest
+npx --allow-scripts=better-sqlite3,node-pty,@parcel/watcher cloudroom-npx@nightly
 ```
 
 Project `npm install --allow-scripts` is rejected by npm 12 with `EALLOWSCRIPTS`; for project-scoped installs, use `allowScripts` in `package.json` or `.npmrc`, or configure your user npm config:

@@ -4,8 +4,16 @@ Run Cloudroom locally with one command.
 
 ## Quick start
 
+Stable channel (recommended):
+
 ```bash
 npx cloudroom-npx@latest
+```
+
+Nightly channel, built from the latest synced `npx` branch:
+
+```bash
+npx cloudroom-npx@nightly
 ```
 
 Wait for the ready block, then open the `open` URL it prints, for example:
@@ -57,16 +65,23 @@ local npm cache, startup is faster.
 ## Install and run
 
 `npx` downloads and runs the package in one step; a global install is not
-needed.
+needed. Choose the stable channel:
 
 ```bash
 npx cloudroom-npx@latest
 ```
 
-On npm 12, the explicit native-script variant is:
+Or the nightly channel:
+
+```bash
+npx cloudroom-npx@nightly
+```
+
+On npm 12, the explicit native-script variants are:
 
 ```bash
 npx --allow-scripts=better-sqlite3,node-pty,@parcel/watcher cloudroom-npx@latest
+npx --allow-scripts=better-sqlite3,node-pty,@parcel/watcher cloudroom-npx@nightly
 ```
 
 ## Data folder and logs
@@ -90,12 +105,14 @@ with `BB_SERVER_PORT` and `BB_HOST_DAEMON_PORT`. The server binds
 ## npm 12
 
 npm 12 blocks dependency install scripts by default. On Linux x64 the native
-modules ship prebuilt binaries, so the bare `npx cloudroom-npx@latest` command
-still starts; npm 12 may print blocked-script warnings, and they do not stop
-the app. The verified explicit command is:
+modules ship prebuilt binaries, so the bare `npx cloudroom-npx@latest` and
+`npx cloudroom-npx@nightly` commands still start; npm 12 may print
+blocked-script warnings, and they do not stop the app. The verified explicit
+commands are:
 
 ```bash
 npx --allow-scripts=better-sqlite3,node-pty,@parcel/watcher cloudroom-npx@latest
+npx --allow-scripts=better-sqlite3,node-pty,@parcel/watcher cloudroom-npx@nightly
 ```
 
 Do not use `npm install --allow-scripts=...` for a project install; npm 12.2.3
