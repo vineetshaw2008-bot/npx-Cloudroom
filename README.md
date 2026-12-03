@@ -31,7 +31,7 @@ Cloudroom publishes two npm channels:
 | Channel | Command | Description |
 | --- | --- | --- |
 | **Stable (`latest`)** | `npx cloudroom-npx@latest` | Stable release, currently `0.1.0`. Recommended for everyday use. |
-| **Nightly (`nightly`)** | `npx cloudroom-npx@nightly` | Built from the `npx` branch, published daily after the upstream sync; may be unstable. |
+| **Nightly (`nightly`)** | `npx cloudroom-npx@nightly` | Built from the `npx` branch, published automatically after each hourly upstream sync; 03:00 UTC fallback; may be unstable. |
 
 Nightly releases move independently and never move `latest`. If a nightly build fails smoke tests, `nightly` stays on the previous working build.
 
@@ -92,7 +92,7 @@ npm config set allow-scripts=better-sqlite3,node-pty,@parcel/watcher --location=
 
 - **Stable**: `0.1.0` on npm `latest`.
 - **Nightly**: Automated from the latest synced `npx` branch.
-- **Upstream**: Forked from [davidondrej/cloudroom](https://github.com/davidondrej/cloudroom); kept current by the daily upstream-sync workflow.
+- **Upstream**: Forked from [davidondrej/cloudroom](https://github.com/davidondrej/cloudroom); kept current by the hourly upstream-sync workflow.
 - **Platform**: v1 is Linux x64 only (including WSL2).
 - **Memory footprint**: Cloudroom-only idle is ~451–475 MiB. The separate 512 MiB Cloudroom-only web-open target is not met (measured settled web-open is ~567–582 MiB). Single-agent peak full-tree memory across tested providers is ~1,121–1,522 MiB.
 

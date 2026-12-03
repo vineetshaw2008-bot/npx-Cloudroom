@@ -1,14 +1,20 @@
 # Channels:
 # - stable `latest`: published only by a manual workflow_dispatch with
-#   dry_run=false. Scheduled runs can never reach the `latest` tag.
-# - nightly `nightly`: published automatically every day from the default
-#   branch (`npx`) after the upstream sync finishes.
+#   dry_run=false. Scheduled and automated runs can never reach `latest`.
+# - nightly `nightly`: published from the exact commit that sync-upstream.yml
+#   just merged. A successful publish moves the lightweight `nightly-latest`
+#   Git tag to that commit.
 #
-# Timeline (GitHub Actions cron uses UTC; IST is Asia/Calcutta):
-# - upstream sync: 01:15 UTC (06:45 IST) in sync-upstream.yml
-# - nightly publish: 03:00 UTC (08:30 IST) in this workflow
+# Flow (GitHub Actions cron uses UTC; IST is Asia/Calcutta):
+# - sync-upstream.yml runs hourly at :15. It merges upstream main into npx,
+#   pushes, then dispatches this workflow with commit_sha=<exact merge SHA>,
+#   npm_tag=nightly, dry_run=false, automated=true.
+# - This workflow resolves that SHA in `prepare`, checks nightly-latest, and
+#   skips build/publish when the tag already points at it.
+# - The 03:00 UTC (08:30 IST) schedule is a fallback safety net.
 #
-# Scheduled runs check out the repository's current default branch (`npx`).
+# Build, smoke, and publish always check out the resolved commit; GITHUB_SHA
+# is the dispatching ref tip and is never used as the build identity.
 name: Publish cloudroom-npx
 
 on:
@@ -23,18 +29,27 @@ on:
         description: Build, smoke, and upload only
         type: boolean
         default: true
+      commit_sha:
+        description: Exact 40-character commit SHA to publish (optional)
+        type: string
+        required: false
+        default: ""
+      automated:
+        description: Set by sync-upstream; skip when nightly-latest already matches
+        type: boolean
+        default: false
   schedule:
-    # GitHub Actions cron is UTC. Upstream sync runs at 01:15 UTC (06:45 IST);
-    # this nightly publish runs at 03:00 UTC (08:30 IST). Stable `latest` is
+    # GitHub Actions cron is UTC. This is a fallback only: the normal path is
+    # the hourly sync dispatching the exact commit. Stable `latest` is
     # manual-only (workflow_dispatch with dry_run=false); it has no schedule.
     - cron: "0 3 * * *"
 
 permissions:
   contents: read
 
-# Every nightly run (scheduled or manual) shares one group so two runs cannot
-# move the nightly tag at once. Stable runs use a per-run group and never wait
-# on the nightly cron.
+# Every nightly run (scheduled, manual, or automated) shares one group so two
+# runs cannot move the nightly tag at once. Stable runs use a per-run group and
+# never wait on the nightly cron.
 concurrency:
   group: publish-npx-${{ (github.event_name == 'schedule' || inputs.npm_tag == 'nightly') && 'nightly' || github.run_id }}
   cancel-in-progress: false
@@ -42,24 +57,142 @@ concurrency:
 env:
   RELEASE_NPM_TAG: ${{ github.event_name == 'schedule' && 'nightly' || inputs.npm_tag }}
   RELEASE_DRY_RUN: ${{ github.event_name == 'schedule' && 'false' || inputs.dry_run }}
+  RELEASE_AUTOMATED: ${{ github.event_name == 'schedule' && 'true' || inputs.automated }}
 
 jobs:
+  prepare:
+    name: Resolve the publish target
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    outputs:
+      commit_sha: ${{ steps.target.outputs.commit_sha }}
+      short_sha: ${{ steps.target.outputs.short_sha }}
+      skip: ${{ steps.target.outputs.skip }}
+      reason: ${{ steps.target.outputs.reason }}
+    steps:
+      - name: Checkout the default branch
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Resolve the exact commit and check nightly-latest
+        id: target
+        env:
+          INPUT_SHA: ${{ inputs.commit_sha }}
+          NPM_TAG: ${{ env.RELEASE_NPM_TAG }}
+          AUTOMATED: ${{ env.RELEASE_AUTOMATED }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+
+          git fetch origin "+refs/heads/${DEFAULT_BRANCH}:refs/remotes/origin/${DEFAULT_BRANCH}" --prune
+
+          if [ -n "${INPUT_SHA}" ]; then
+            if ! [[ "${INPUT_SHA}" =~ ^[0-9a-f]{40}$ ]]; then
+              echo "::error::commit_sha must be a full lowercase 40-character Git SHA, got '${INPUT_SHA}'."
+              exit 1
+            fi
+            target="${INPUT_SHA}"
+          elif [ "${GITHUB_EVENT_NAME}" = "schedule" ]; then
+            # Scheduled fallback builds the current default-branch tip.
+            target="$(git rev-parse "origin/${DEFAULT_BRANCH}")"
+          else
+            # Manual dispatch without commit_sha builds the dispatched ref.
+            target="${GITHUB_SHA}"
+          fi
+
+          if ! git cat-file -e "${target}^{commit}" 2>/dev/null; then
+            echo "::error::Commit ${target} is not present after checkout."
+            exit 1
+          fi
+          target="$(git rev-parse "${target}^{commit}")"
+
+          if ! git merge-base --is-ancestor "${target}" "origin/${DEFAULT_BRANCH}"; then
+            echo "::error::Commit ${target} is not an ancestor of origin/${DEFAULT_BRANCH}; refusing to publish it."
+            exit 1
+          fi
+
+          tag_error="$(mktemp)"
+          tag_sha=""
+          if tag_sha="$(gh api "repos/${GH_REPO}/git/ref/tags/nightly-latest" \
+            --jq '.object.sha' 2>"${tag_error}")"; then
+            :
+          elif grep -q 'HTTP 404' "${tag_error}"; then
+            tag_sha=""
+          else
+            cat "${tag_error}" >&2
+            echo "::error::Could not read the nightly-latest tag."
+            exit 1
+          fi
+
+          if [ "${NPM_TAG}" = "nightly" ] && [ -n "${tag_sha}" ]; then
+            compare_status="$(gh api \
+              "repos/${GH_REPO}/compare/${tag_sha}...${target}" \
+              --jq '.status')"
+            case "${compare_status}" in
+              ahead|identical) ;;
+              *)
+                echo "::error::Target ${target} is ${compare_status} relative to nightly-latest ${tag_sha}; refusing to move nightly backwards."
+                exit 1
+                ;;
+            esac
+          fi
+
+          skip="false"
+          reason="manual or non-nightly publish"
+          if [ "${NPM_TAG}" = "nightly" ] && [ "${AUTOMATED}" = "true" ]; then
+            if [ "${tag_sha}" = "${target}" ]; then
+              skip="true"
+              reason="nightly-latest already points at ${target}"
+            else
+              reason="nightly-latest is ${tag_sha:-missing}; target is ${target}"
+            fi
+          fi
+
+          short_sha="$(git rev-parse --short=12 "${target}")"
+          {
+            echo "## Publish target"
+            echo
+            echo "- commit: \`${target}\`"
+            echo "- short: \`${short_sha}\`"
+            echo "- npm tag: \`${NPM_TAG}\`"
+            echo "- automated: \`${AUTOMATED}\`"
+            echo "- nightly-latest: \`${tag_sha:-missing}\`"
+            echo "- skip: \`${skip}\` (${reason})"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+          {
+            echo "commit_sha=${target}"
+            echo "short_sha=${short_sha}"
+            echo "skip=${skip}"
+            echo "reason=${reason}"
+          } >> "$GITHUB_OUTPUT"
+
   build-and-smoke:
     name: Build and smoke
+    needs: prepare
     # Forks inherit the schedule. Skip scheduled builds unless the repository
     # opted in with ENABLE_NIGHTLY=true; manual dispatch still works everywhere.
-    if: ${{ github.event_name != 'schedule' || vars.ENABLE_NIGHTLY == 'true' }}
+    # Also skip when the exact commit already produced the live nightly.
+    if: >-
+      ${{ needs.prepare.outputs.skip != 'true'
+      && (github.event_name != 'schedule' || vars.ENABLE_NIGHTLY == 'true') }}
     runs-on: ubuntu-latest
     timeout-minutes: 60
     outputs:
       version: ${{ steps.version.outputs.version }}
       tarball_name: ${{ steps.pack.outputs.tarball_name }}
     steps:
-      - name: Checkout repository
+      - name: Checkout the exact commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          # Scheduled runs always build the current default branch (`npx`).
-          ref: ${{ github.event_name == 'schedule' && github.event.repository.default_branch || github.ref }}
+          ref: ${{ needs.prepare.outputs.commit_sha }}
           persist-credentials: false
 
       - name: Set up Node.js
@@ -148,10 +281,14 @@ jobs:
           test -f "$tarball_name"
           tarball_path="${GITHUB_WORKSPACE}/gui/packages/room-runtime/dist-publish/${tarball_name}"
           tarball_size="$(stat -c %s "$tarball_path")"
-          echo "tarball_name=${tarball_name}" >> "$GITHUB_OUTPUT"
-          echo "TARBALL_PATH=${tarball_path}" >> "$GITHUB_ENV"
-          echo "TARBALL_NAME=${tarball_name}" >> "$GITHUB_ENV"
-          echo "TARBALL_SIZE=${tarball_size}" >> "$GITHUB_ENV"
+          {
+            echo "tarball_name=${tarball_name}"
+          } >> "$GITHUB_OUTPUT"
+          {
+            echo "TARBALL_PATH=${tarball_path}"
+            echo "TARBALL_NAME=${tarball_name}"
+            echo "TARBALL_SIZE=${tarball_size}"
+          } >> "$GITHUB_ENV"
           ls -l "$tarball_path"
 
       - name: Smoke the tarball on Node 22
@@ -163,6 +300,7 @@ jobs:
           VERSION: ${{ steps.version.outputs.version }}
           NPM_TAG: ${{ env.RELEASE_NPM_TAG }}
           TARBALL_NAME: ${{ steps.pack.outputs.tarball_name }}
+          TARGET_SHA: ${{ needs.prepare.outputs.commit_sha }}
         run: |
           set -euo pipefail
           size_mib="$(node -e 'process.stdout.write((Number(process.argv[1]) / 1024 / 1024).toFixed(1))' "$TARBALL_SIZE")"
@@ -171,7 +309,7 @@ jobs:
             echo
             echo "- version: \`$VERSION\`"
             echo "- npm tag: \`$NPM_TAG\`"
-            echo "- commit: \`$GITHUB_SHA\`"
+            echo "- commit: \`$TARGET_SHA\`"
             echo "- tarball: \`$TARBALL_NAME\`"
             echo "- size: ${TARBALL_SIZE} bytes (${size_mib} MiB)"
             echo "- node: \`$(node --version)\`"
@@ -188,15 +326,14 @@ jobs:
 
   smoke-node24:
     name: Smoke on Node 24
-    needs: build-and-smoke
+    needs: [prepare, build-and-smoke]
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
-      - name: Checkout repository
+      - name: Checkout the exact commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          # Keep the smoke commit identical to the build job for scheduled runs.
-          ref: ${{ github.event_name == 'schedule' && github.event.repository.default_branch || github.ref }}
+          ref: ${{ needs.prepare.outputs.commit_sha }}
           persist-credentials: false
 
       - name: Set up Node.js 24
@@ -233,7 +370,7 @@ jobs:
 
   publish:
     name: Publish to npm
-    needs: [build-and-smoke, smoke-node24]
+    needs: [prepare, build-and-smoke, smoke-node24]
     # Equivalent to RELEASE_DRY_RUN == 'false' plus the fork guard: scheduled
     # runs always target nightly and publish for real, while manual runs need
     # dry_run=false. The env context is not available in a job-level if.
@@ -248,11 +385,10 @@ jobs:
     outputs:
       version: ${{ steps.version.outputs.version }}
     steps:
-      - name: Checkout repository
+      - name: Checkout the exact commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          # Publish the exact commit that produced the tested tarball.
-          ref: ${{ github.event_name == 'schedule' && github.event.repository.default_branch || github.ref }}
+          ref: ${{ needs.prepare.outputs.commit_sha }}
           persist-credentials: false
 
       - name: Set up Node.js
@@ -388,6 +524,7 @@ jobs:
         env:
           VERSION: ${{ steps.version.outputs.version }}
           NPM_TAG: ${{ env.RELEASE_NPM_TAG }}
+          TARGET_SHA: ${{ needs.prepare.outputs.commit_sha }}
         run: |
           set -euo pipefail
           # Show both channels. The stable query is best-effort so a nightly
@@ -410,7 +547,7 @@ jobs:
             echo
             echo "- version: \`$VERSION\`"
             echo "- npm tag: \`$NPM_TAG\`"
-            echo "- commit: \`$GITHUB_SHA\`"
+            echo "- commit: \`$TARGET_SHA\`"
             echo "- tarball: \`$TARBALL_NAME\`"
             echo ""
             echo "- stable latest: \`${stable_latest}\`"
@@ -419,9 +556,13 @@ jobs:
 
   verify-publish:
     name: Verify the npm release
-    needs: publish
+    needs: [prepare, publish]
     runs-on: ubuntu-latest
     timeout-minutes: 50
+    permissions:
+      contents: write   # move the nightly-latest tag
+    env:
+      TARGET_SHA: ${{ needs.prepare.outputs.commit_sha }}
     steps:
       - name: Set up Node.js
         uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
@@ -455,6 +596,47 @@ jobs:
           echo "::error::Timed out after 40 minutes waiting for cloudroom-npx@${VERSION} to appear on npm tag ${NPM_TAG}."
           exit 1
 
+      - name: Move the nightly-latest tag
+        if: ${{ env.RELEASE_NPM_TAG == 'nightly' && env.RELEASE_DRY_RUN == 'false' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+
+          tag="nightly-latest"
+          api="repos/${GH_REPO}/git"
+          moved=false
+          for attempt in 1 2 3; do
+            if gh api "${api}/ref/tags/${tag}" >/dev/null 2>&1; then
+              if gh api --method PATCH "${api}/refs/tags/${tag}" \
+                -f sha="${TARGET_SHA}" -F force=true >/dev/null; then
+                moved=true
+                break
+              fi
+            else
+              if gh api --method POST "${api}/refs" \
+                -f ref="refs/tags/${tag}" -f sha="${TARGET_SHA}" >/dev/null; then
+                moved=true
+                break
+              fi
+            fi
+            echo "Could not move ${tag} on attempt ${attempt}; retrying."
+            sleep "$((attempt * 5))"
+          done
+
+          if [ "${moved}" != "true" ]; then
+            echo "::error::Could not move ${tag} to ${TARGET_SHA}."
+            exit 1
+          fi
+
+          actual="$(gh api "${api}/ref/tags/${tag}" --jq '.object.sha')"
+          if [ "${actual}" != "${TARGET_SHA}" ]; then
+            echo "::error::${tag} points at ${actual}, expected ${TARGET_SHA}."
+            exit 1
+          fi
+          echo "${tag} -> ${TARGET_SHA}"
+
       - name: Summarize both channels
         env:
           VERSION: ${{ needs.publish.outputs.version }}
@@ -479,7 +661,7 @@ jobs:
           {
             echo "## cloudroom-npx verify summary"
             echo
-            echo "- commit: \`$GITHUB_SHA\`"
+            echo "- commit: \`$TARGET_SHA\`"
             echo "- published npm tag: \`$NPM_TAG\`"
             echo ""
             echo "- stable latest: \`${stable_latest}\`"
