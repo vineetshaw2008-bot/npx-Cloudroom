@@ -27,10 +27,9 @@ one.
 | Channel | Command | Description |
 | --- | --- | --- |
 | **Stable (`latest`)** | `npx cloudroom-npx@latest` | Stable release, currently `0.1.0`. Recommended for everyday use. |
-| **Nightly (`nightly`)** | `npx cloudroom-npx@nightly` | Built from the fork's `npx` branch, auto-published daily after the upstream sync; may be unstable. |
+| **Nightly (`nightly`)** | `npx cloudroom-npx@nightly` | Built from the fork's `npx` branch, published automatically after each hourly upstream sync; 03:00 UTC fallback; may be unstable. |
 
-Nightly releases move independently and never move `latest`. The `nightly` badge
-may show no version until the first nightly publish.
+Nightly releases move independently and never move `latest`.
 
 To update, run the same command again. npx resolves the tag at run time, so it
 fetches the version the tag points to now. If that version is already in the
