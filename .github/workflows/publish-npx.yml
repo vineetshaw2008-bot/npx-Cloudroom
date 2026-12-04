@@ -6,9 +6,10 @@
 #   Git tag to that commit.
 #
 # Flow (GitHub Actions cron uses UTC; IST is Asia/Calcutta):
-# - sync-upstream.yml runs hourly at :15. It merges upstream main into npx,
-#   pushes, then dispatches this workflow with commit_sha=<exact merge SHA>,
-#   npm_tag=nightly, dry_run=false, automated=true.
+# - sync-upstream.yml runs on a 24-hour self-dispatch chain (the daily cron is
+#   a backup). It merges upstream main into npx, pushes, then dispatches this
+#   workflow with commit_sha=<exact merge SHA>, npm_tag=nightly, dry_run=false,
+#   automated=true.
 # - This workflow resolves that SHA in `prepare`, checks nightly-latest, and
 #   skips build/publish when the tag already points at it.
 # - The 03:00 UTC (08:30 IST) schedule is a fallback safety net.
@@ -40,7 +41,7 @@ on:
         default: false
   schedule:
     # GitHub Actions cron is UTC. This is a fallback only: the normal path is
-    # the hourly sync dispatching the exact commit. Stable `latest` is
+    # the sync chain dispatching the exact commit. Stable `latest` is
     # manual-only (workflow_dispatch with dry_run=false); it has no schedule.
     - cron: "0 3 * * *"
 

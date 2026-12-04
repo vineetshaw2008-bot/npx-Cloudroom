@@ -24,8 +24,8 @@ npx cloudroom-npx@nightly
 ```
 
 - Resolves the npm `nightly` dist-tag.
-- Built from the fork's `npx` branch after each hourly upstream sync (03:00 UTC
-  fallback).
+- Built from the fork's `npx` branch after each upstream sync (the sync chain
+  checks daily; 03:00 UTC fallback).
 - May be unstable.
 - Moves independently of `latest`.
 - Uses the same smoke gate before publishing.
@@ -136,7 +136,7 @@ on:
         type: boolean
         default: false
   schedule:
-    # Fallback only: the normal path is the hourly sync dispatching the exact
+    # Fallback only: the normal path is the sync chain dispatching the exact
     # commit. Stable `latest` has no schedule.
     - cron: "0 3 * * *"
 ```
@@ -267,10 +267,11 @@ works if the variable is unset.
 ## 7. Nightly details
 
 - The normal path is:
-  1. `sync-upstream.yml` runs hourly at `:15`, merges upstream `main` into
-     `npx`, pushes the merge, and dispatches `publish-npx.yml` with
-     `commit_sha=<exact merge SHA>`, `npm_tag=nightly`, `dry_run=false`, and
-     `automated=true`.
+  1. `sync-upstream.yml` runs on a 24-hour self-dispatch chain (a manual start,
+     then four 5h55m hops; a daily `:15` cron is the backup). It merges
+     upstream `main` into `npx`, pushes the merge, and dispatches
+     `publish-npx.yml` with `commit_sha=<exact merge SHA>`, `npm_tag=nightly`,
+     `dry_run=false`, and `automated=true`.
   2. `prepare` resolves that exact SHA, reads `nightly-latest`, and sets
      `skip=true` when the tag already points at the target. A skipped
      automated nightly finishes green without building or publishing.
@@ -307,8 +308,10 @@ works if the variable is unset.
 with `davidondrej/cloudroom` `main` and starts the exact-commit nightly chain.
 The merge/push/dispatch logic lives in `.github/scripts/sync-upstream.sh`.
 
-- Schedule: hourly at `:15` UTC. GitHub may delay scheduled runs; the 03:00 UTC
-  publish remains the fallback.
+- Trigger: a 24-hour self-dispatch chain (four 5h55m hops) started once by a
+  manual `workflow_dispatch`. GitHub's scheduler has been dropping or delaying
+  scheduled runs since August 2026, so the `15 1 * * *` cron is a backup only;
+  the 03:00 UTC publish remains the fallback.
 - Clean merge: the workflow commits `Sync upstream Cloudroom <sha> (<date>)`,
   pushes it to `origin/npx`, then dispatches `publish-npx.yml` with
   `commit_sha=<exact merge SHA>`, `npm_tag=nightly`, `dry_run=false`, and
@@ -317,7 +320,7 @@ The merge/push/dispatch logic lives in `.github/scripts/sync-upstream.sh`.
   without dispatching. If the tag is missing or stale, it dispatches the exact
   current `HEAD` to heal a failed or rolled-out publish.
 - Tag recovery: a missing tag or a publish that failed before tagging is
-  retried by the next hourly sync; the merge is already pushed, so no data is
+  retried by the next sync cycle; the merge is already pushed, so no data is
   lost.
 - Conflict: the workflow aborts the merge, lists the conflicting files in the
   job summary, opens or updates the `Upstream sync conflict` issue with the
@@ -359,10 +362,10 @@ The merge/push/dispatch logic lives in `.github/scripts/sync-upstream.sh`.
   let a later run publish a new run-id version.
 - If the tag update fails after npm verification, npm is live and the tag is
   stale. Verify npm and move `nightly-latest` to the exact target manually
-  before the next hourly run, otherwise the next run will publish a duplicate
+  before the next sync cycle, otherwise the next run will publish a duplicate
   version.
 - If the sync cannot dispatch the publish, it exits non-zero and the next
-  hourly run retries because the tag is still stale. The merge is already
+  sync cycle retries because the tag is still stale. The merge is already
   pushed, so nothing is lost.
 - `prepare` rejects a target that is `behind` or `diverged` from
   `nightly-latest`; the tag never moves backwards. If a backward move is
