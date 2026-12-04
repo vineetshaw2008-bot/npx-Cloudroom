@@ -280,6 +280,10 @@ works if the variable is unset.
   4. `verify-publish` waits for npm, then moves the lightweight `nightly-latest`
      Git tag to the exact target SHA. The tag never moves before npm
      verification and never moves backwards.
+- The fork keeps its own `.github/workflows/`. `GITHUB_TOKEN` cannot push
+  workflow-file edits without the GitHub App `workflows` permission, which the
+  Actions token cannot be granted, so the sync restores the fork's CI
+  workflows before committing. All other upstream files merge normally.
 - The 03:00 UTC schedule is a fallback. It targets the current `npx` tip and
   `prepare` skips it when `nightly-latest` already points there.
 - The version scheme is unchanged:

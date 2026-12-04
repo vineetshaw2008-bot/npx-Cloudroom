@@ -2,6 +2,11 @@
 # Merge davidondrej/cloudroom main into the fork's default branch and ask
 # publish-npx.yml to publish that exact commit. The workflow fetches
 # upstream/main and provides the environment documented below.
+#
+# The fork keeps its own .github/workflows. GITHUB_TOKEN is a GitHub App token
+# and cannot push workflow-file edits without the "workflows" permission, which
+# the Actions token cannot be granted. Upstream code and docs merge normally;
+# upstream CI workflow edits are intentionally left out.
 set -euo pipefail
 
 : "${DEFAULT_BRANCH:?DEFAULT_BRANCH is required}"
@@ -176,6 +181,12 @@ else
     summary "- conflict issue: ${issue_result}"
     exit 1
   fi
+
+  # GITHUB_TOKEN cannot push changes to workflow files. Keep the fork's CI
+  # workflows exactly as they were before the merge; merge everything else.
+  git rm -r -f --quiet --ignore-unmatch .github/workflows
+  git checkout "${before_sha}" -- .github/workflows
+  echo "Keeping the fork's .github/workflows unchanged."
 
   commit_message="Sync upstream Cloudroom ${upstream_short} (${today})"
   if ! git commit --allow-empty \
