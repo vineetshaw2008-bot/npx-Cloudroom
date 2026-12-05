@@ -454,6 +454,41 @@ describe("consumer-specific config", () => {
     ).toThrow(/ROOM_SERVER_BIND_HOST/u);
   });
 
+  it("defaults caller auth to required", () => {
+    const serverConfig = loadServerConfig({
+      env: createServerRuntimeEnv({ ROOM_CALLER_AUTH: undefined }),
+    });
+
+    expect(serverConfig.ROOM_CALLER_AUTH).toBe("required");
+  });
+
+  it("honors the explicit local caller auth mode", () => {
+    expect(
+      loadServerConfig({
+        env: createServerRuntimeEnv({ ROOM_CALLER_AUTH: "local" }),
+      }).ROOM_CALLER_AUTH,
+    ).toBe("local");
+  });
+
+  it("honors the legacy caller auth variable", () => {
+    expect(
+      loadServerConfig({
+        env: createServerRuntimeEnv({
+          ROOM_CALLER_AUTH: undefined,
+          BB_CALLER_AUTH: "local",
+        }),
+      }).ROOM_CALLER_AUTH,
+    ).toBe("local");
+  });
+
+  it("rejects an invalid caller auth mode", () => {
+    expect(() =>
+      loadServerConfig({
+        env: createServerRuntimeEnv({ ROOM_CALLER_AUTH: "open" }),
+      }),
+    ).toThrow(/ROOM_CALLER_AUTH.*local.*required/u);
+  });
+
   it("parses the placeholder feature flag from env", () => {
     const serverConfig = loadServerConfig({
       env: createServerRuntimeEnv({

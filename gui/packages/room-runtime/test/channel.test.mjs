@@ -253,8 +253,29 @@ describe("launcher environment", () => {
       BB_HOST_DAEMON_PORT: "42887",
       BB_SERVER_BIND_HOST: "127.0.0.1",
       BB_SERVER_PORT: "51886",
+      ROOM_CALLER_AUTH: "local",
       ROOM_SERVER_BIND_HOST: "127.0.0.1",
     });
+  });
+
+  it("keeps explicit caller auth settings and defaults new installs to local", () => {
+    const config = resolveLauncherConfig({
+      version: "0.1.1-nightly.1.1",
+      env: {},
+      homeDir: "/home/tester",
+    });
+
+    const explicit = { ROOM_CALLER_AUTH: "required" };
+    applyLauncherConfig(explicit, config);
+    expect(explicit.ROOM_CALLER_AUTH).toBe("required");
+
+    const legacy = { BB_CALLER_AUTH: "required" };
+    applyLauncherConfig(legacy, config);
+    expect(legacy.ROOM_CALLER_AUTH).toBe("required");
+
+    const defaults = {};
+    applyLauncherConfig(defaults, config);
+    expect(defaults.ROOM_CALLER_AUTH).toBe("local");
   });
 });
 

@@ -45,6 +45,7 @@ function createLauncherPackage(version) {
       "  BB_HOST_DAEMON_PORT: process.env.BB_HOST_DAEMON_PORT,",
       "  BB_SERVER_BIND_HOST: process.env.BB_SERVER_BIND_HOST,",
       "  BB_SERVER_PORT: process.env.BB_SERVER_PORT,",
+      "  ROOM_CALLER_AUTH: process.env.ROOM_CALLER_AUTH,",
       "  ROOM_SERVER_BIND_HOST: process.env.ROOM_SERVER_BIND_HOST,",
       "}));",
       "",
@@ -98,8 +99,39 @@ describe("cloudroom-npx launcher channel behavior", () => {
       BB_HOST_DAEMON_PORT: "42887",
       BB_SERVER_BIND_HOST: "127.0.0.1",
       BB_SERVER_PORT: "42886",
+      ROOM_CALLER_AUTH: "local",
       ROOM_SERVER_BIND_HOST: "127.0.0.1",
     });
+  });
+
+  it("keeps an explicit required caller auth mode", () => {
+    const { launcherPath, root } = createLauncherPackage("0.1.1-nightly.42.1");
+    const homeDir = join(root, "home");
+    mkdirSync(homeDir);
+
+    const result = runLauncher({
+      env: launcherEnv(homeDir, { ROOM_CALLER_AUTH: "required" }),
+      launcherPath,
+      root,
+    });
+
+    expect(result.status).toBe(0);
+    expect(JSON.parse(result.stdout).ROOM_CALLER_AUTH).toBe("required");
+  });
+
+  it("honors the legacy caller auth override", () => {
+    const { launcherPath, root } = createLauncherPackage("0.1.1-nightly.42.1");
+    const homeDir = join(root, "home");
+    mkdirSync(homeDir);
+
+    const result = runLauncher({
+      env: launcherEnv(homeDir, { BB_CALLER_AUTH: "required" }),
+      launcherPath,
+      root,
+    });
+
+    expect(result.status).toBe(0);
+    expect(JSON.parse(result.stdout).ROOM_CALLER_AUTH).toBe("required");
   });
 
   it("keeps stable on the existing data folder and ports", () => {

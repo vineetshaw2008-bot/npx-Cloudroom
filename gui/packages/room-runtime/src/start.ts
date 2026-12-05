@@ -11,10 +11,14 @@ import {
 } from "@cloudroom/config/app-runtime-file";
 import {
   BROWSER_AUTH_PATH,
+  DEFAULT_CALLER_AUTH_MODE,
   startLocalCallerProof,
   type StartedCallerProof,
 } from "@cloudroom/config/caller-proof";
-import { parseServerBindHost } from "@cloudroom/config/server";
+import {
+  parseCallerAuthMode,
+  parseServerBindHost,
+} from "@cloudroom/config/server";
 import { ROOM_LOOPBACK_HOST } from "@cloudroom/config/runtime";
 import {
   assertArtifacts,
@@ -228,6 +232,15 @@ export function browserAuthUrl(listenerUrl: string, proof: StartedCallerProof): 
   return url.href;
 }
 
+/** Local trust is the launcher default; explicit settings still win. */
+export function callerAuthModeFromEnv(
+  env: NodeJS.ProcessEnv,
+): ReturnType<typeof parseCallerAuthMode> {
+  return parseCallerAuthMode(
+    env.ROOM_CALLER_AUTH ?? env.BB_CALLER_AUTH ?? DEFAULT_CALLER_AUTH_MODE,
+  );
+}
+
 export interface ReadyOutputArgs {
   context: AppContext;
   listenerUrl: string;
@@ -360,16 +373,21 @@ export async function runApp(cliArgs: string[] = process.argv.slice(2), options:
       return await failStartup("daemon", "Host daemon failed to start", error);
     }
     endStep(green("✓"), "Host daemon running");
-    // A one-time URL that gives this browser the local caller cookie. It must
-    // not hold up the ready block if the local fetch gets stuck.
-    const callerProof = await startLocalCallerProof({
-      baseUrl: context.serverUrl,
-      signal: AbortSignal.timeout(5_000),
-    });
-    const openUrl =
-      callerProof === null ? undefined : browserAuthUrl(listenerUrl, callerProof);
-    if (callerProof === null) {
-      log(yellow("!"), "Browser sign-in URL unavailable; restart to get a fresh one");
+    // Local trust needs no browser credential: the app loads the bare URL.
+    // Required mode keeps the one-time proof URL that sets the caller cookie.
+    const callerAuthMode = callerAuthModeFromEnv(serverEnv);
+    let openUrl: string | undefined;
+    if (callerAuthMode === "required") {
+      // It must not hold up the ready block if the local fetch gets stuck.
+      const callerProof = await startLocalCallerProof({
+        baseUrl: context.serverUrl,
+        signal: AbortSignal.timeout(5_000),
+      });
+      openUrl =
+        callerProof === null ? undefined : browserAuthUrl(listenerUrl, callerProof);
+      if (callerProof === null) {
+        log(yellow("!"), "Browser sign-in URL unavailable; restart to get a fresh one");
+      }
     }
     printReady(context, listenerUrl, openUrl);
 

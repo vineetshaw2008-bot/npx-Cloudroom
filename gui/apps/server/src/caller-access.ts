@@ -6,6 +6,7 @@ import {
   CALLER_PROOF_TIMED_OUT_MESSAGE,
   CALLER_TOKEN_COOKIE,
   CALLER_TOKEN_HEADER,
+  type CallerAuthMode,
   type CallerPeer,
   type CallerProofIssuer,
 } from "@cloudroom/config/caller-proof";
@@ -105,6 +106,25 @@ export function loopbackPeer(context: Pick<Context, "env">): CallerPeer | null {
 
 export function isTrustedCaller(context: CallerTrustReader): boolean {
   return context.get(CALLER_TRUSTED_CONTEXT_KEY) === true;
+}
+
+// Local mode trusts a caller only when the request crossed a loopback socket
+// on both ends. Checking remoteAddress too keeps a localhost reverse proxy from
+// turning into remote access. Requests without a socket are in-process calls,
+// which cannot arrive from another machine.
+export function isLocalTrustedCaller(
+  context: Pick<Context, "env">,
+  mode: CallerAuthMode,
+): boolean {
+  if (mode !== "local") return false;
+  const socket = incomingSocket(context);
+  if (socket === undefined) return true;
+  return (
+    socket.localAddress !== undefined &&
+    isLoopbackAddress(socket.localAddress) &&
+    socket.remoteAddress !== undefined &&
+    isLoopbackAddress(socket.remoteAddress)
+  );
 }
 
 // `busy`: an open read whose OS user check got no answer, so the caller is

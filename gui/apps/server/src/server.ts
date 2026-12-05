@@ -11,6 +11,7 @@ import { performance } from "node:perf_hooks";
 import { extname, join, resolve } from "node:path";
 import { Hono } from "hono";
 import { terminalWebSocketQuerySchema } from "@cloudroom/server-contract";
+import { BROWSER_AUTH_PATH } from "@cloudroom/config/caller-proof";
 import { compress } from "hono/compress";
 import { cors } from "hono/cors";
 import type { ServerAppDeps } from "./types.js";
@@ -121,6 +122,7 @@ import {
   captureCallerTrust,
   checkOpenWithoutCallerProof,
   isTrustedCaller,
+  isLocalTrustedCaller,
   loopbackPeer,
   PLUGIN_WIRE_HTTP_PATH,
   registerBrowserAuthRoute,
@@ -579,7 +581,12 @@ export function createApp(
   app.get("/install/bb-app.tgz", serveHostRuntimeTarball("bb-app"));
   // Outside /api/v1 so the caller gate does not block the one-time exchange,
   // and before the static app routes so the HTML fallback cannot swallow it.
-  registerBrowserAuthRoute(app, deps.callerProofs);
+  // Local mode has no browser credential to redeem.
+  if (deps.config.callerAuthMode === "required") {
+    registerBrowserAuthRoute(app, deps.callerProofs);
+  } else {
+    app.get(BROWSER_AUTH_PATH, (context) => context.notFound());
+  }
   app.use("/api/v1/*", async (context, next) => {
     const startedAt = performance.now();
     await next();
@@ -611,6 +618,7 @@ export function createApp(
     if (problem !== null) {
       throw new ApiError(problem.status, "forbidden_origin", problem.error);
     }
+    if (isLocalTrustedCaller(context, deps.config.callerAuthMode)) return next();
     if (isTrustedCaller(context)) return next();
     const access = await checkOpenWithoutCallerProof(
       context.req.method,
@@ -774,7 +782,9 @@ export function createApp(
     catalog: pluginCatalogService,
     plugins: pluginService,
   });
-  registerCallerProofRoutes(publicApi, deps.callerProofs);
+  if (deps.config.callerAuthMode === "required") {
+    registerCallerProofRoutes(publicApi, deps.callerProofs);
+  }
   registerProjectRoutes(publicApi, deps);
   registerThreadSectionRoutes(publicApi, deps);
   registerFileRoutes(publicApi, deps);
@@ -820,6 +830,7 @@ export function createApp(
         false,
       );
     }
+    if (isLocalTrustedCaller(context, deps.config.callerAuthMode)) return;
     assertTrustedCaller(context);
   };
 

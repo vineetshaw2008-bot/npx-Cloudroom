@@ -51,6 +51,7 @@ import type {
 } from "../src/processes.js";
 import {
   browserAuthUrl,
+  callerAuthModeFromEnv,
   formatReadyOutput,
   runApp,
   stopAll,
@@ -1331,6 +1332,27 @@ describe("bb-app launcher", () => {
     const noProof = plain(formatReadyOutput({ context, listenerUrl }));
     expect(noProof).toContain("app");
     expect(noProof).not.toContain("open");
+  });
+
+  it("resolves launcher caller auth with a required fallback and explicit overrides", () => {
+    expect(callerAuthModeFromEnv({})).toBe("required");
+    expect(callerAuthModeFromEnv({ ROOM_CALLER_AUTH: "local" })).toBe("local");
+    expect(callerAuthModeFromEnv({ BB_CALLER_AUTH: "required" })).toBe(
+      "required",
+    );
+    expect(
+      callerAuthModeFromEnv({
+        BB_CALLER_AUTH: "required",
+        ROOM_CALLER_AUTH: "local",
+      }),
+    ).toBe("local");
+
+    const context = createTestStartContext();
+    const localEnv = createServerEnv(context, { ROOM_CALLER_AUTH: "local" });
+    expect(callerAuthModeFromEnv(localEnv)).toBe("local");
+    expect(() =>
+      callerAuthModeFromEnv({ ROOM_CALLER_AUTH: "open" }),
+    ).toThrow(/ROOM_CALLER_AUTH/u);
   });
 });
 

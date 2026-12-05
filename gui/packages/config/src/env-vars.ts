@@ -10,6 +10,7 @@ import {
   parseAppSurface,
   type AppSurface,
 } from "./app-surface.js";
+import { CALLER_AUTH_MODES, type CallerAuthMode } from "./caller-proof.js";
 import {
   validateInferenceFallbackModel,
   validateInferenceModel,
@@ -126,6 +127,21 @@ function parseServerBindHostEnvValue(args: EnvVarParseArgs): ServerBindHost {
   return parseServerBindHost(args.value);
 }
 
+export function parseCallerAuthMode(value: string): CallerAuthMode {
+  const normalizedValue = value.trim().toLowerCase();
+  if ((CALLER_AUTH_MODES as readonly string[]).includes(normalizedValue)) {
+    return normalizedValue as CallerAuthMode;
+  }
+
+  throw new Error(
+    `ROOM_CALLER_AUTH must be one of ${CALLER_AUTH_MODES.join(", ")}`,
+  );
+}
+
+function parseCallerAuthModeEnvValue(args: EnvVarParseArgs): CallerAuthMode {
+  return parseCallerAuthMode(args.value);
+}
+
 function parsePositiveIntegerEnvValue(args: EnvVarParseArgs): number {
   const parsed = Number(args.value);
   if (!Number.isInteger(parsed) || parsed <= 0) {
@@ -177,6 +193,14 @@ export const ROOM_SERVER_BIND_HOST_ENV = defineEnvVar<ServerBindHost>({
   name: "ROOM_SERVER_BIND_HOST",
   legacyName: "BB_SERVER_BIND_HOST",
   parse: parseServerBindHostEnvValue,
+});
+
+export const ROOM_CALLER_AUTH_ENV = defineEnvVar<CallerAuthMode>({
+  description:
+    "Caller authentication mode: local trusts loopback connections, required demands caller proof",
+  name: "ROOM_CALLER_AUTH",
+  legacyName: "BB_CALLER_AUTH",
+  parse: parseCallerAuthModeEnvValue,
 });
 
 export const ROOM_HOST_DAEMON_PORT_ENV = defineEnvVar<number>({

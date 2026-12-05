@@ -33,6 +33,9 @@ import { isLoopbackHostname } from "./loopback.js";
 export const CALLER_TOKEN_HEADER = "x-cloudroom-caller";
 export const CALLER_TOKEN_COOKIE = "cloudroom_caller";
 export const BROWSER_AUTH_PATH = "/auth/browser";
+export const CALLER_AUTH_MODES = ["local", "required"] as const;
+export type CallerAuthMode = (typeof CALLER_AUTH_MODES)[number];
+export const DEFAULT_CALLER_AUTH_MODE: CallerAuthMode = "required";
 export const CALLER_PROOF_STATUS_HEADER = "x-cloudroom-caller-proof";
 export const CALLER_PROOF_REQUIRED_CODE = "caller_proof_required";
 export const CALLER_PROOF_REQUIRED_MESSAGE =

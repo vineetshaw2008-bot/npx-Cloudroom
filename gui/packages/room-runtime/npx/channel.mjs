@@ -261,4 +261,7 @@ export function applyLauncherConfig(env, config) {
   }
   env.BB_SERVER_BIND_HOST = config.bindHost;
   env.ROOM_SERVER_BIND_HOST = config.bindHost;
+  // npx is a local-trust launcher: browsers use the app directly, with no proof
+  // URL or caller cookie. An explicit mode, including the legacy name, wins.
+  env.ROOM_CALLER_AUTH ??= env.BB_CALLER_AUTH ?? "local";
 }

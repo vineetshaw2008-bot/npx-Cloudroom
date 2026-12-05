@@ -104,6 +104,7 @@ export async function runServer(serverConfig: ServerConfig): Promise<void> {
   const runtimeConfig: ServerRuntimeConfig = {
     appVersion: serverConfig.ROOM_APP_VERSION,
     builtinSkillsRootPath: resolveBuiltinSkillsRootPath(),
+    callerAuthMode: serverConfig.ROOM_CALLER_AUTH,
     marketplaceUrl: serverConfig.ROOM_MARKETPLACE_URL,
     customModels: [],
     dataDir: serverConfig.ROOM_DATA_DIR,

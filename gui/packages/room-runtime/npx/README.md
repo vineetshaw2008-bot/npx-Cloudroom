@@ -16,16 +16,20 @@ Nightly channel, built from the latest synced `npx` branch:
 npx cloudroom-npx@nightly
 ```
 
-Wait for the ready block, then open the `open` URL it prints, for example:
+Wait for the ready block, then open the `app` URL it prints, for example:
 
 ```text
-open   http://127.0.0.1:41886/auth/browser?id=...&claim=...
+app    http://127.0.0.1:41886
 ```
 
-That one-time URL sets the local `cloudroom_caller` cookie and opens the app.
-The bare `http://127.0.0.1:41886` URL is refused without the cookie. The link
-expires about 30 seconds after it is printed; restart the launcher for a fresh
-one.
+By default, npx trusts browsers and local processes on this machine's loopback
+connection, so the bare URL opens the app with no login, cookie, or caller
+token. A request from another machine is still refused. Set
+`ROOM_CALLER_AUTH=required` (or the legacy `BB_CALLER_AUTH=required`) to restore
+the one-time caller-proof flow; the ready block then prints an `open` URL such
+as `http://127.0.0.1:41886/auth/browser?id=...&claim=...`. That URL sets the
+`cloudroom_caller` cookie and expires about 30 seconds after it is printed;
+restart the launcher for a fresh one.
 
 ## Channels
 
@@ -45,8 +49,9 @@ local npm cache, startup is faster.
 
 ## First five minutes
 
-1. Open the `open` URL from the ready block. If it expired, restart the
-   launcher and use the new one.
+1. Open the `app` URL from the ready block. With `ROOM_CALLER_AUTH=required`,
+   open the `open` URL instead; if it expired, restart the launcher and use the
+   new one.
 2. Choose an existing project or add a project folder.
 3. Pick a provider and model. If that provider's CLI is not installed yet,
    install and authenticate it first.
@@ -87,7 +92,8 @@ npx --allow-scripts=better-sqlite3,node-pty,@parcel/watcher cloudroom-npx@nightl
 ## Data folder and logs
 
 Each channel keeps its own data folder: the database, runtime record, lock,
-plugins, thread storage, caller proofs, and logs all live there.
+plugins, thread storage, logs, and (in `required` mode) caller proofs all live
+there.
 
 | Channel | Default data folder |
 | --- | --- |
@@ -135,6 +141,21 @@ startup.
 Remote access is your own workflow. Use your own tunnel if you need it; there
 is no public-bind flag, and the Host/Origin guard still applies to every
 request.
+
+## Caller authentication
+
+`ROOM_CALLER_AUTH` selects how API and WebSocket callers are authenticated:
+
+- `local` (npx default): trust a request only when both ends of its socket are
+  loopback addresses. Reads, mutations, and WebSocket upgrades need no proof,
+  cookie, or browser token. A localhost reverse proxy from another machine does
+  not qualify because its remote address is not loopback.
+- `required`: keep the one-time caller-proof flow. The launcher prints an
+  `open` URL that sets the `cloudroom_caller` cookie; the agent/SDK proof routes
+  stay available.
+
+The Host/Origin guard runs in both modes. Set `ROOM_CALLER_AUTH=required`
+before starting npx to opt in; the older `BB_CALLER_AUTH` name is still read.
 
 ## npm 12
 
@@ -199,8 +220,9 @@ above are the measured idle, settled web-open, and turn peaks.
 
 ## Troubleshooting
 
-- **The app does not open.** Use the `open` URL, not the bare app URL. If the
-  link expired, restart the launcher and use the new one.
+- **The app does not open.** Open the `app` URL from the ready block. With
+  `ROOM_CALLER_AUTH=required`, use the `open` URL instead; if it expired,
+  restart the launcher and use the new one.
 - **A port is already in use.** Set both `--server-port` and
   `--host-daemon-port` (or `BB_SERVER_PORT` and `BB_HOST_DAEMON_PORT`) to free
   ports.
