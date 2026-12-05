@@ -11,6 +11,7 @@ import { unlink } from "node:fs/promises";
 import { join } from "node:path";
 import { isatty } from "node:tty";
 import { styleText } from "node:util";
+import { redactCallerCredentials } from "@cloudroom/config/caller-proof";
 import { loadLoggerConfig } from "@cloudroom/config/logger";
 
 interface CreateLoggerOptions {
@@ -52,10 +53,6 @@ const hasOwn = (value: object, key: string) =>
   Object.prototype.hasOwnProperty.call(value, key);
 
 const REDACTED = "[redacted]";
-const CALLER_PROOF_URL = /https?:\/\/[^\s"'<>]*\/auth\/browser\?[^\s"'<>]*/giu;
-const CALLER_COOKIE = /(cloudroom_caller=)[^\s;,)"']+/giu;
-const CALLER_HEADER = /(x-cloudroom-caller\s*:\s*)[^\s,;"']+/giu;
-const PROOF_CLAIM = /([?&]claim=)[^&\s"'<>]+/giu;
 
 function isSensitiveLogKey(key: string): boolean {
   const normalized = key.toLowerCase();
@@ -70,11 +67,7 @@ function isSensitiveLogKey(key: string): boolean {
 }
 
 function redactText(text: string): string {
-  return text
-    .replace(CALLER_PROOF_URL, REDACTED)
-    .replace(CALLER_COOKIE, `$1${REDACTED}`)
-    .replace(CALLER_HEADER, `$1${REDACTED}`)
-    .replace(PROOF_CLAIM, `$1${REDACTED}`);
+  return redactCallerCredentials(text);
 }
 
 // Keeps caller credentials out of logs and error lines (H33). Only redact by

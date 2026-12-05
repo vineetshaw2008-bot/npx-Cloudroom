@@ -31,14 +31,31 @@ as `http://127.0.0.1:41886/auth/browser?id=...&claim=...`. That URL sets the
 `cloudroom_caller` cookie and expires about 30 seconds after it is printed;
 restart the launcher for a fresh one.
 
+## Print or open the current URL
+
+While Cloudroom runs, ask the same channel for its current URL without
+restarting it:
+
+```bash
+npx cloudroom-npx@nightly url
+npx cloudroom-npx@nightly open
+```
+
+`url` prints the URL; `open` also hands it to your browser. In local-trust mode
+that is the bare app URL. In required mode both print a fresh proof URL you can
+paste into a browser. If Cloudroom is not running, they say so and exit
+non-zero. The ready block also includes the app URL, data folder, database,
+logs, lock, version, channel, auth mode, and launch id, and it prints again
+after a supervised restart.
+
 ## Channels
 
 [![npm latest](https://img.shields.io/npm/v/cloudroom-npx/latest?label=npm%20latest)](https://www.npmjs.com/package/cloudroom-npx)
 [![npm nightly](https://img.shields.io/npm/v/cloudroom-npx/nightly?label=npm%20nightly)](https://www.npmjs.com/package/cloudroom-npx)
 
-| Channel | Command | Description |
-| --- | --- | --- |
-| **Stable (`latest`)** | `npx cloudroom-npx@latest` | Stable release, currently `0.1.0`. Recommended for everyday use. |
+| Channel                 | Command                     | Description                                                                                                                                                                |
+| ----------------------- | --------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Stable (`latest`)**   | `npx cloudroom-npx@latest`  | Stable release, currently `0.1.0`. Recommended for everyday use.                                                                                                           |
 | **Nightly (`nightly`)** | `npx cloudroom-npx@nightly` | Built from the fork's `npx` branch, published automatically after each upstream sync (daily check via a 24-hour self-dispatch chain); 03:00 UTC fallback; may be unstable. |
 
 Nightly releases move independently and never move `latest`.
@@ -95,10 +112,10 @@ Each channel keeps its own data folder: the database, runtime record, lock,
 plugins, thread storage, logs, and (in `required` mode) caller proofs all live
 there.
 
-| Channel | Default data folder |
-| --- | --- |
-| Stable (`latest`) | `~/.cloudroom-npx` |
-| Nightly | `~/.cloudroom-npx-nightly` |
+| Channel           | Default data folder        |
+| ----------------- | -------------------------- |
+| Stable (`latest`) | `~/.cloudroom-npx`         |
+| Nightly           | `~/.cloudroom-npx-nightly` |
 
 Override the folder with `--data-dir <path>` or `BB_DATA_DIR`. Stable and
 nightly refuse to share the other channel's default folder or default ports.
@@ -119,10 +136,10 @@ logger also go to `<data-dir>/logs/*-stdio.log`.
 
 ## Ports
 
-| Channel | Web app | Host daemon |
-| --- | --- | --- |
-| Stable (`latest`) | `41886` | `41887` |
-| Nightly | `42886` | `42887` |
+| Channel           | Web app | Host daemon |
+| ----------------- | ------- | ----------- |
+| Stable (`latest`) | `41886` | `41887`     |
+| Nightly           | `42886` | `42887`     |
 
 Override them with `--server-port <port>` and `--host-daemon-port <port>`, or
 with `BB_SERVER_PORT` and `BB_HOST_DAEMON_PORT`.

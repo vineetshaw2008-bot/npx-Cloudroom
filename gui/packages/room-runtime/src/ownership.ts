@@ -41,6 +41,7 @@ export type RuntimeChannel = z.infer<typeof runtimeChannelSchema>;
 
 const runtimeRecordSchema = z
   .object({
+    callerAuthMode: z.enum(["local", "required"]).optional(),
     channel: runtimeChannelSchema.optional(),
     entryPath: z.string().min(1),
     launchId: z.string().min(1).optional(),
@@ -90,6 +91,22 @@ export type StopRoomRuntimeResult =
     }
   | { kind: "still-running"; pid: number; recordPath: string }
   | { kind: "stopped"; pid: number; recordPath: string; usedKill: boolean }
+  | { kind: "unreadable"; recordPath: string };
+
+export type LiveRoomRuntimeResult =
+  | {
+      kind: "running";
+      launchId: string;
+      record: RoomRuntimeRecord;
+      url: string;
+    }
+  | { kind: "not-running"; recordPath: string }
+  | {
+      kind: "stale";
+      pid: number;
+      recordPath: string;
+      reason: "process" | "server";
+    }
   | { kind: "unreadable"; recordPath: string };
 
 interface RuntimeRecordFileResult {
@@ -222,6 +239,69 @@ export async function readRoomRuntimeRecord(
 ): Promise<RoomRuntimeRecord | null> {
   const source = await readRuntimeRecordSource(dataDir);
   return source.kind === "valid" ? (source.record ?? null) : null;
+}
+
+/**
+ * The record is only useful when its process still looks like Cloudroom and its server answers
+ * with the recorded launch id. This is the read-only counterpart of `stop`: no files change.
+ */
+export async function readLiveRoomRuntime(args: {
+  dataDir: string;
+  probeHealth?: (serverUrl: string) => Promise<RuntimeHealthProbe>;
+  processOps?: VerifiedProcessOps;
+}): Promise<LiveRoomRuntimeResult> {
+  const source = await readRuntimeRecordSource(args.dataDir);
+  if (source.kind === "none") {
+    return { kind: "not-running", recordPath: source.path };
+  }
+  if (source.kind === "corrupt" || source.record === undefined) {
+    return { kind: "unreadable", recordPath: source.path };
+  }
+  const record = source.record;
+  const identity = await verifyRecordedProcess({
+    pid: record.pid,
+    processOps: args.processOps,
+    startedAt: record.startedAt,
+    verifyTokens: roomAppRuntimeVerifyTokens(record.entryPath),
+  });
+  if (identity.kind === "not-running") {
+    return { kind: "not-running", recordPath: source.path };
+  }
+  if (identity.kind === "unverified") {
+    return {
+      kind: "stale",
+      pid: record.pid,
+      reason: "process",
+      recordPath: source.path,
+    };
+  }
+
+  const health = await (args.probeHealth ?? probeRuntimeHealth)(
+    record.serverUrl,
+  );
+  if (health.kind !== "cloudroom") {
+    return {
+      kind: "stale",
+      pid: record.pid,
+      reason: "server",
+      recordPath: source.path,
+    };
+  }
+  // Older records have no launch id to compare; the live server's id is the best identity available.
+  if (record.launchId !== undefined && health.launchId !== record.launchId) {
+    return {
+      kind: "stale",
+      pid: record.pid,
+      reason: "server",
+      recordPath: source.path,
+    };
+  }
+  return {
+    kind: "running",
+    launchId: health.launchId,
+    record,
+    url: record.serverUrl,
+  };
 }
 
 export async function probeRuntimeHealth(

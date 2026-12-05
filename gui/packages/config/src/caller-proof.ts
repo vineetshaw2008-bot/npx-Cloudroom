@@ -46,6 +46,21 @@ export const CALLER_PROOF_DIRECTORY_NAME = "caller-proofs";
 export const SERVER_CALLER_PROOF_PATH = "/api/v1/caller-proofs";
 export const DAEMON_CALLER_PROOF_PATH = "/caller-proofs";
 
+const REDACTED = "[redacted]";
+const CALLER_PROOF_URL = /https?:\/\/[^\s"'<>]*\/auth\/browser\?[^\s"'<>]*/giu;
+const CALLER_COOKIE = /(cloudroom_caller=)[^\s;,)"']+/giu;
+const CALLER_HEADER = /(x-cloudroom-caller\s*:\s*)[^\s,;"']+/giu;
+const PROOF_CLAIM = /([?&]claim=)[^&\s"'<>]+/giu;
+
+/** Keeps caller tokens, cookies, proof claims, and full proof URLs out of logs and error lines (H33). */
+export function redactCallerCredentials(text: string): string {
+  return text
+    .replace(CALLER_PROOF_URL, REDACTED)
+    .replace(CALLER_COOKIE, `$1${REDACTED}`)
+    .replace(CALLER_HEADER, `$1${REDACTED}`)
+    .replace(PROOF_CLAIM, `$1${REDACTED}`);
+}
+
 const PROOF_MAX_AGE_MS = 30_000;
 const STALE_PROOF_FILE_MS = 2 * PROOF_MAX_AGE_MS;
 const MAX_CLAIM_LENGTH = 64;

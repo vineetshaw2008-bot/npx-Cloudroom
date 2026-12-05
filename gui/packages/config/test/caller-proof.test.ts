@@ -20,6 +20,7 @@ import {
   createCallerProofFetch,
   createCallerProofIssuer,
   proveLocalCaller,
+  redactCallerCredentials,
   SERVER_CALLER_PROOF_PATH,
   startLocalCallerProof,
   tcpConnectionOwner,
@@ -533,5 +534,19 @@ describe.runIf(endianness() === "LE")("tcpConnectionOwner", () => {
       row(v6("0100007F", "A43C"), v6("0100007F", "B4E1"), 1003),
     );
     expect(tcpConnectionOwner(peer, [table(caller), twice])).toBeNull();
+  });
+});
+
+describe("caller credential redaction", () => {
+  it("redacts tokens, cookies, claims, and full proof URLs", () => {
+    const redacted = redactCallerCredentials(
+      "open http://127.0.0.1:41886/auth/browser?id=abc&claim=secret-claim cloudroom_caller=secret-token x-cloudroom-caller: secret-header",
+    );
+
+    expect(redacted).not.toContain("secret-claim");
+    expect(redacted).not.toContain("secret-token");
+    expect(redacted).not.toContain("secret-header");
+    expect(redacted).not.toContain("/auth/browser");
+    expect(redacted).toContain("[redacted]");
   });
 });
