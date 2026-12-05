@@ -108,9 +108,10 @@ Without a usable Playwright module or Chromium, a local run prints an explicit
 `CLOUDROOM_SMOKE_REQUIRE_BROWSER=1`, so a missing browser fails the release
 gate. The `smoke-nightly` workflow job runs this harness on Node 22 and Node 24
 as a non-root user. After publishing, the post-publish health job installs the
-exact published version with `npm pack` and runs the same harness; a failure
-opens or updates the health issue with the run URL and logs without moving the
-`nightly` dist-tag backwards.
+exact published version with `npm pack` and runs the same harness. Any nightly
+failure opens or updates the single `nightly-failure` issue with the run URL and
+logs without moving the `nightly` dist-tag automatically. See the
+[nightly release runbook](../../../../docs/releases/nightly-runbook.md).
 
 ## Channels
 

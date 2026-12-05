@@ -1,6 +1,7 @@
 # Channels:
 # - stable `latest`: published only by a manual workflow_dispatch with
-#   dry_run=false. Scheduled and automated runs can never reach `latest`.
+#   dry_run=false and approve_latest=true, after explicit user approval.
+#   Scheduled and automated runs can never reach `latest`.
 # - nightly `nightly`: published from the exact commit that sync-upstream.yml
 #   just merged. A successful publish moves the lightweight `nightly-latest`
 #   Git tag to that commit.
@@ -30,6 +31,10 @@ on:
         description: Build, smoke, and upload only
         type: boolean
         default: true
+      approve_latest:
+        description: Explicit approval to publish stable latest (also requires dry_run=false)
+        type: boolean
+        default: false
       commit_sha:
         description: Exact 40-character commit SHA to publish (optional)
         type: string
@@ -59,6 +64,7 @@ env:
   RELEASE_NPM_TAG: ${{ github.event_name == 'schedule' && 'nightly' || inputs.npm_tag }}
   RELEASE_DRY_RUN: ${{ github.event_name == 'schedule' && 'false' || inputs.dry_run }}
   RELEASE_AUTOMATED: ${{ github.event_name == 'schedule' && 'true' || inputs.automated }}
+  RELEASE_APPROVE_LATEST: ${{ github.event_name == 'schedule' && 'false' || inputs.approve_latest }}
 
 jobs:
   prepare:
@@ -86,6 +92,8 @@ jobs:
           INPUT_SHA: ${{ inputs.commit_sha }}
           NPM_TAG: ${{ env.RELEASE_NPM_TAG }}
           AUTOMATED: ${{ env.RELEASE_AUTOMATED }}
+          DRY_RUN: ${{ env.RELEASE_DRY_RUN }}
+          APPROVE_LATEST: ${{ env.RELEASE_APPROVE_LATEST }}
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
@@ -95,10 +103,7 @@ jobs:
           git fetch origin "+refs/heads/${DEFAULT_BRANCH}:refs/remotes/origin/${DEFAULT_BRANCH}" --prune
 
           if [ -n "${INPUT_SHA}" ]; then
-            if ! [[ "${INPUT_SHA}" =~ ^[0-9a-f]{40}$ ]]; then
-              echo "::error::commit_sha must be a full lowercase 40-character Git SHA, got '${INPUT_SHA}'."
-              exit 1
-            fi
+            bash .github/scripts/nightly-release-gates.sh exact-sha "${INPUT_SHA}"
             target="${INPUT_SHA}"
           elif [ "${GITHUB_EVENT_NAME}" = "schedule" ]; then
             # Scheduled fallback builds the current default-branch tip.
@@ -119,6 +124,16 @@ jobs:
             exit 1
           fi
 
+          # Scheduled and automated runs are nightly-only. A real stable publish
+          # additionally needs a manual dispatch, dry_run=false, and an explicit
+          # approve_latest=true from the person who approved the release.
+          bash .github/scripts/nightly-release-gates.sh channel \
+            "${GITHUB_EVENT_NAME}" "${NPM_TAG}" "${AUTOMATED}"
+          if [ "${NPM_TAG}" = "latest" ] && [ "${DRY_RUN}" = "false" ]; then
+            bash .github/scripts/nightly-release-gates.sh stable-approval \
+              "${GITHUB_EVENT_NAME}" "${NPM_TAG}" "${DRY_RUN}" "${APPROVE_LATEST}" "${AUTOMATED}"
+          fi
+
           tag_error="$(mktemp)"
           tag_sha=""
           if tag_sha="$(gh api "repos/${GH_REPO}/git/ref/tags/nightly-latest" \
@@ -136,13 +151,8 @@ jobs:
             compare_status="$(gh api \
               "repos/${GH_REPO}/compare/${tag_sha}...${target}" \
               --jq '.status')"
-            case "${compare_status}" in
-              ahead|identical) ;;
-              *)
-                echo "::error::Target ${target} is ${compare_status} relative to nightly-latest ${tag_sha}; refusing to move nightly backwards."
-                exit 1
-                ;;
-            esac
+            bash .github/scripts/nightly-release-gates.sh tag-direction \
+              "${compare_status}" "${tag_sha}" "${target}"
           fi
 
           skip="false"
@@ -415,7 +425,11 @@ jobs:
     # dry_run=false. The env context is not available in a job-level if.
     if: >-
       ${{ (github.event_name == 'schedule' || inputs.dry_run == false)
-      && (github.event_name != 'schedule' || vars.ENABLE_NIGHTLY == 'true') }}
+      && (github.event_name != 'schedule' || vars.ENABLE_NIGHTLY == 'true')
+      && (inputs.npm_tag != 'latest'
+          || (github.event_name == 'workflow_dispatch'
+              && inputs.approve_latest == true
+              && inputs.automated == false)) }}
     runs-on: ubuntu-latest
     timeout-minutes: 30
     environment: npm-release
@@ -429,6 +443,18 @@ jobs:
         with:
           ref: ${{ needs.prepare.outputs.commit_sha }}
           persist-credentials: false
+
+      - name: Validate the publish gate
+        env:
+          GITHUB_EVENT_NAME: ${{ github.event_name }}
+          NPM_TAG: ${{ env.RELEASE_NPM_TAG }}
+          DRY_RUN: ${{ env.RELEASE_DRY_RUN }}
+          APPROVE_LATEST: ${{ env.RELEASE_APPROVE_LATEST }}
+          AUTOMATED: ${{ env.RELEASE_AUTOMATED }}
+        run: |
+          set -euo pipefail
+          bash .github/scripts/nightly-release-gates.sh publish \
+            "${GITHUB_EVENT_NAME}" "${NPM_TAG}" "${DRY_RUN}" "${APPROVE_LATEST}" "${AUTOMATED}"
 
       - name: Set up Node.js
         uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
@@ -603,6 +629,12 @@ jobs:
     env:
       TARGET_SHA: ${{ needs.prepare.outputs.commit_sha }}
     steps:
+      - name: Checkout the release gate scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.prepare.outputs.commit_sha }}
+          persist-credentials: false
+
       - name: Set up Node.js
         uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
@@ -645,6 +677,31 @@ jobs:
 
           tag="nightly-latest"
           api="repos/${GH_REPO}/git"
+          tag_error="$(mktemp)"
+          current_sha=""
+          if current_sha="$(gh api "${api}/ref/tags/${tag}" --jq '.object.sha' 2>"${tag_error}")"; then
+            :
+          elif grep -q 'HTTP 404' "${tag_error}"; then
+            current_sha=""
+          else
+            cat "${tag_error}" >&2
+            echo "::error::Could not read the ${tag} tag."
+            exit 1
+          fi
+          rm -f "${tag_error}"
+
+          if [ -n "${current_sha}" ]; then
+            if [ "${current_sha}" = "${TARGET_SHA}" ]; then
+              echo "${tag} already points at ${TARGET_SHA}; nothing to move."
+              exit 0
+            fi
+            compare_status="$(gh api \
+              "repos/${GH_REPO}/compare/${current_sha}...${TARGET_SHA}" \
+              --jq '.status')"
+            bash .github/scripts/nightly-release-gates.sh tag-direction \
+              "${compare_status}" "${current_sha}" "${TARGET_SHA}"
+          fi
+
           moved=false
           for attempt in 1 2 3; do
             if gh api "${api}/ref/tags/${tag}" >/dev/null 2>&1; then
@@ -721,11 +778,9 @@ jobs:
     timeout-minutes: 60
     permissions:
       contents: read
-      issues: write
     env:
       PACKAGE_VERSION: ${{ needs.publish.outputs.version }}
       TARGET_SHA: ${{ needs.prepare.outputs.commit_sha }}
-      ISSUE_TITLE: Cloudroom nightly post-publish health failed
     steps:
       - name: Checkout the exact commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -798,33 +853,47 @@ jobs:
           if-no-files-found: warn
           retention-days: 7
 
-      - name: Open or update the health issue
-        if: failure()
-        shell: bash
+  nightly-failure:
+    name: Open or update the nightly failure issue
+    needs: [prepare, build-and-smoke, smoke-nightly, publish, verify-publish, post-publish-health]
+    # One reporting job for every nightly failure. It runs after the failed job
+    # (and after post-publish health), only reports, and never publishes or
+    # moves a dist-tag/Git tag. Stable runs and forks stay untouched.
+    if: >-
+      ${{ always()
+      && (github.event_name == 'schedule' || inputs.npm_tag == 'nightly')
+      && (github.event_name != 'schedule' || vars.ENABLE_NIGHTLY == 'true')
+      && (contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled')) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read       # read the failed job logs for the issue body
+      issues: write       # open or update the single nightly-failure issue
+    env:
+      GH_REPO: ${{ github.repository }}
+      RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+      RUN_ID: ${{ github.run_id }}
+      TARGET_SHA: ${{ needs.prepare.outputs.commit_sha }}
+      PACKAGE_VERSION: ${{ needs.publish.outputs.version }}
+      NEEDS_RESULTS: >-
+        prepare=${{ needs.prepare.result }}
+        build-and-smoke=${{ needs.build-and-smoke.result }}
+        smoke-nightly=${{ needs.smoke-nightly.result }}
+        publish=${{ needs.publish.result }}
+        verify-publish=${{ needs.verify-publish.result }}
+        post-publish-health=${{ needs.post-publish-health.result }}
+      ISSUE_TITLE: Cloudroom nightly pipeline failed
+      ISSUE_LABEL: nightly-failure
+    steps:
+      - name: Checkout the release gate scripts
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          persist-credentials: false
+
+      - name: Open or update the failure issue
         env:
           GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
-          ARTIFACT_NAME: post-publish-health-failure-${{ github.run_id }}
-        run: |
-          set -euo pipefail
-          body_file="${RUNNER_TEMP}/post-publish-health-issue.md"
-          {
-            printf 'The post-publish lifecycle health check failed for `cloudroom-npx@%s`.\n\n' "$PACKAGE_VERSION"
-            printf '%s\n' "- Workflow run: $RUN_URL"
-            printf '%s\n' "- Commit: \`$TARGET_SHA\`"
-            printf '%s\n' "- Failure artifact: \`$ARTIFACT_NAME\` (download it from the run page Artifacts section)"
-            printf '%s\n\n' "- npm tag: \`nightly\` (this job does not move or roll back dist-tags)"
-            printf 'The previous nightly remains available. Publish a fixed nightly once the failure is understood.\n'
-            if [ -f post-publish-health.log ]; then
-              printf '\n<details><summary>post-publish-health.log (last 60 lines)</summary>\n\n```text\n'
-              tail -n 60 post-publish-health.log
-              printf '```\n\n</details>\n'
-            fi
-          } > "$body_file"
-          number="$(gh issue list --repo "$GH_REPO" --state open --search "in:title \"${ISSUE_TITLE}\"" --json number --jq '.[0].number // empty')"
-          if [ -n "$number" ]; then
-            gh issue comment "$number" --repo "$GH_REPO" --body-file "$body_file"
-          else
-            gh issue create --repo "$GH_REPO" --title "$ISSUE_TITLE" --body-file "$body_file"
-          fi
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: bash .github/scripts/nightly-failure-issue.sh

@@ -4,6 +4,9 @@ This file defines how `npx cloudroom-npx@latest` and
 `npx cloudroom-npx@nightly` work, how versions are chosen, and what CI is
 allowed to publish.
 
+For the nightly failure, rollback, and known-good tracking procedure, see the
+[Nightly release runbook](releases/nightly-runbook.md).
+
 ## 1. The two commands
 
 ### Stable
@@ -42,8 +45,11 @@ daemon, and provider children.
 | `alpha` / `beta` | Optional later channel | Prerelease only. Not required for v1. |
 
 A dist-tag is only a pointer. It does not change the package contents. If a
-release is broken, move the tag back to the previous working version. Never
-republish the same version.
+stable release is broken, publish a fixed version and move the tag forward;
+an emergency backward move is a manual decision, never automatic. For nightly,
+follow the forward recovery path in the
+[nightly runbook](releases/nightly-runbook.md). Never republish the same
+version.
 
 ## 3. Versioning
 
@@ -94,16 +100,19 @@ local build
   -> build Rust core
   -> stage dist-publish/
   -> npm pack
-  -> tarball smoke (install, start, health, shutdown)
+  -> basic tarball smoke (install, start, health, shutdown)
   -> upload tarball artifact
-  -> WSL2 artifact test
-  -> CI publish exact tarball
-  -> verify npm dist-tag
-  -> clean-machine npx test
+  -> lifecycle smoke on Node 22 and Node 24 (non-root)
+  -> CI publish exact tarball with `--tag nightly`
+  -> verify npm version + `nightly` dist-tag
+  -> move `nightly-latest` forward after verification
+  -> post-publish health on the exact published version
 ```
 
-The publish step must use the exact tarball that passed the smoke test. Do not
-rebuild between smoke and publish.
+The publish step must use the exact tarball that passed the smoke tests. Do not
+rebuild between smoke and publish. A failure opens or updates the
+`nightly-failure` issue. The previous version remains available on npm and no
+automatic rollback runs.
 
 ## 5. CI workflow
 
@@ -126,6 +135,10 @@ on:
       dry_run:
         type: boolean
         default: true
+      approve_latest:
+        description: Explicit approval for a stable latest publish
+        type: boolean
+        default: false
       commit_sha:
         description: Exact 40-character commit SHA to publish (optional)
         type: string
@@ -150,11 +163,15 @@ and by scheduled runs; it is what allows the no-op skip.
 
 0. **prepare**
    - Resolve the exact publish target:
-     - the `commit_sha` input when supplied (must be a full 40-character
-       lowercase Git SHA),
+     - the `commit_sha` input when supplied (must be a full lowercase
+       40-character Git SHA; any other form is rejected),
      - otherwise the current `origin/npx` tip for the 03:00 schedule,
      - otherwise `GITHUB_SHA` for a manual dispatch without `commit_sha`.
    - Validate that the commit exists and is an ancestor of `origin/npx`.
+   - Refuse a scheduled or automated run that requests anything except the
+     `nightly` channel.
+   - For a real `latest` publish, require `workflow_dispatch`,
+     `dry_run=false`, `automated=false`, and `approve_latest=true`.
    - Read the lightweight Git tag `nightly-latest`; a 404 means the tag is
      absent, any other API error fails the run.
    - For `nightly`, reject a target that is `behind` or `diverged` from
@@ -185,21 +202,25 @@ and by scheduled runs; it is what allows the no-op skip.
    - Upload the `.tgz` as an artifact.
    - Use `timeout-minutes: 60` and cache pnpm/Cargo.
 
-2. **smoke-node24**
+2. **smoke-nightly**
    - Needs `prepare` and `build-and-smoke`.
    - Check out the same exact target SHA.
    - Download the artifact.
-   - Set up Node 24.
-   - Install the tarball in a temp project.
-   - Run the tarball smoke test.
-   - Upload the log on failure.
+   - Matrix over Node 22 and Node 24.
+   - Install the tarball as a non-root user and exercise start, restart, re-run,
+     a second instance, stale lock, loopback, browser cache, and shutdown.
+   - Upload the lifecycle transcript, logs, and screenshot on failure.
 
 3. **publish**
    - Runs only when `dry_run == false`.
-   - Needs `prepare`, `build-and-smoke`, and `smoke-node24`.
+   - Needs `prepare`, `build-and-smoke`, and `smoke-nightly`.
+   - Re-runs
+     `.github/scripts/nightly-release-gates.sh publish` before doing anything.
+     That gate refuses dry runs, scheduled/automated non-nightly channels, and
+     a real `latest` without the manual approval inputs.
    - Check out the same exact target SHA.
    - Downloads the exact artifact.
-   - Publishes the tarball:
+   - Verifies the tarball, version, and provenance before publishing:
      ```bash
      npm publish ./cloudroom-npx-"$VERSION".tgz --tag "$NPM_TAG"
      ```
@@ -221,9 +242,25 @@ and by scheduled runs; it is what allows the no-op skip.
    - After npm verification succeeds, for a real `nightly` publish only, moves
      the lightweight `nightly-latest` Git tag to the exact target SHA with up
      to three attempts and a final read-back.
+   - Re-checks the comparison immediately before the move and refuses
+     `behind` or `diverged`; a tag already at the target is a no-op.
    - Skips the tag move for `latest` and for dry runs.
 
-5. **03:00 fallback schedule**
+5. **post-publish-health**
+   - Nightly only, after a real publish and tag move.
+   - Downloads the exact published version from npm and reruns the lifecycle
+     smoke as a non-root user.
+   - Uploads its transcript and logs on failure.
+
+6. **nightly-failure**
+   - Runs with `always()` after any failed or cancelled nightly job, including
+     post-publish health.
+   - Opens or updates the single `nightly-failure` issue with the run URL,
+     failed job names, and the failed-job log tail.
+   - Never publishes, never moves an npm or Git tag, and never triggers a
+     rollback. Stable runs and forks with `ENABLE_NIGHTLY` unset are skipped.
+
+7. **03:00 fallback schedule**
    - Runs the same `prepare` -> build -> smoke -> publish -> verify path.
    - Uses the current `npx` tip as the target.
    - `prepare` skips the run when `nightly-latest` already points at that tip.
@@ -250,8 +287,13 @@ works if the variable is unset.
 ## 6. Stable publish details
 
 - `latest` must be a non-prerelease version.
-- A manual dry run must produce an artifact and pass both smoke jobs before a
+- A manual dry run must produce an artifact and pass both smoke paths before a
   real publish is allowed.
+- A real `latest` publish requires `workflow_dispatch`, `dry_run=false`,
+  `automated=false`, and `approve_latest=true`. The `approve_latest` input is
+  the recorded user approval; it is not implied by `dry_run=false`.
+- Scheduled and automated runs are refused for `latest` both in `prepare` and
+  again in the `publish` gate.
 - The first real `latest` publish is T17. It requires:
   - T09 complete,
   - T11–T16 complete,
@@ -275,11 +317,14 @@ works if the variable is unset.
   2. `prepare` resolves that exact SHA, reads `nightly-latest`, and sets
      `skip=true` when the tag already points at the target. A skipped
      automated nightly finishes green without building or publishing.
-  3. `build-and-smoke`, `smoke-node24`, and `publish` check out the same exact
-     target SHA and publish the tested tarball.
+  3. `build-and-smoke`, `smoke-nightly` (Node 22 and 24), and `publish` check
+     out the same exact target SHA and publish the tested tarball.
   4. `verify-publish` waits for npm, then moves the lightweight `nightly-latest`
      Git tag to the exact target SHA. The tag never moves before npm
      verification and never moves backwards.
+  5. If any job fails, `nightly-failure` opens or updates one
+     `nightly-failure` issue with the run URL and failed-job log tail. The
+     previous version remains available and no automatic rollback runs.
 - The fork keeps its own `.github/workflows/`. `GITHUB_TOKEN` cannot push
   workflow-file edits without the GitHub App `workflows` permission, which the
   Actions token cannot be granted, so the sync restores the fork's CI
@@ -300,8 +345,12 @@ works if the variable is unset.
 - `nightly-latest` is a Git tag, not the npm `nightly` dist-tag.
 - If a nightly fails before publish, `nightly` stays on the previous working
   build. Do not move the npm `nightly` dist-tag by hand. `nightly-latest` may
-  be moved by hand only after verifying npm and only to the exact published
-  commit, as described in failure handling.
+  be moved by hand only after verifying npm and only forward to the exact
+  published commit, as described in the
+  [nightly runbook](releases/nightly-runbook.md).
+- The failure issue is the single signal for build, smoke, publish, verify,
+  and post-publish-health failures. Older nightly failures are recorded there,
+  not used to move tags automatically.
 - The post-release "republish nightly after a stable release" job from BB is
   optional for v1. The next scheduled run catches up. Add it later if the user
   wants nightly to be ahead immediately after a stable release.
@@ -358,16 +407,28 @@ The merge/push/dispatch logic lives in `.github/scripts/sync-upstream.sh`.
 
 - If the build fails, no publish.
 - If `smoke:boot` fails, no publish.
-- If the tarball smoke fails, no publish.
-- If Node 24 smoke fails, no publish.
+- If the basic tarball smoke fails, no publish.
+- If the Node 22/24 lifecycle smoke fails, no publish.
+- If `publish` fails, no tag move.
 - If the npm publish succeeds but verification times out, no tag move. Do not
   republish the same version. Wait for registry propagation, then move
   `nightly-latest` to the exact target manually after verifying the version, or
   let a later run publish a new run-id version.
 - If the tag update fails after npm verification, npm is live and the tag is
-  stale. Verify npm and move `nightly-latest` to the exact target manually
-  before the next sync cycle, otherwise the next run will publish a duplicate
-  version.
+  stale. Verify npm and move `nightly-latest` forward to the exact target
+  manually before the next sync cycle, otherwise the next run will publish a
+  duplicate version.
+- If post-publish health fails after verification and the tag move, npm
+  `nightly` and `nightly-latest` may already be on the failing build. The
+  failure issue records it; recovery is publishing a fixed nightly forward.
+  This ordering risk is documented in the nightly runbook.
+- Every nightly failure opens or updates one issue titled
+  `Cloudroom nightly pipeline failed` with the `nightly-failure` label. Use its
+  run URL and failed-job logs as the starting point. The previous version
+  remains available and no automatic npm or Git-tag rollback runs. Stable
+  `latest` is never touched.
+- See the [nightly release runbook](releases/nightly-runbook.md) for the
+  known-good nightly record and the forward recovery procedure.
 - If the sync cannot dispatch the publish, it exits non-zero and the next
   sync cycle retries because the tag is still stale. The merge is already
   pushed, so nothing is lost.
