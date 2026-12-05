@@ -169,6 +169,29 @@ describe("local-trust caller auth", () => {
     expect(response.headers.get(CALLER_PROOF_STATUS_HEADER)).toBe("required");
   });
 
+  it("allows loopback host enrollment in local mode", async () => {
+    server = await startTestServer({ callerAuthMode: "local" });
+
+    const response = await send(server.baseUrl, "/internal/hosts/enroll-key", {
+      body: {},
+    });
+
+    expect(response.status).toBe(201);
+    const body = (await response.json()) as { enrollKey?: unknown };
+    expect(body.enrollKey).toMatch(/^bbde_/u);
+  });
+
+  it("still requires caller proof for loopback host enrollment in required mode", async () => {
+    server = await startTestServer({ callerAuthMode: "required" });
+
+    const response = await send(server.baseUrl, "/internal/hosts/enroll-key", {
+      body: {},
+    });
+
+    expect(response.status).toBe(401);
+    expect(response.headers.get(CALLER_PROOF_STATUS_HEADER)).toBe("required");
+  });
+
   it("refuses a loopback listener reached from a non-loopback remote address", async () => {
     await withTestHarness({ callerAuthMode: "local" }, async (harness) => {
       const { app } = createApp(harness.deps);

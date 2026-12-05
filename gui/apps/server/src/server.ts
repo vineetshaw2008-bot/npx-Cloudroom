@@ -648,7 +648,11 @@ export function createApp(
       }
       return next();
     }
-    if (!isTrustedCaller(context) && arrivedOverLoopback(context)) {
+    if (
+      !isLocalTrustedCaller(context, deps.config.callerAuthMode) &&
+      !isTrustedCaller(context) &&
+      arrivedOverLoopback(context)
+    ) {
       return callerProofRequiredResponse(context);
     }
     if (normalizedPath === "/internal/hosts/enroll-key") {
