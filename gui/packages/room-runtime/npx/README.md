@@ -48,6 +48,70 @@ non-zero. The ready block also includes the app URL, data folder, database,
 logs, lock, version, channel, auth mode, and launch id, and it prints again
 after a supervised restart.
 
+## Lifecycle smoke (nightly validation)
+
+From a Cloudroom checkout, run a packed tarball through the same lifecycle CI
+uses. The harness (like the published package) requires Linux x64. It creates a
+temp HOME, data folders, project, and XDG dirs, reserves ports, installs the
+tarball, and removes its process tree on success.
+On failure it keeps the temp root and prints the log tails, transcript path, and
+the exact reproduction command.
+
+```bash
+node gui/packages/room-runtime/npx/smoke-nightly.mjs \
+  [--keep] [--artifacts-dir <path>] \
+  /path/to/cloudroom-npx-<version>.tgz
+```
+
+`--keep` retains the successful temp root for inspection. `--artifacts-dir`
+writes the transcript and copies the launcher log, server logs, and browser
+screenshot there.
+
+Representative PASS lines:
+
+```text
+PASS [0.1] installed cloudroom-npx 0.1.1-nightly.123.1 (nightly)
+PASS [0.1] ready block: app http://127.0.0.1:42886, channel nightly, auth local, launchId ...
+PASS [0.1] sidebar bootstrap read works without a caller cookie or token
+PASS [0.1] created project ... and thread ... with no caller credential
+PASS [0.1] supervised server restart printed a new ready block and kept the thread (H3/H4)
+PASS [0.1] browser H1/H38: seeded room.sidebar-bootstrap.1 with a hello row, but the real app shows server truth and no hello
+PASS [0.1] stop cleaned up the main instance with no leftover processes or sockets (H34)
+PASS [0.1] nightly lifecycle smoke completed
+```
+
+Every phase prints `PASS [<elapsed>s]`, so `PASS ... nightly lifecycle smoke
+completed` is the final success line.
+
+The harness refuses to run as root (`uid 0`). Run it as your normal user. In a
+disposable container only, `CLOUDROOM_SMOKE_ALLOW_ROOT=1` overrides the guard.
+That override is never release proof; the release workflow runs as the
+non-root `runner` user.
+
+The browser phase dynamically imports Playwright, seeds
+`room.sidebar-bootstrap.1` with a stale `hello` row before the app loads, waits
+for server truth, and asserts `hello` is gone. No browser dependency is added
+to this repository. Install Playwright somewhere outside the checkout:
+
+```bash
+mkdir -p /tmp/cloudroom-playwright
+npm install --prefix /tmp/cloudroom-playwright playwright
+PLAYWRIGHT_BROWSERS_PATH=/tmp/cloudroom-playwright-browsers \
+  /tmp/cloudroom-playwright/node_modules/.bin/playwright install --with-deps chromium
+PLAYWRIGHT_MODULE=/tmp/cloudroom-playwright/node_modules/playwright \
+PLAYWRIGHT_BROWSERS_PATH=/tmp/cloudroom-playwright-browsers \
+  node gui/packages/room-runtime/npx/smoke-nightly.mjs <tarball>
+```
+
+Without a usable Playwright module or Chromium, a local run prints an explicit
+`SKIP [...] browser ...` line and succeeds. CI sets
+`CLOUDROOM_SMOKE_REQUIRE_BROWSER=1`, so a missing browser fails the release
+gate. The `smoke-nightly` workflow job runs this harness on Node 22 and Node 24
+as a non-root user. After publishing, the post-publish health job installs the
+exact published version with `npm pack` and runs the same harness; a failure
+opens or updates the health issue with the run URL and logs without moving the
+`nightly` dist-tag backwards.
+
 ## Channels
 
 [![npm latest](https://img.shields.io/npm/v/cloudroom-npx/latest?label=npm%20latest)](https://www.npmjs.com/package/cloudroom-npx)

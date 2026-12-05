@@ -325,11 +325,20 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-  smoke-node24:
-    name: Smoke on Node 24
+  smoke-nightly:
+    name: Lifecycle smoke (Node ${{ matrix.node }})
     needs: [prepare, build-and-smoke]
+    if: >-
+      ${{ needs.prepare.outputs.skip != 'true'
+      && (github.event_name != 'schedule' || vars.ENABLE_NIGHTLY == 'true') }}
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        node: [22, 24]
+    permissions:
+      contents: read
     steps:
       - name: Checkout the exact commit
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -337,10 +346,18 @@ jobs:
           ref: ${{ needs.prepare.outputs.commit_sha }}
           persist-credentials: false
 
-      - name: Set up Node.js 24
+      - name: Set up Node.js ${{ matrix.node }}
         uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
-          node-version: 24
+          node-version: ${{ matrix.node }}
+
+      - name: Require a non-root runner
+        shell: bash
+        run: |
+          if [ "$(id -u)" -eq 0 ]; then
+            echo "::error::The release lifecycle smoke must run as a non-root user; refusing uid 0."
+            exit 1
+          fi
 
       - name: Download the tarball
         uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
@@ -348,8 +365,23 @@ jobs:
           name: cloudroom-npx-${{ needs.build-and-smoke.outputs.version }}
           path: artifact
 
-      - name: Install and smoke the tarball in a temp project
+      - name: Install Playwright and Chromium
         shell: bash
+        run: |
+          set -euo pipefail
+          pw_dir="${RUNNER_TEMP}/cloudroom-playwright"
+          npm install --prefix "$pw_dir" --no-audit --no-fund playwright
+          PLAYWRIGHT_BROWSERS_PATH="${RUNNER_TEMP}/cloudroom-playwright-browsers" \
+            "$pw_dir/node_modules/.bin/playwright" install --with-deps chromium
+          {
+            echo "PLAYWRIGHT_MODULE=${pw_dir}/node_modules/playwright"
+            echo "PLAYWRIGHT_BROWSERS_PATH=${RUNNER_TEMP}/cloudroom-playwright-browsers"
+          } >> "$GITHUB_ENV"
+
+      - name: Run the lifecycle smoke
+        shell: bash
+        env:
+          CLOUDROOM_SMOKE_REQUIRE_BROWSER: "1"
         run: |
           set -euo pipefail
           tarball="$(find artifact -name '*.tgz' -print -quit)"
@@ -357,21 +389,27 @@ jobs:
             echo "::error::Downloaded artifact does not contain a .tgz"
             exit 1
           fi
-          echo "Smoking ${tarball} with Node $(node --version), npm $(npm --version)"
-          node gui/packages/room-runtime/npx/smoke-tarball.mjs "$tarball" 2>&1 | tee smoke-node24.log
+          artifacts="${RUNNER_TEMP}/cloudroom-smoke-nightly"
+          mkdir -p "$artifacts"
+          echo "Lifecycle smoke for ${tarball} with Node $(node --version) as $(id -un) (uid $(id -u))"
+          node gui/packages/room-runtime/npx/smoke-nightly.mjs \
+            --artifacts-dir "$artifacts" \
+            "$tarball" 2>&1 | tee "smoke-nightly-node${{ matrix.node }}.log"
 
-      - name: Upload the smoke log on failure
+      - name: Upload lifecycle logs on failure
         if: failure()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: smoke-node24-log-${{ github.run_id }}
-          path: smoke-node24.log
+          name: smoke-nightly-node${{ matrix.node }}-failure-${{ github.run_id }}
+          path: |
+            ${{ runner.temp }}/cloudroom-smoke-nightly
+            smoke-nightly-node${{ matrix.node }}.log
           if-no-files-found: warn
           retention-days: 7
 
   publish:
     name: Publish to npm
-    needs: [prepare, build-and-smoke, smoke-node24]
+    needs: [prepare, build-and-smoke, smoke-nightly]
     # Equivalent to RELEASE_DRY_RUN == 'false' plus the fork guard: scheduled
     # runs always target nightly and publish for real, while manual runs need
     # dry_run=false. The env context is not available in a job-level if.
@@ -668,3 +706,125 @@ jobs:
             echo "- stable latest: \`${stable_latest}\`"
             echo "- nightly: \`${nightly_version}\`"
           } >> "$GITHUB_STEP_SUMMARY"
+
+  post-publish-health:
+    name: Post-publish health (nightly)
+    needs: [prepare, publish, verify-publish]
+    # Nightly only, after the npm version/tag verified. Stable `latest` is
+    # manual and out of scope here. The health job never moves a dist-tag, so a
+    # failed new nightly cannot roll the channel backwards.
+    if: >-
+      ${{ (github.event_name == 'schedule' || inputs.npm_tag == 'nightly')
+      && (github.event_name == 'schedule' || inputs.dry_run == false)
+      && (github.event_name != 'schedule' || vars.ENABLE_NIGHTLY == 'true') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      issues: write
+    env:
+      PACKAGE_VERSION: ${{ needs.publish.outputs.version }}
+      TARGET_SHA: ${{ needs.prepare.outputs.commit_sha }}
+      ISSUE_TITLE: Cloudroom nightly post-publish health failed
+    steps:
+      - name: Checkout the exact commit
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.prepare.outputs.commit_sha }}
+          persist-credentials: false
+
+      - name: Set up Node.js 24
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: 24
+
+      - name: Require a non-root runner
+        shell: bash
+        run: |
+          if [ "$(id -u)" -eq 0 ]; then
+            echo "::error::The post-publish health check must run as a non-root user; refusing uid 0."
+            exit 1
+          fi
+
+      - name: Install Playwright and Chromium
+        shell: bash
+        run: |
+          set -euo pipefail
+          pw_dir="${RUNNER_TEMP}/cloudroom-playwright"
+          npm install --prefix "$pw_dir" --no-audit --no-fund playwright
+          PLAYWRIGHT_BROWSERS_PATH="${RUNNER_TEMP}/cloudroom-playwright-browsers" \
+            "$pw_dir/node_modules/.bin/playwright" install --with-deps chromium
+          {
+            echo "PLAYWRIGHT_MODULE=${pw_dir}/node_modules/playwright"
+            echo "PLAYWRIGHT_BROWSERS_PATH=${RUNNER_TEMP}/cloudroom-playwright-browsers"
+          } >> "$GITHUB_ENV"
+
+      - name: Pack the exact published version
+        shell: bash
+        run: |
+          set -euo pipefail
+          published="${RUNNER_TEMP}/cloudroom-published"
+          mkdir -p "$published"
+          npm pack --pack-destination "$published" "cloudroom-npx@${PACKAGE_VERSION}"
+          tarball="$(find "$published" -name '*.tgz' -print -quit)"
+          if [ -z "$tarball" ]; then
+            echo "::error::npm pack did not download cloudroom-npx@${PACKAGE_VERSION}"
+            exit 1
+          fi
+          echo "Downloaded published tarball ${tarball}"
+          echo "TARBALL_PATH=${tarball}" >> "$GITHUB_ENV"
+
+      - name: Run the post-publish lifecycle health check
+        shell: bash
+        env:
+          CLOUDROOM_SMOKE_REQUIRE_BROWSER: "1"
+        run: |
+          set -euo pipefail
+          artifacts="${RUNNER_TEMP}/cloudroom-post-publish-health"
+          mkdir -p "$artifacts"
+          echo "Post-publish health for cloudroom-npx@${PACKAGE_VERSION} with Node $(node --version) as $(id -un) (uid $(id -u))"
+          node gui/packages/room-runtime/npx/smoke-nightly.mjs \
+            --artifacts-dir "$artifacts" \
+            "$TARBALL_PATH" 2>&1 | tee post-publish-health.log
+
+      - name: Upload post-publish logs on failure
+        if: failure()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: post-publish-health-failure-${{ github.run_id }}
+          path: |
+            ${{ runner.temp }}/cloudroom-post-publish-health
+            post-publish-health.log
+          if-no-files-found: warn
+          retention-days: 7
+
+      - name: Open or update the health issue
+        if: failure()
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          ARTIFACT_NAME: post-publish-health-failure-${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          body_file="${RUNNER_TEMP}/post-publish-health-issue.md"
+          {
+            printf 'The post-publish lifecycle health check failed for `cloudroom-npx@%s`.\n\n' "$PACKAGE_VERSION"
+            printf '%s\n' "- Workflow run: $RUN_URL"
+            printf '%s\n' "- Commit: \`$TARGET_SHA\`"
+            printf '%s\n' "- Failure artifact: \`$ARTIFACT_NAME\` (download it from the run page Artifacts section)"
+            printf '%s\n\n' "- npm tag: \`nightly\` (this job does not move or roll back dist-tags)"
+            printf 'The previous nightly remains available. Publish a fixed nightly once the failure is understood.\n'
+            if [ -f post-publish-health.log ]; then
+              printf '\n<details><summary>post-publish-health.log (last 60 lines)</summary>\n\n```text\n'
+              tail -n 60 post-publish-health.log
+              printf '```\n\n</details>\n'
+            fi
+          } > "$body_file"
+          number="$(gh issue list --repo "$GH_REPO" --state open --search "in:title \"${ISSUE_TITLE}\"" --json number --jq '.[0].number // empty')"
+          if [ -n "$number" ]; then
+            gh issue comment "$number" --repo "$GH_REPO" --body-file "$body_file"
+          else
+            gh issue create --repo "$GH_REPO" --title "$ISSUE_TITLE" --body-file "$body_file"
+          fi
