@@ -240,6 +240,9 @@ pub struct Session {
     // The latest turn stopped on a subscription usage limit.
     #[serde(skip)]
     usage_limited: bool,
+    // Claude rejected the login on its latest reply: a new login continues the thread, as after a usage limit.
+    #[serde(skip)]
+    login_rejected: bool,
     // The user switched accounts while this turn ran on the old login: if the limit stops it, it continues on the
     // new one at once (ADR 20261107-082836).
     #[serde(skip)]
@@ -897,6 +900,34 @@ impl Manager {
                 _ => None,
             },
         }
+    }
+
+    /// Whether `session_id` is running an unattended loop turn, or belongs to a loop session that has never
+    /// received an interactive app prompt.
+    pub(crate) fn unattended_loop(&self, session_id: &str) -> bool {
+        let local = self.local.lock().unwrap();
+        let mut current = Some(session_id);
+        for _ in 0..8 {
+            let Some(id) = current else { return false };
+            let Some(session) = local.sessions.get(id) else {
+                return false;
+            };
+            if session
+                .current_request
+                .as_deref()
+                .is_some_and(tokens::loop_run)
+            {
+                return true;
+            }
+            if session.current_request.as_deref().is_some_and(user_request) {
+                return false;
+            }
+            if id.starts_with("cr_auto_") && session.last_app_prompt.is_none() {
+                return true;
+            }
+            current = session.parent_session.as_deref();
+        }
+        false
     }
 
     /// Teleport to Local holds session `id` for `request` (#237): until `release`, a close, or FREEZE_MS without a
@@ -3416,7 +3447,7 @@ impl Manager {
         let replaced = session.switched_mid_turn
             || (turn_ended
                 && (session.handle.as_ref()).is_some_and(|h| h.login_changed(&self.config)));
-        if replaced && session.usage_limited && session.can_resume() {
+        if replaced && (session.usage_limited || session.login_rejected) && session.can_resume() {
             let queued = session.has_work();
             local.sessions.get_mut(id).unwrap().switched_mid_turn = false;
             let _ = local.append(id, "state", json!({"state":SessionState::Idle}), None);
@@ -3902,6 +3933,7 @@ impl Manager {
             runtime::Event::Authentication { accepted } => {
                 if local.sessions[id].harness == runtime::Kind::Claude {
                     self.claude_auth.request(accepted, &self.observability);
+                    local.sessions.get_mut(id).unwrap().login_rejected = !accepted;
                 }
             }
             runtime::Event::ChildRequest(child) => {

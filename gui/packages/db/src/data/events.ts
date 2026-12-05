@@ -1112,6 +1112,70 @@ export function getHighWaterMarks(
   return result;
 }
 
+/** `json_extract(data, paths)` of each thread's latest turn request; null for a thread with none. */
+function latestTurnRequestValues(
+  db: DbQueryConnection,
+  threadIds: readonly string[],
+  paths: string,
+): { threadId: string; value: unknown }[] {
+  return queryInSqliteVariableBatches({
+    dedupeKey: (threadId) => threadId,
+    fixedVariableCount: 0,
+    queryBatch: (ids) =>
+      db.all<{ threadId: string; value: unknown }>(sql`
+        WITH requested(thread_id) AS (
+          VALUES ${sql.join(
+            ids.map((id) => sql`(${id})`),
+            sql`, `,
+          )}
+        )
+        SELECT thread_id AS threadId, (
+          SELECT json_extract(data, ${sql.raw(paths)}) FROM events
+          WHERE events.thread_id = requested.thread_id
+            AND events.type = 'client/turn/requested'
+          ORDER BY sequence DESC
+          LIMIT 1
+        ) AS value
+        FROM requested
+      `),
+    values: threadIds,
+    variableCountPerValue: 1,
+  });
+}
+
+/** The thread that sent each thread's latest turn request (a Director or other agent message), for those that have one. */
+export function listLatestTurnSenderThreadIds(
+  db: DbQueryConnection,
+  threadIds: readonly string[],
+): Map<string, string> {
+  return new Map(
+    latestTurnRequestValues(db, threadIds, "'$.senderThreadId'").flatMap(
+      (row) =>
+        typeof row.value === "string" && row.value !== ""
+          ? [[row.threadId, row.value]]
+          : [],
+    ),
+  );
+}
+
+/** The model and effort of each thread's latest turn request, for those that have one. */
+export function listLatestTurnExecutionsByThreadIds(
+  db: DbQueryConnection,
+  threadIds: readonly string[],
+): Map<string, { model: string | null; reasoningLevel: string | null }> {
+  return new Map(
+    latestTurnRequestValues(
+      db,
+      threadIds,
+      "'$.execution.model', '$.execution.reasoningLevel'",
+    ).flatMap((row) => {
+      if (typeof row.value !== "string") return [];
+      const [model = null, reasoningLevel = null] = JSON.parse(row.value);
+      return [[row.threadId, { model, reasoningLevel }]];
+    }),
+  );
+}
+
 // No index covers (thread_id, created_at), so read the newest times within this many sequence numbers of the end.
 const LATEST_EVENT_TIME_WINDOW = 200;
 

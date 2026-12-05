@@ -1,4 +1,4 @@
-import { lstatSync } from "node:fs";
+import { lstatSync, readdirSync, readFileSync } from "node:fs";
 import { mkdir, readFile, realpath, rename, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
@@ -145,4 +145,24 @@ export async function prepareAntigravityLaunch(
 ): Promise<void> {
   await blockAntigravitySchedule(command, env);
   await addAntigravitySkillFolders(command, env);
+}
+
+export const ANTIGRAVITY_VERIFY_NOTICE = "Verification Required";
+
+/**
+ * Google blocks an account until its owner passes a check. agy's ACP reply is only "⚠ Verification Required": the
+ * link to the check is just in agy's own log, named after its PID. The turn fails with the notice and that link.
+ */
+export function antigravityVerifyError(agent: { pid: number | undefined; home: string | undefined }): string {
+  let link: string | undefined;
+  try {
+    const dir = join(agent.home || homedir(), ".gemini", "antigravity-cli", "log");
+    const log = readdirSync(dir).filter((name) => name.endsWith(`-${agent.pid}.log`)).sort().at(-1);
+    link =
+      log &&
+      [...readFileSync(join(dir, log), "utf8").matchAll(/"validation_url":\s*"(https:\/\/accounts\.google\.com\/[^"\s\\]+)"/gu)].at(-1)?.[1];
+  } catch {
+    // No log, no link: the card still explains the check.
+  }
+  return link ? `${ANTIGRAVITY_VERIFY_NOTICE}\n${link}` : ANTIGRAVITY_VERIFY_NOTICE;
 }

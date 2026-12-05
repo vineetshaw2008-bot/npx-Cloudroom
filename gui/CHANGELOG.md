@@ -2,6 +2,30 @@
 
 Also on [cloudroom.dev/changelog](https://www.cloudroom.dev/changelog).
 
+## 187
+
+Sign back in from the chat (2026-12-04)
+
+### Changes
+
+- When a Cloud Claude Code login stops working mid-thread, the chat shows a sign-in button, and the thread continues once you sign in.
+- Hermes now offers sign-in or a pasted API key right in the chat, instead of a raw error.
+- Antigravity stays on the Google account you pick, Local and Cloud, and you can remove This Mac for Cursor and Antigravity.
+- The auto-compact line in the context popover opens its setting in one click.
+- Security fixes.
+
+## 186
+
+Clear Antigravity error cards (2026-12-04)
+
+### Changes
+
+- Antigravity errors now explain themselves: a Google outage card when Google is out of capacity, and a "Google paused this account" card with a link to verify it.
+- When Antigravity hits its limit in a Cloud thread, the card now offers Switch account.
+- Drag agents by their grip to reorder them on the Accounts page.
+- The Director's Role and Ping message fields are compact, and open full-size in one click.
+- Security fixes.
+
 ## 185
 
 Pinned threads come first (2026-12-03)

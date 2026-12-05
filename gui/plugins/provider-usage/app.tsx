@@ -242,7 +242,7 @@ function rowLabel(label: string): { prefix: string | null; label: string } {
   };
 }
 
-/** Widens an agent's label column to fit its model rows, so all its bars still line up. */
+/** Widens the card's label column to fit its model rows, so every bar lines up, Cloudroom's and each agent's. */
 function labelColumnStyle(
   windows: readonly { label: string }[],
 ): CSSProperties | undefined {
@@ -296,9 +296,10 @@ function UsageLine({
       >
         {Math.round(usedPercent)}%
       </span>
+      {/* Starts at the 10ch the bar leaves it, so a long detail truncates instead of squeezing the bar. */}
       <span
         aria-hidden="true"
-        className="ml-[1ch] min-w-0 truncate tabular-nums text-subtle-foreground"
+        className="ml-[1ch] min-w-0 grow basis-[10ch] truncate tabular-nums text-subtle-foreground"
       >
         {detail}
       </span>
@@ -340,7 +341,7 @@ function PlanUsage({ plan }: { plan: PlanSummary }) {
               last={!plan.left && index === plan.meters.length - 1}
               label={meter.label}
               usedPercent={planMeterPercent(meter)}
-              detail={meter.label !== "extra" && plan.resetsAt ? refillCountdown(plan.resetsAt) : planMeterLeft(meter)}
+              detail={!plan.resetsAt ? planMeterLeft(meter) : meter.label === "extra" ? planMeterLeft(meter, "") : refillCountdown(plan.resetsAt)}
             />
           </span>
           <span className="sr-only">
@@ -629,7 +630,7 @@ const ACCOUNT_AGENTS = new Set([
   "acp-antigravity",
 ]);
 
-/** A quiet grey "+" at the end of an agent's row: opens the Accounts page on that agent. */
+/** A quiet grey "+" at the end of an agent's row that pops on hover: opens the Accounts page on that agent. */
 function AddAccountButton({
   providerId,
   name,
@@ -644,9 +645,9 @@ function AddAccountButton({
       href={`/settings/plugins/accounts?agent=${encodeURIComponent(providerId)}`}
       title={label}
       aria-label={label}
-      className="flex size-[18px] shrink-0 items-center justify-center rounded-[4px] bg-sidebar-accent text-muted-foreground no-underline hover:text-sidebar-foreground"
+      className="group flex size-[18px] shrink-0 items-center justify-center rounded-[4px] bg-sidebar-accent text-muted-foreground no-underline transition-colors duration-150 hover:bg-foreground/15 hover:text-sidebar-foreground"
     >
-      <Icon name="Plus" aria-hidden="true" className="size-3" />
+      <Icon name="Plus" aria-hidden="true" className="size-3 transition-transform duration-[350ms] ease-[cubic-bezier(0.34,1.9,0.64,1)] group-hover:scale-125 motion-reduce:transition-none" />
     </UrlLink>
   );
 }
@@ -1044,6 +1045,13 @@ export function ProviderUsageStatusContent({
           "min-h-0 space-y-1.5 overflow-y-auto px-[11px] pb-2.5 pt-1.5",
           MONO_CLASS,
         )}
+        style={labelColumnStyle(
+          providers.flatMap((provider) =>
+            provider.accounts.flatMap((account) =>
+              account.usage?.status === "ok" ? account.usage.windows : [],
+            ),
+          ),
+        )}
       >
         {plan === null || plan.meters.length === 0 ? null : (
           <PlanUsage plan={plan} />
@@ -1056,15 +1064,7 @@ export function ProviderUsageStatusContent({
           />
         )}
         {providers.map((provider) => (
-          <section
-            key={provider.id}
-            aria-label={provider.displayName}
-            style={labelColumnStyle(
-              provider.accounts.flatMap((account) =>
-                account.usage?.status === "ok" ? account.usage.windows : [],
-              ),
-            )}
-          >
+          <section key={provider.id} aria-label={provider.displayName}>
             <div className="flex min-w-0 items-center gap-2">
               <h2 className="flex min-w-0 flex-1 items-center gap-2 font-normal">
                 <ProviderIcon

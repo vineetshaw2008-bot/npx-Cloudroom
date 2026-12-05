@@ -123,15 +123,13 @@ import { showLoopMarkAtom } from "./sidebarCollapsedAtoms";
 
 const SIDEBAR_TITLE_DOUBLE_CLICK_MS = 400;
 
-/** A small glyph or word after the title (other project, shared sandbox); a click opens the row, hovering names it. */
+/** A small glyph after the title (other project); a click opens the row, hovering names it. */
 function ThreadTitleMark({
   icon,
-  text,
   label,
   onClick,
 }: {
-  icon?: IconName;
-  text?: string;
+  icon: IconName;
   label: string;
   onClick: () => void;
 }) {
@@ -148,7 +146,7 @@ function ThreadTitleMark({
             onClick();
           }}
         >
-          {icon ? <Icon name={icon} className="size-3.5" aria-hidden /> : <span className="text-[11px] leading-none" aria-hidden>{text}</span>}
+          <Icon name={icon} className="size-3.5" aria-hidden />
         </span>
       </TooltipTrigger>
       <TooltipContent side="top">{label}</TooltipContent>
@@ -411,6 +409,8 @@ function renderThreadRowContainer({
 interface ThreadStatusGlyphProps extends ThreadListIndicatorState {
   hideIdleDraftLabel?: boolean;
   isComputerUseActive?: boolean;
+  /** The thread that sent the latest turn's message. Its plugin may color the unread dot (the Director does). */
+  lastSenderThreadId?: string | null;
 }
 
 export function ThreadStatusGlyph({
@@ -427,6 +427,7 @@ export function ThreadStatusGlyph({
   isRuntimeActive,
   isWaitingOnSubagents,
   isWorkflowActive,
+  lastSenderThreadId = null,
   queuedWork,
 }: ThreadStatusGlyphProps) {
   const kind = resolveThreadListIndicator({
@@ -518,6 +519,7 @@ export function ThreadStatusGlyph({
     case "unread-success":
       return (
         <span
+          data-last-sender-thread-id={lastSenderThreadId ?? undefined}
           className={SIDEBAR_SUCCESS_STATUS_DOT_CLASS}
           aria-label={getThreadListIndicatorLabel(kind) ?? undefined}
         />
@@ -864,7 +866,7 @@ function ThreadRowComponent({
           data-sidebar-thread-computer-use-icon=""
           role="img"
           aria-label={computerUseLabel}
-          className="relative z-10 flex shrink-0 items-center"
+          className="pointer-events-auto relative z-10 flex shrink-0 items-center"
           onClick={(event) => {
             event.preventDefault();
             event.stopPropagation();
@@ -988,7 +990,7 @@ function ThreadRowComponent({
           />
         ) : showLoopMark ? (
           // A thread a loop started: its icon and a small ∞ share one soft tile (David, 2026-12-02, "tile pair").
-          <span className="relative isolate mr-[3px] flex shrink-0 items-center gap-1">
+          <span className="pointer-events-none relative isolate mr-[3px] flex shrink-0 items-center gap-1">
             {leadingIcon}
             <Icon
               name="Repeat"
@@ -996,6 +998,15 @@ function ThreadRowComponent({
               className="pointer-events-none size-3 shrink-0 text-muted-foreground"
             />
             <span className="pointer-events-none absolute -inset-[3px] -z-10 rounded-[5px] bg-foreground/[0.12]" />
+          </span>
+        ) : thread.parentThreadId !== null ? (
+          // The plugin that owns the parent may mark the row: the Director draws its icon beside a thread it started,
+          // in a tile like the loop mark (David, 2026-12-03, option B of 5).
+          <span
+            data-parent-thread-id={thread.parentThreadId}
+            className="pointer-events-none relative isolate flex shrink-0 items-center gap-1"
+          >
+            {leadingIcon}
           </span>
         ) : (
           leadingIcon
@@ -1031,13 +1042,6 @@ function ThreadRowComponent({
           <ThreadTitleMark
             icon="FolderExport"
             label={crossProjectLabel}
-            onClick={() => rowLinkRef.current?.click()}
-          />
-        ) : null}
-        {thread.sharedSandbox ? (
-          <ThreadTitleMark
-            text="Shared"
-            label="Runs in a shared Cloud sandbox"
             onClick={() => rowLinkRef.current?.click()}
           />
         ) : null}
@@ -1112,6 +1116,9 @@ function ThreadRowComponent({
                       !hasHiddenChildren && trailingIndicatorKind === "draft"
                     }
                     isComputerUseActive={computerUseActive}
+                    lastSenderThreadId={
+                      threadUnreadSuccess ? thread.lastSenderThreadId : null
+                    }
                     pluginStatus={pluginThreadRowStatus}
                   />
                 )}
