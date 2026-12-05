@@ -57,6 +57,7 @@ const THREAD_TITLE = "Smoke lifecycle thread";
 const PROJECT_NAME = "Smoke lifecycle project";
 const BROWSER_CACHE_KEY = "room.sidebar-bootstrap.1";
 const SERVER_IDENTITY_CACHE_KEY = "room.server-identity.1";
+const CHANNEL_DEFAULT_PORTS = new Set([41886, 41887, 42886, 42887]);
 
 const REQUIRED_INSTALLED_FILES = [
   "launcher.mjs",
@@ -92,6 +93,8 @@ let launcherSpawnError = null;
 let smokeBrowser = null;
 let smokeMainPage = null;
 let browserFailureScreenshotPath = null;
+const browserEvents = [];
+const MAX_BROWSER_EVENTS = 200;
 let unrelatedProcess = null;
 let keepTemp = false;
 let manifest = null;
@@ -335,7 +338,7 @@ async function main() {
   );
 
   const bootstrap = await readBootstrap(mainServerUrl, "main");
-  assertNoCallerCredential(bootstrap.response, "GET /api/v1/sidebar-bootstrap");
+  assertNoCallerCredential(bootstrap, "GET /api/v1/sidebar-bootstrap");
   pass("sidebar bootstrap read works without a caller cookie or token");
 
   const created = await createProjectAndThread(mainServerUrl);
@@ -1060,8 +1063,6 @@ function buildLauncherEnv({
   };
 }
 
-const CHANNEL_DEFAULT_PORTS = new Set([41886, 41887, 42886, 42887]);
-
 async function reserveFreePorts(count) {
   // The launcher refuses ports that belong to the other channel's defaults, so
   // never hand it one from the ephemeral range by accident.
@@ -1152,7 +1153,7 @@ async function waitForHealth(serverUrl, { label, notLaunchId } = {}) {
       );
     }
     try {
-      const response = await fetchEndpoint(`${serverUrl}/health`, 2_000);
+      const response = await fetchEndpoint(`${serverUrl}/health`, {}, 2_000);
       if (response.status === 200) {
         const body = response.body;
         if (
@@ -1700,11 +1701,24 @@ async function runBrowserPhase({
     mainPage = await context.newPage();
     activePage = mainPage;
     smokeMainPage = mainPage;
+    mainPage.on("console", (message) => {
+      if (message.type() !== "error" && message.type() !== "warning") return;
+      recordBrowserEvent(`console.${message.type()}`, message.text());
+    });
+    mainPage.on("pageerror", (error) => {
+      recordBrowserEvent("pageerror", error.stack ?? error.message);
+    });
+    mainPage.on("requestfailed", (request) => {
+      recordBrowserEvent(
+        "requestfailed",
+        `${request.method()} ${request.url()} ${request.failure()?.errorText ?? ""}`,
+      );
+    });
     await mainPage.goto(mainServerUrl, {
       timeout: 60_000,
       waitUntil: "domcontentloaded",
     });
-    const sidebar = mainPage.locator('[aria-label="Sidebar"]').first();
+    const sidebar = mainPage.locator('[data-sidebar="sidebar"]').first();
     await sidebar.waitFor({ state: "visible", timeout: 60_000 });
     await mainPage
       .getByText(THREAD_TITLE, { exact: false })
@@ -1732,7 +1746,7 @@ async function runBrowserPhase({
       timeout: 60_000,
       waitUntil: "domcontentloaded",
     });
-    const secondSidebar = secondTab.locator('[aria-label="Sidebar"]').first();
+    const secondSidebar = secondTab.locator('[data-sidebar="sidebar"]').first();
     await secondSidebar.waitFor({ state: "visible", timeout: 60_000 });
     await secondTab
       .getByText(THREAD_TITLE, { exact: false })
@@ -1774,7 +1788,7 @@ async function runBrowserPhase({
       waitUntil: "domcontentloaded",
     });
     const staleFreshSidebar = staleFreshPage
-      .locator('[aria-label="Sidebar"]')
+      .locator('[data-sidebar="sidebar"]')
       .first();
     await staleFreshSidebar.waitFor({ state: "visible", timeout: 60_000 });
     await staleFreshPage.waitForTimeout(2_000);
@@ -1797,7 +1811,7 @@ async function runBrowserPhase({
       timeout: 60_000,
       waitUntil: "domcontentloaded",
     });
-    const freshSidebar = freshPage.locator('[aria-label="Sidebar"]').first();
+    const freshSidebar = freshPage.locator('[data-sidebar="sidebar"]').first();
     await freshSidebar.waitFor({ state: "visible", timeout: 60_000 });
     await freshPage.waitForTimeout(2_000);
     await assertNoHello(freshSidebar, "fresh data folder tab");
@@ -1809,6 +1823,13 @@ async function runBrowserPhase({
     pass(
       "browser H2: a fresh profile against a fresh data folder shows no hello and no cross-talk",
     );
+
+    // These contexts point at a stopped server. Close them before the restart
+    // checks so Chromium is not keeping three idle apps alive on a dead origin.
+    await staleFreshContext.close();
+    await freshContext.close();
+    await secondTab.close();
+    activePage = mainPage;
   } catch (error) {
     if (activePage !== null) {
       await screenshotBrowserFailure(activePage);
@@ -1832,22 +1853,91 @@ async function assertBrowserAfterRestart(label) {
     return;
   }
   const page = smokeMainPage;
-  try {
-    await page.reload({ timeout: 60_000, waitUntil: "domcontentloaded" });
-    const sidebar = page.locator('[aria-label="Sidebar"]').first();
-    await sidebar.waitFor({ state: "visible", timeout: 90_000 });
-    await page
-      .getByText(THREAD_TITLE, { exact: false })
-      .first()
-      .waitFor({ state: "visible", timeout: 90_000 });
-    await assertNoHello(sidebar, label);
-    const cookies = await page.context().cookies(mainServerUrl);
-    if (cookies.some((cookie) => cookie.name === "cloudroom_caller")) {
-      throw new Error(`${label} browser session has a cloudroom_caller cookie`);
+  let lastError = null;
+  for (let attempt = 1; attempt <= 2; attempt += 1) {
+    try {
+      browserEvents.length = 0;
+      if (attempt === 1) {
+        await page.reload({ timeout: 60_000, waitUntil: "domcontentloaded" });
+      } else {
+        appendTranscript(
+          `browser ${label}: reloading through about:blank after a blank page`,
+        );
+        await page.goto("about:blank", { timeout: 15_000 }).catch(() => {});
+        await page.goto(mainServerUrl, {
+          timeout: 60_000,
+          waitUntil: "domcontentloaded",
+        });
+      }
+      const sidebar = page.locator('[data-sidebar="sidebar"]').first();
+      await sidebar.waitFor({
+        state: "visible",
+        timeout: attempt === 1 ? 45_000 : 90_000,
+      });
+      await page
+        .getByText(THREAD_TITLE, { exact: false })
+        .first()
+        .waitFor({ state: "visible", timeout: 90_000 });
+      await assertNoHello(sidebar, label);
+      const cookies = await page.context().cookies(mainServerUrl);
+      if (cookies.some((cookie) => cookie.name === "cloudroom_caller")) {
+        throw new Error(
+          `${label} browser session has a cloudroom_caller cookie`,
+        );
+      }
+      browserEvents.length = 0;
+      return;
+    } catch (error) {
+      lastError = error;
+      appendTranscript(
+        `browser ${label} attempt ${attempt} failed: ${formatError(error)}`,
+      );
+      await appendBrowserDiagnostics(page, label, attempt);
     }
-  } catch (error) {
-    await screenshotBrowserFailure(page);
-    throw error;
+  }
+  await screenshotBrowserFailure(page);
+  throw lastError;
+}
+
+function recordBrowserEvent(kind, detail) {
+  browserEvents.push(`${kind}: ${detail}`);
+  if (browserEvents.length > MAX_BROWSER_EVENTS) browserEvents.shift();
+}
+
+async function appendBrowserDiagnostics(page, label, attempt) {
+  const state = await page
+    .evaluate((identityKey) => {
+      const root = document.getElementById("root");
+      const bundle = performance
+        .getEntriesByType("resource")
+        .filter((entry) => /\/assets\/index-.*\.js/u.test(entry.name))
+        .map((entry) => ({
+          duration: Math.round(entry.duration),
+          name: entry.name,
+          responseStatus: entry.responseStatus,
+          transferSize: entry.transferSize,
+        }));
+      return {
+        bodyText: document.body?.innerText.slice(0, 400) ?? "",
+        bundle,
+        identity: window.localStorage.getItem(identityKey),
+        readyState: document.readyState,
+        rootChildren: root?.childElementCount ?? -1,
+        scripts: [...document.scripts]
+          .map((script) => script.src)
+          .filter((src) => src !== ""),
+        url: window.location.href,
+      };
+    }, SERVER_IDENTITY_CACHE_KEY)
+    .catch((error) => ({ error: formatError(error) }));
+  appendTranscript(
+    `browser ${label} attempt ${attempt} diagnostics: ${JSON.stringify(state)}`,
+  );
+  if (browserEvents.length > 0) {
+    appendTranscript(
+      `browser ${label} attempt ${attempt} events:\n${browserEvents.join("\n")}`,
+    );
+    browserEvents.length = 0;
   }
 }
 
@@ -1897,7 +1987,7 @@ async function loadPlaywright() {
   return null;
 }
 
-async function fetchEndpoint(url, timeoutMs = 10_000, options = {}) {
+async function fetchEndpoint(url, options = {}, timeoutMs = 10_000) {
   const response = await fetch(url, {
     redirect: "manual",
     signal: AbortSignal.timeout(timeoutMs),

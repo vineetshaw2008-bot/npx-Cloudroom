@@ -1,3 +1,4 @@
+import { readFile } from "node:fs/promises";
 import { describe, expect, it } from "vitest";
 import {
   assertNonRoot,
@@ -9,6 +10,29 @@ import {
 
 const ANSI = "\u001b[2m";
 const RESET = "\u001b[0m";
+
+describe("smoke-nightly module initialization", () => {
+  it("declares top-level constants before awaiting main", async () => {
+    const source = await readFile(
+      new URL("../npx/smoke-nightly.mjs", import.meta.url),
+      "utf8",
+    );
+    const lines = source.split("\n");
+    const mainIndex = lines.findIndex((line) =>
+      /^\s*await main\(\);$/u.test(line),
+    );
+    expect(mainIndex).toBeGreaterThan(0);
+
+    const lateDeclarations = lines
+      .map((line, index) => ({ index, line }))
+      .filter(
+        ({ index, line }) =>
+          index > mainIndex && /^(?:const|let|var) /u.test(line),
+      );
+
+    expect(lateDeclarations).toEqual([]);
+  });
+});
 
 function readyBlock(lines) {
   return [
