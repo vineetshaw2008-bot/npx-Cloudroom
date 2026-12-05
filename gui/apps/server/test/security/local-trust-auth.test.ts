@@ -1,5 +1,7 @@
 import { defaultAppSettings } from "@cloudroom/domain";
 import { CALLER_PROOF_STATUS_HEADER } from "@cloudroom/config/caller-proof";
+import { mkdir, writeFile } from "node:fs/promises";
+import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { createApp } from "../../src/server.js";
 import {
@@ -8,12 +10,94 @@ import {
   type RunningTestServer,
 } from "../helpers/test-app.js";
 
+const LOCAL_PLUGIN_SOURCE = `
+  import { defineRpcContract } from "@cloudroom/plugin-sdk";
+  import { z } from "zod";
+
+  const rpcContract = defineRpcContract({
+    ping: { input: z.object({}), output: z.object({ pong: z.boolean() }) },
+  });
+
+  export default function plugin(bb: any) {
+    bb.http.route("GET", "/local", (c: any) => c.json({ ok: true }), {
+      auth: "local",
+    });
+    bb.rpc.register(rpcContract, {
+      ping: () => ({ pong: true }),
+    });
+  }
+`;
+
+type TestApp = ReturnType<typeof createApp>["app"];
+type SocketAddresses = { localAddress?: string; remoteAddress?: string };
+
+const LOOPBACK: SocketAddresses = {
+  localAddress: "127.0.0.1",
+  remoteAddress: "127.0.0.1",
+};
+const NON_LOOPBACK_REMOTE: SocketAddresses = {
+  localAddress: "127.0.0.1",
+  remoteAddress: "203.0.113.10",
+};
+
 let server: RunningTestServer | null = null;
 
 afterEach(async () => {
   await server?.close();
   server = null;
 });
+
+async function withLocalPlugin(
+  callerAuthMode: "local" | "required",
+  run: (app: TestApp) => Promise<void>,
+): Promise<void> {
+  await withTestHarness({ callerAuthMode }, async (harness) => {
+    const { app, pluginService } = createApp(harness.deps);
+    const rootDir = join(harness.config.dataDir, "local-trust-plugin");
+    await mkdir(rootDir, { recursive: true });
+    await writeFile(
+      join(rootDir, "package.json"),
+      JSON.stringify({
+        name: "bb-plugin-local-trust",
+        version: "0.1.0",
+        bb: {
+          name: "Local trust fixture",
+          description: "Local trust fixture.",
+          branding: { icon: "Zap" },
+          server: "./server.ts",
+        },
+      }),
+    );
+    await writeFile(join(rootDir, "server.ts"), LOCAL_PLUGIN_SOURCE);
+    const entry = await pluginService.installPath(rootDir);
+    expect(entry.status).toBe("running");
+    try {
+      await run(app);
+    } finally {
+      await pluginService.stop();
+    }
+  });
+}
+
+function socketFetch(
+  app: TestApp,
+  path: string,
+  init: {
+    body?: unknown;
+    headers?: Record<string, string>;
+    method?: string;
+    socket: SocketAddresses;
+  },
+): Promise<Response> {
+  return app.fetch(
+    new Request(`http://127.0.0.1:3334${path}`, {
+      method: init.method ?? (init.body === undefined ? "GET" : "POST"),
+      headers: { "content-type": "application/json", ...init.headers },
+      ...(init.body === undefined ? {} : { body: JSON.stringify(init.body) }),
+    }),
+    { incoming: { socket: init.socket } },
+  );
+}
 
 function send(
   baseUrl: string,
@@ -133,6 +217,71 @@ describe("local-trust caller auth", () => {
       });
 
       expect(response.status).toBe(401);
+    });
+  });
+
+  it("trusts local-auth plugin HTTP and RPC routes on loopback", async () => {
+    await withLocalPlugin("local", async (app) => {
+      const http = await socketFetch(
+        app,
+        "/api/v1/plugins/local-trust/http/local",
+        { socket: LOOPBACK },
+      );
+      expect(http.status).toBe(200);
+      expect(await http.json()).toEqual({ ok: true });
+
+      const rpc = await socketFetch(
+        app,
+        "/api/v1/plugins/local-trust/rpc/ping",
+        { body: {}, method: "POST", socket: LOOPBACK },
+      );
+      expect(rpc.status).toBe(200);
+      expect(await rpc.json()).toEqual({ ok: true, result: { pong: true } });
+    });
+  });
+
+  it("refuses local-auth plugin routes from a non-loopback remote", async () => {
+    await withLocalPlugin("local", async (app) => {
+      const response = await socketFetch(
+        app,
+        "/api/v1/plugins/local-trust/http/local",
+        { socket: NON_LOOPBACK_REMOTE },
+      );
+
+      expect(response.status).toBe(401);
+    });
+  });
+
+  it("still refuses unproven local-auth plugin routes in required mode", async () => {
+    await withLocalPlugin("required", async (app) => {
+      const http = await socketFetch(
+        app,
+        "/api/v1/plugins/local-trust/http/local",
+        { socket: LOOPBACK },
+      );
+      expect(http.status).toBe(401);
+
+      const rpc = await socketFetch(
+        app,
+        "/api/v1/plugins/local-trust/rpc/ping",
+        { body: {}, method: "POST", socket: LOOPBACK },
+      );
+      expect(rpc.status).toBe(401);
+    });
+  });
+
+  it("keeps the hostile-origin boundary for local-auth plugin routes", async () => {
+    await withLocalPlugin("local", async (app) => {
+      const response = await socketFetch(
+        app,
+        "/api/v1/plugins/local-trust/http/local",
+        {
+          headers: { origin: "https://evil.example" },
+          socket: LOOPBACK,
+        },
+      );
+
+      expect(response.status).toBe(403);
     });
   });
 });
