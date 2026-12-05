@@ -37,6 +37,7 @@ import {
 import { initializePreferredTheme } from "./hooks/useTheme";
 import { initializeFavicon } from "./lib/favicon-color-preference";
 import { installForeignDomMutationGuard } from "./lib/foreign-dom-mutation-guard";
+import { syncServerIdentityFromHealth } from "./lib/browser-local-data";
 import { installAppQueryClientBrowserEvents } from "./lib/query-client";
 import { appQueryClient } from "./lib/app-query-client";
 import { getRoomDesktopInfo } from "./lib/room-desktop";
@@ -193,29 +194,41 @@ function render() {
   );
 }
 
-if (viewingOtherMac()) {
-  // The desktop app showing another Mac stays on it through a drop. It never reloads into Cloud threads like a phone.
-  keepOfflineCopy();
-  keepOtherMacOnScreen();
-  render();
-} else if (isPhoneRelay()) {
-  document.documentElement.dataset.cloudroomPhone = "true";
-  if (edgeFallbackOffline()) {
-    installCloudServer();
-    registerPhoneWorker();
+async function start() {
+  if (viewingOtherMac()) {
+    // The desktop app showing another Mac stays on it through a drop. It never reloads into Cloud threads like a phone.
+    await syncServerIdentityFromHealth();
+    keepOfflineCopy();
+    keepOtherMacOnScreen();
     render();
-  } else {
-    void macOffline().then((offline) => {
-      if (offline) {
-        installCloudServer();
-        registerPhoneWorker();
-      } else {
-        keepOfflineCopy();
-        reloadWhenMacGoesOffline();
-      }
-      render();
-    });
+    return;
   }
-} else {
+
+  if (isPhoneRelay()) {
+    document.documentElement.dataset.cloudroomPhone = "true";
+    await syncServerIdentityFromHealth();
+    if (edgeFallbackOffline()) {
+      installCloudServer();
+      registerPhoneWorker();
+      render();
+    } else {
+      void macOffline().then((offline) => {
+        if (offline) {
+          installCloudServer();
+          registerPhoneWorker();
+        } else {
+          keepOfflineCopy();
+          reloadWhenMacGoesOffline();
+        }
+        render();
+      });
+    }
+    return;
+  }
+
+  // Bind browser-local drafts/voice to this server launch before any composer reads them.
+  await syncServerIdentityFromHealth();
   render();
 }
+
+void start();

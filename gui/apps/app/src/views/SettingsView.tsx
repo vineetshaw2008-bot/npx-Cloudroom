@@ -103,6 +103,7 @@ import {
   ThreadPurposeSettingsSection,
 } from "@/components/settings/ThreadNamingSettingsSection";
 import { AboutSettingsSection } from "@/components/settings/AboutSettingsSection";
+import { LocalDataSettingsSection } from "@/components/settings/LocalDataSettingsSection";
 import { ChangelogSettingsSection } from "@/components/settings/ChangelogSettingsSection";
 import { KeyboardSettingsSection } from "@/components/settings/KeyboardSettingsSection";
 import { BrowserSettingsSection } from "@/components/settings/BrowserSettingsSection";
@@ -1682,6 +1683,7 @@ export function SettingsView() {
             })
           }
         />
+        <LocalDataSettingsSection />
         <AboutSettingsSection />
       </>
     );

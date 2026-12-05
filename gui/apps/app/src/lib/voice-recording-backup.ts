@@ -67,6 +67,29 @@ export const deleteVoiceRecording = (id: number) =>
     store.delete(id === 0 ? LEGACY_KEY : recordingRange(id)),
   ).catch(() => {});
 
+/** Removes every backed-up recording, for "Clear local data" and server identity changes. */
+export async function clearVoiceRecordings(): Promise<void> {
+  activeIds.clear();
+  const pendingDb = dbPromise;
+  dbPromise = null;
+  if (pendingDb !== null) {
+    try {
+      (await pendingDb).close();
+    } catch {}
+  }
+  if (typeof indexedDB === "undefined") return;
+  await new Promise<void>((resolve) => {
+    try {
+      const request = indexedDB.deleteDatabase("cloudroom-voice");
+      request.onsuccess = () => resolve();
+      request.onerror = () => resolve();
+      request.onblocked = () => resolve();
+    } catch {
+      resolve();
+    }
+  });
+}
+
 export async function loadVoiceRecordings(): Promise<SavedVoiceRecording[]> {
   const savedById = new Map<number, { chunks: Blob[]; missingStart: boolean }>();
   const keptById = new Map<number, string>();
