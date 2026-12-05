@@ -430,6 +430,20 @@ describe("consumer-specific config", () => {
     expect(serverConfig.ROOM_SERVER_BIND_HOST).toBe("0.0.0.0");
   });
 
+  it.each([
+    ["::1", "::1"],
+    ["[::1]", "::1"],
+    ["127.24.10.2", "127.24.10.2"],
+  ])("accepts the loopback server bind host %s", (host, expected) => {
+    const serverConfig = loadServerConfig({
+      env: createServerRuntimeEnv({
+        ROOM_SERVER_BIND_HOST: host,
+      }),
+    });
+
+    expect(serverConfig.ROOM_SERVER_BIND_HOST).toBe(expected);
+  });
+
   it("rejects an unsupported server bind host", () => {
     expect(() =>
       loadServerConfig({

@@ -31,6 +31,8 @@ const REQUIRED_FILES = [
   "server/dist/assets/cloudroom-core/cloudroom",
   "host-daemon/dist/daemon-bundle.mjs",
   "host-daemon/dist/room-cli",
+  "launcher.mjs",
+  "channel.mjs",
 ];
 
 function fail(message) {
@@ -108,6 +110,7 @@ async function main() {
   }
 
   await copyFile(join(npxDir, "launcher.mjs"), join(outDir, "launcher.mjs"));
+  await copyFile(join(npxDir, "channel.mjs"), join(outDir, "channel.mjs"));
   await copyFile(join(npxDir, "README.md"), join(outDir, "README.md"));
   await copyFile(join(repoRoot, "LICENSE"), join(outDir, "LICENSE"));
   await copyFile(join(repoRoot, "NOTICE"), join(outDir, "NOTICE"));
@@ -145,6 +148,7 @@ async function main() {
       "server",
       "host-daemon",
       "launcher.mjs",
+      "channel.mjs",
       "README.md",
       "LICENSE",
       "NOTICE",

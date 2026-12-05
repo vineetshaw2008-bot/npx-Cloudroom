@@ -32,6 +32,7 @@ const LOG_TAIL_LINES = 100;
 
 const REQUIRED_INSTALLED_FILES = [
   "launcher.mjs",
+  "channel.mjs",
   "dist/room-runtime.js",
   "dist/room-cli.js",
   "app/dist/index.html",

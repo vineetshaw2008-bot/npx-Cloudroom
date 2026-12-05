@@ -86,21 +86,55 @@ npx --allow-scripts=better-sqlite3,node-pty,@parcel/watcher cloudroom-npx@nightl
 
 ## Data folder and logs
 
-The default data folder is `~/.cloudroom-npx`. It holds the database, auth
-state, plugins, thread storage, and logs. Override it with `--data-dir <path>`
-or `BB_DATA_DIR`.
+Each channel keeps its own data folder: the database, runtime record, lock,
+plugins, thread storage, caller proofs, and logs all live there.
+
+| Channel | Default data folder |
+| --- | --- |
+| Stable (`latest`) | `~/.cloudroom-npx` |
+| Nightly | `~/.cloudroom-npx-nightly` |
+
+Override the folder with `--data-dir <path>` or `BB_DATA_DIR`. Stable and
+nightly refuse to share the other channel's default folder or default ports.
+
+The collision check is deterministic from this install alone: it can see the
+other channel's defaults, not its custom overrides. If you point both channels
+at the same non-default folder or port, this check cannot detect it. Do not
+reuse a custom folder across channels; the second start then has to share the
+folder or reclaim the same port.
+
+If an older nightly install already used `~/.cloudroom-npx`, startup prints a
+notice and keeps using that folder. Nothing is copied automatically. To move
+the data, stop Cloudroom, move or copy the folder yourself, then start nightly
+again.
 
 Logs are under `<data-dir>/logs/`. Startup failures and crashes that bypass the
 logger also go to `<data-dir>/logs/*-stdio.log`.
 
 ## Ports
 
-- Web app: `41886`
-- Host daemon: `41887`
+| Channel | Web app | Host daemon |
+| --- | --- | --- |
+| Stable (`latest`) | `41886` | `41887` |
+| Nightly | `42886` | `42887` |
 
 Override them with `--server-port <port>` and `--host-daemon-port <port>`, or
-with `BB_SERVER_PORT` and `BB_HOST_DAEMON_PORT`. The server binds
-`127.0.0.1` by default.
+with `BB_SERVER_PORT` and `BB_HOST_DAEMON_PORT`.
+
+The channel is read from the installed package version: a version containing
+`-nightly.` is nightly; everything else is stable. This needs no network call
+and does not depend on the current directory.
+
+## Loopback only
+
+The npx launcher binds the server to `127.0.0.1` by default and the host daemon
+to `127.0.0.1`. A bind host must be a loopback address: `127.0.0.0/8` or
+`::1`. Values such as `0.0.0.0`, `::`, a LAN IP, or a hostname are rejected at
+startup.
+
+Remote access is your own workflow. Use your own tunnel if you need it; there
+is no public-bind flag, and the Host/Origin guard still applies to every
+request.
 
 ## npm 12
 

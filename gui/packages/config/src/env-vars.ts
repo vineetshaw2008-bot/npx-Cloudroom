@@ -16,11 +16,12 @@ import {
   validateTranscriptionModel,
 } from "./inference-model.js";
 import { validateLogLevel } from "./log-level.js";
+import { isLoopbackAddress } from "./loopback.js";
 import { validateOptionalUrl, validateRequiredUrl } from "./public-url.js";
 import { ROOM_LOOPBACK_HOST, parsePortValue } from "./runtime.js";
 import { toOptionalString } from "./strings.js";
 
-export type ServerBindHost = "127.0.0.1" | "0.0.0.0";
+export type ServerBindHost = string;
 
 function parseBooleanEnvValue(args: EnvVarParseArgs): boolean {
   const normalizedValue = args.value.trim().toLowerCase();
@@ -111,11 +112,14 @@ function parsePortEnvValue(args: EnvVarParseArgs): number {
 
 export function parseServerBindHost(value: string): ServerBindHost {
   const trimmedValue = value.trim();
-  if (trimmedValue === "127.0.0.1" || trimmedValue === "0.0.0.0") {
-    return trimmedValue;
+  const normalizedValue = trimmedValue.replace(/^\[(.*)\]$/u, "$1");
+  if (normalizedValue === "0.0.0.0" || isLoopbackAddress(normalizedValue)) {
+    return normalizedValue;
   }
 
-  throw new Error('ROOM_SERVER_BIND_HOST must be "127.0.0.1" or "0.0.0.0"');
+  throw new Error(
+    'ROOM_SERVER_BIND_HOST must be "127.0.0.1" or "0.0.0.0", or a loopback address (127.0.0.0/8 or ::1)',
+  );
 }
 
 function parseServerBindHostEnvValue(args: EnvVarParseArgs): ServerBindHost {

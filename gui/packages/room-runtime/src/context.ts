@@ -11,6 +11,7 @@ import {
   parseAppSurface,
 } from "@cloudroom/config/app-surface";
 import { HUMAN_CLICK_PUBLIC_KEY_ENV } from "@cloudroom/config/human-click";
+import { isLoopbackAddress } from "@cloudroom/config/loopback";
 import {
   roomAppManagedEnvFileSchema,
   formatRoomAppConfigPath,
@@ -171,6 +172,10 @@ export function resolveContext(entrypointUrl: string, env: NodeJS.ProcessEnv, ho
   const dataDir = resolveDataDir(env, homeDir);
   const serverPort = resolvePortFromEnv({ defaultPort: ROOM_PROD_SERVER_PORT, env, legacyName: "BB_SERVER_PORT", name: "ROOM_SERVER_PORT" });
   const daemonPort = resolvePortFromEnv({ defaultPort: ROOM_PROD_HOST_DAEMON_PORT, env, legacyName: "BB_HOST_DAEMON_PORT", name: "ROOM_HOST_DAEMON_PORT" });
+  const configuredBindHost = env.ROOM_SERVER_BIND_HOST ?? env.BB_SERVER_BIND_HOST;
+  const serverBindHost = configuredBindHost === undefined ? ROOM_LOOPBACK_HOST : parseServerBindHost(configuredBindHost);
+  const connectionHost = serverBindHost === "0.0.0.0" ? ROOM_LOOPBACK_HOST : serverBindHost;
+  const connectionUrlHost = connectionHost.includes(":") ? `[${connectionHost}]` : connectionHost;
   const unpackedAppDistDir = built("apps/app/dist", "app/dist");
   const daemonBundleDir = built("apps/host-daemon/dist", "host-daemon/dist");
   return {
@@ -190,7 +195,7 @@ export function resolveContext(entrypointUrl: string, env: NodeJS.ProcessEnv, ho
     logDir: join(dataDir, "logs"),
     serverEntry: built("apps/server/dist/index.js", "server/dist/index.js"),
     serverPort,
-    serverUrl: toOptionalString(env.ROOM_SERVER_URL) ?? `http://${ROOM_LOOPBACK_HOST}:${serverPort}`,
+    serverUrl: toOptionalString(env.ROOM_SERVER_URL) ?? `http://${connectionUrlHost}:${serverPort}`,
   };
 }
 
@@ -255,6 +260,18 @@ function applyWorktreePolicy(env: NodeJS.ProcessEnv, policy: WorktreeRuntimePoli
   return next;
 }
 
+const NPX_LAUNCHER_ENV = "ROOM_NPX_LAUNCHER";
+
+/** The npx launcher validates its own environment and flags; saved settings must not bypass that lock. */
+function assertNpxLoopbackBindHost(env: NodeJS.ProcessEnv): void {
+  if (env[NPX_LAUNCHER_ENV] !== "1") return;
+  const bindHost = (env.ROOM_SERVER_BIND_HOST ?? env.BB_SERVER_BIND_HOST)?.trim();
+  if (bindHost === undefined || isLoopbackAddress(bindHost)) return;
+  throw new Error(
+    `Refusing to bind Cloudroom to "${bindHost}": the npx launcher only accepts loopback bind hosts (127.0.0.0/8 or ::1). Remote access is your own workflow; use your own tunnel instead of exposing the app directly. See https://www.npmjs.com/package/cloudroom-npx#loopback-only.`,
+  );
+}
+
 /**
  * Works out folders, ports and environment. "local" runs the server here (desktop app, pnpm start);
  * "remote" talks to a server elsewhere (a joined machine's host daemon, room-cli).
@@ -291,6 +308,8 @@ export async function resolveRuntime(args: {
     ...saved,
     ...(args.options.serverBindHost !== undefined ? { ROOM_SERVER_BIND_HOST: args.options.serverBindHost } : {}),
   }));
+  assertNpxLoopbackBindHost(env);
+  assertNpxLoopbackBindHost(serverEnv);
   if (args.mode === "local") {
     delete env.ROOM_SERVER_URL;
     delete serverEnv.ROOM_SERVER_URL;
@@ -382,5 +401,6 @@ export function createSharedEnv(context: AppContext, env: NodeJS.ProcessEnv): No
 }
 
 export function serverListenerUrl(bindHost: string | undefined, port: number): string {
-  return `http://${parseServerBindHost(bindHost ?? ROOM_LOOPBACK_HOST)}:${String(port)}`;
+  const host = parseServerBindHost(bindHost ?? ROOM_LOOPBACK_HOST);
+  return `http://${host.includes(":") ? `[${host}]` : host}:${String(port)}`;
 }
