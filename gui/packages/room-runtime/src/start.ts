@@ -3,12 +3,11 @@ import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { homedir } from "node:os";
 import { fileURLToPath } from "node:url";
-import { APP_SURFACE_ENV_NAME, APP_SURFACE_WEB, parseAppSurface } from "@cloudroom/config/app-surface";
 import {
-  claimRoomAppRuntimeFile,
-  clearOwnRoomAppRuntimeFile,
-  formatRoomAppRuntimeFilePath,
-} from "@cloudroom/config/app-runtime-file";
+  APP_SURFACE_ENV_NAME,
+  APP_SURFACE_WEB,
+  parseAppSurface,
+} from "@cloudroom/config/app-surface";
 import {
   BROWSER_AUTH_PATH,
   DEFAULT_CALLER_AUTH_MODE,
@@ -32,7 +31,27 @@ import {
   type WorktreeRuntimePolicy,
 } from "./context.js";
 import { runHostDaemon } from "./host.js";
-import { beginStep, bold, cyan, dim, endStep, green, log, red, yellow } from "./launcher-output.js";
+import {
+  beginStep,
+  bold,
+  cyan,
+  dim,
+  endStep,
+  green,
+  log,
+  red,
+  yellow,
+} from "./launcher-output.js";
+import {
+  acquireRoomRuntimeOwnership,
+  channelFromVersion,
+  formatOwnershipBlockedError,
+  formatPortInUseError,
+  formatStopResult,
+  probeServerPort,
+  stopRoomRuntime,
+  type RoomRuntimeRecord,
+} from "./ownership.js";
 import {
   daemonLogSize,
   delay,
@@ -72,6 +91,7 @@ const HELP = `Cloudroom launcher
 
 Usage:
   room-runtime [--data-dir <path>] [--server-bind-host <host>] [--server-port <port>] [--host-daemon-port <port>]
+  room-runtime stop [--data-dir <path>]
   room-runtime host-daemon [--server-url <url>] [--host-daemon-port <port>] [--host-id <id>] [--enroll-key <key>] [--auto-update]
   room-runtime host-daemon join --server-url <url> [--host-daemon-port <port>] [--join-code <code> --host-id <id>] [--auto-update]
 `;
@@ -82,9 +102,10 @@ export async function startServerProcess(args: {
   env: NodeJS.ProcessEnv;
   processes: Processes;
   beforeStart?: () => Promise<void> | void;
+  launchId?: string;
 }): Promise<ManagedProcessRun> {
   await args.beforeStart?.();
-  const launchId = randomUUID();
+  const launchId = args.launchId ?? randomUUID();
   const run = spawnManaged({
     processName: "server",
     entry: args.context.serverEntry,
@@ -93,16 +114,26 @@ export async function startServerProcess(args: {
   });
   args.processes.server = run;
   try {
-    await waitForServerHealth({ childProcess: run.childProcess, expectedLaunchId: launchId, url: `${args.context.serverUrl}/health` });
+    await waitForServerHealth({
+      childProcess: run.childProcess,
+      expectedLaunchId: launchId,
+      url: `${args.context.serverUrl}/health`,
+    });
     return run;
   } catch (error) {
     await stopProcess(run.childProcess, "server", "SIGTERM");
     if (args.processes.server === run) args.processes.server = null;
-    throw new Error(`Server failed to become healthy: ${error instanceof Error ? error.message : String(error)}`);
+    throw new Error(
+      `Server failed to become healthy: ${error instanceof Error ? error.message : String(error)}`,
+    );
   }
 }
 
-async function startDaemonProcess(context: AppContext, env: NodeJS.ProcessEnv, processes: Processes): Promise<ManagedProcessRun> {
+async function startDaemonProcess(
+  context: AppContext,
+  env: NodeJS.ProcessEnv,
+  processes: Processes,
+): Promise<ManagedProcessRun> {
   const run = spawnManaged({
     processName: "daemon",
     entry: context.daemonEntry,
@@ -133,12 +164,20 @@ async function startDaemonProcess(context: AppContext, env: NodeJS.ProcessEnv, p
   } catch (error) {
     await stopProcess(run.childProcess, "daemon", "SIGTERM");
     if (processes.daemon === run) processes.daemon = null;
-    throw new Error(`Host daemon failed to become healthy: ${error instanceof Error ? error.message : String(error)}`);
+    throw new Error(
+      `Host daemon failed to become healthy: ${error instanceof Error ? error.message : String(error)}`,
+    );
   }
 }
 
-export async function stopAll(processes: Processes, signal: NodeJS.Signals): Promise<void> {
-  await Promise.all([processes.server?.terminate(signal), processes.daemon?.terminate(signal)]);
+export async function stopAll(
+  processes: Processes,
+  signal: NodeJS.Signals,
+): Promise<void> {
+  await Promise.all([
+    processes.server?.terminate(signal),
+    processes.daemon?.terminate(signal),
+  ]);
 }
 
 /** Retries a crashed process every second until it is back or we are shutting down. */
@@ -154,11 +193,17 @@ async function restart(args: {
     beginStep(`Restarting ${processLabel(args.name)}`);
     try {
       await args.start();
-      endStep(green("✓"), `${args.name === "server" ? "Server" : "Host daemon"} restarted`);
+      endStep(
+        green("✓"),
+        `${args.name === "server" ? "Server" : "Host daemon"} restarted`,
+      );
       return true;
     } catch (error) {
       if (args.isShuttingDown()) return false;
-      endStep(red("✗"), `${args.name === "server" ? "Server" : "Host daemon"} failed to restart`);
+      endStep(
+        red("✗"),
+        `${args.name === "server" ? "Server" : "Host daemon"} failed to restart`,
+      );
       // Windows refused to start Cloudroom.exe (spawn UNKNOWN or EPERM). A virus scan or an update
       // can do that once, so stop only after 5 in a row: then it's a policy block (#1583).
       const { code, syscall } = error as NodeJS.ErrnoException;
@@ -191,6 +236,7 @@ export async function supervise(args: {
   isShuttingDown: () => boolean;
   wait?: (ms: number) => Promise<void>;
   isServerAnswering?: (url: string) => Promise<boolean>;
+  onProcessExit?: (name: ManagedProcessName) => Promise<void> | void;
 }): Promise<"shutdown" | "stopped"> {
   const wait = args.wait ?? delay;
   while (!args.isShuttingDown()) {
@@ -199,10 +245,18 @@ export async function supervise(args: {
     const exited = await Promise.race([server.exit, daemon.exit]);
     if (args.isShuttingDown()) return "shutdown";
     const name = exited.processName;
+    await args.onProcessExit?.(name);
     if (name === "server") {
       if (args.processes.server === server) args.processes.server = null;
-      if (await (args.isServerAnswering ?? isHealthyServerAnswering)(`${args.context.serverUrl}/health`)) {
-        log(yellow("!"), `server exited with ${describeExit(exited.result)} - another server is healthy; stopping host daemon`);
+      if (
+        await (args.isServerAnswering ?? isHealthyServerAnswering)(
+          `${args.context.serverUrl}/health`,
+        )
+      ) {
+        log(
+          yellow("!"),
+          `server exited with ${describeExit(exited.result)} - another server is healthy; stopping host daemon`,
+        );
         await stopAll(args.processes, "SIGTERM");
         return "stopped";
       }
@@ -210,7 +264,10 @@ export async function supervise(args: {
       if (args.processes.daemon === daemon) args.processes.daemon = null;
       daemon.noteUnexpectedExit?.(exited.result);
     }
-    log(yellow("!"), `${processLabel(name)} exited with ${describeExit(exited.result)} - restarting ${processLabel(name)}`);
+    log(
+      yellow("!"),
+      `${processLabel(name)} exited with ${describeExit(exited.result)} - restarting ${processLabel(name)}`,
+    );
     await wait(RESTART_DELAY_MS);
     if (args.isShuttingDown()) return "shutdown";
     const restarted = await restart({
@@ -225,7 +282,10 @@ export async function supervise(args: {
   return "shutdown";
 }
 
-export function browserAuthUrl(listenerUrl: string, proof: StartedCallerProof): string {
+export function browserAuthUrl(
+  listenerUrl: string,
+  proof: StartedCallerProof,
+): string {
   const url = new URL(BROWSER_AUTH_PATH, listenerUrl);
   url.searchParams.set("id", proof.id);
   url.searchParams.set("claim", proof.claim);
@@ -249,7 +309,8 @@ export interface ReadyOutputArgs {
 
 /** The ready block as text, so the launcher test can check it without starting processes. */
 export function formatReadyOutput(args: ReadyOutputArgs): string {
-  const row = (label: string, value: string): string => `    ${dim(label.padEnd(6))} ${value}`;
+  const row = (label: string, value: string): string =>
+    `    ${dim(label.padEnd(6))} ${value}`;
   const lines = [
     "",
     `  ${green("●")}  ${bold("Cloudroom is ready")}`,
@@ -269,12 +330,19 @@ export function formatReadyOutput(args: ReadyOutputArgs): string {
   return `${lines.join("\n")}\n`;
 }
 
-function printReady(context: AppContext, listenerUrl: string, openUrl?: string): void {
+function printReady(
+  context: AppContext,
+  listenerUrl: string,
+  openUrl?: string,
+): void {
   process.stdout.write(formatReadyOutput({ context, listenerUrl, openUrl }));
 }
 
 /** `room-runtime`: the desktop app and `pnpm start` run this. `room-runtime host-daemon` runs a joined machine. */
-export async function runApp(cliArgs: string[] = process.argv.slice(2), options: RunAppOptions = {}): Promise<void> {
+export async function runApp(
+  cliArgs: string[] = process.argv.slice(2),
+  options: RunAppOptions = {},
+): Promise<void> {
   const { options: flags, positionals } = parseLauncherArgs(cliArgs);
   const [command = "start", ...rest] = positionals;
   if (flags.help || command === "help") {
@@ -283,13 +351,24 @@ export async function runApp(cliArgs: string[] = process.argv.slice(2), options:
   }
   if (command === "host-daemon") {
     if (options.dryRun || options.worktreePolicy) {
-      throw new Error("--dryrun and --worktree work only when starting the whole app, not host-daemon.");
+      throw new Error(
+        "--dryrun and --worktree work only when starting the whole app, not host-daemon.",
+      );
     }
     await runHostDaemon(rest, flags, import.meta.url);
     return;
   }
-  if (command !== "start" || rest.length > 0) {
-    process.stderr.write(`Unknown room-runtime command: ${positionals.join(" ")}\n\n${HELP}`);
+  if (command !== "start" && command !== "stop") {
+    process.stderr.write(
+      `Unknown room-runtime command: ${positionals.join(" ")}\n\n${HELP}`,
+    );
+    process.exitCode = 1;
+    return;
+  }
+  if (rest.length > 0) {
+    process.stderr.write(
+      `Unknown room-runtime command: ${positionals.join(" ")}\n\n${HELP}`,
+    );
     process.exitCode = 1;
     return;
   }
@@ -303,34 +382,76 @@ export async function runApp(cliArgs: string[] = process.argv.slice(2), options:
     worktreePolicy: options.worktreePolicy ?? null,
   });
   const { context } = runtime;
+  if (command === "stop") {
+    const result = await stopRoomRuntime({ dataDir: context.dataDir });
+    const { exitCode, message } = formatStopResult(result);
+    (exitCode === 0 ? process.stdout : process.stderr).write(message);
+    process.exitCode = exitCode;
+    return;
+  }
   const bindHost = runtime.serverEnv.ROOM_SERVER_BIND_HOST;
   if (bindHost !== undefined) parseServerBindHost(bindHost);
   if (options.dryRun) {
-    process.stdout.write(`${JSON.stringify({ dryRun: true, ...context, serverBindHost: bindHost ?? ROOM_LOOPBACK_HOST }, null, 2)}\n`);
+    process.stdout.write(
+      `${JSON.stringify({ dryRun: true, ...context, serverBindHost: bindHost ?? ROOM_LOOPBACK_HOST }, null, 2)}\n`,
+    );
     return;
   }
-  assertArtifacts(context, "app");
 
   const listenerUrl = serverListenerUrl(bindHost, context.serverPort);
   const serverEnv = createServerEnv(context, runtime.serverEnv);
   const sharedEnv = createSharedEnv(context, runtime.env);
+  const startedAt = new Date().toISOString();
+  const runtimeRecord: RoomRuntimeRecord = {
+    channel: channelFromVersion(context.appVersion),
+    entryPath: process.argv[1] ?? fileURLToPath(import.meta.url),
+    launchId: randomUUID(),
+    pid: process.pid,
+    serverUrl: context.serverUrl,
+    startedAt,
+    surface:
+      parseAppSurface(runtime.env[APP_SURFACE_ENV_NAME]) ?? APP_SURFACE_WEB,
+    updatedAt: startedAt,
+    version: context.appVersion,
+  };
+  const acquired = await acquireRoomRuntimeOwnership({
+    dataDir: context.dataDir,
+    record: runtimeRecord,
+  });
+  if (acquired.kind === "blocked") {
+    process.stderr.write(
+      formatOwnershipBlockedError(acquired, { channel: runtimeRecord.channel }),
+    );
+    process.exitCode = 1;
+    return;
+  }
+  const ownership = acquired.ownership;
+  // A second data folder may choose the same port. Detect that before spawning anything.
+  const portProbe = await probeServerPort(context.serverUrl).catch(
+    async (error: unknown) => {
+      await ownership.release();
+      throw error;
+    },
+  );
+  if (portProbe.kind !== "free") {
+    await ownership.release();
+    process.stderr.write(
+      `${formatPortInUseError({ probe: portProbe, serverUrl: context.serverUrl })}\n`,
+    );
+    process.exitCode = 1;
+    return;
+  }
+  try {
+    assertArtifacts(context, "app");
+  } catch (error) {
+    await ownership.release();
+    throw error;
+  }
+
   process.stdout.write(`\n  ${bold("Cloudroom")}\n\n`);
   if (existsSync(context.daemonLockDir)) {
     log(yellow("!"), "Daemon lock exists - waiting or reclaiming if stale");
     log(" ", dim(`lock: ${context.daemonLockDir}`));
-  }
-  const ownsRecord = await claimRoomAppRuntimeFile({
-    dataDir: context.dataDir,
-    entryPath: process.argv[1] ?? fileURLToPath(import.meta.url),
-    pid: process.pid,
-    serverUrl: context.serverUrl,
-    startedAt: new Date().toISOString(),
-    surface: parseAppSurface(runtime.env[APP_SURFACE_ENV_NAME]) ?? APP_SURFACE_WEB,
-    version: context.appVersion,
-  });
-  if (!ownsRecord) {
-    log(yellow("!"), "Another Cloudroom already runs on this data folder");
-    log(" ", dim(`record: ${formatRoomAppRuntimeFilePath(context.dataDir)}`));
   }
 
   const processes: Processes = { server: null, daemon: null };
@@ -344,16 +465,34 @@ export async function runApp(cliArgs: string[] = process.argv.slice(2), options:
     })();
     return shutdownPromise;
   };
-  const failStartup = async (name: ManagedProcessName, title: string, error: unknown): Promise<void> => {
+  const failStartup = async (
+    name: ManagedProcessName,
+    title: string,
+    error: unknown,
+  ): Promise<void> => {
     endStep(red("✗"), title);
     log(" ", dim(error instanceof Error ? error.message : String(error)));
     logStartupFailure(context, name);
     process.exitCode = 1;
     await shutdown("SIGTERM");
   };
-  const startServer: Start = () =>
-    startServerProcess({ context, env: serverEnv, processes, beforeStart: options.beforeServerStart });
-  const stopForwarding = forwardTerminationSignals((signal) => void shutdown(signal));
+  const startServer: Start = () => {
+    const launchId = randomUUID();
+    return startServerProcess({
+      context,
+      env: serverEnv,
+      processes,
+      launchId,
+      beforeStart: async () => {
+        await options.beforeServerStart?.();
+        // A supervisor restart gets a new launch id; the record must follow it.
+        await ownership.refresh({ launchId });
+      },
+    });
+  };
+  const stopForwarding = forwardTerminationSignals(
+    (signal) => void shutdown(signal),
+  );
 
   try {
     beginStep("Starting server");
@@ -365,8 +504,13 @@ export async function runApp(cliArgs: string[] = process.argv.slice(2), options:
     endStep(green("✓"), `Server listening on ${cyan(listenerUrl)}`);
 
     beginStep("Starting host daemon");
-    const daemonEnv = await withAutoJoin(context.dataDir, context.serverUrl, sharedEnv);
-    const startDaemon: Start = () => startDaemonProcess(context, daemonEnv, processes);
+    const daemonEnv = await withAutoJoin(
+      context.dataDir,
+      context.serverUrl,
+      sharedEnv,
+    );
+    const startDaemon: Start = () =>
+      startDaemonProcess(context, daemonEnv, processes);
     try {
       await startDaemon();
     } catch (error) {
@@ -384,14 +528,29 @@ export async function runApp(cliArgs: string[] = process.argv.slice(2), options:
         signal: AbortSignal.timeout(5_000),
       });
       openUrl =
-        callerProof === null ? undefined : browserAuthUrl(listenerUrl, callerProof);
+        callerProof === null
+          ? undefined
+          : browserAuthUrl(listenerUrl, callerProof);
       if (callerProof === null) {
-        log(yellow("!"), "Browser sign-in URL unavailable; restart to get a fresh one");
+        log(
+          yellow("!"),
+          "Browser sign-in URL unavailable; restart to get a fresh one",
+        );
       }
     }
     printReady(context, listenerUrl, openUrl);
 
-    const result = await supervise({ context, processes, startServer, startDaemon, isShuttingDown });
+    const result = await supervise({
+      context,
+      processes,
+      startServer,
+      startDaemon,
+      isShuttingDown,
+      onProcessExit: async (name) => {
+        // Keep the record fresh during the restart gap so another start cannot steal the lock.
+        if (name === "server") await ownership.touch();
+      },
+    });
     if (shutdownPromise !== null) await shutdownPromise;
     if (result === "shutdown") process.exitCode = 0;
   } catch (error) {
@@ -399,13 +558,15 @@ export async function runApp(cliArgs: string[] = process.argv.slice(2), options:
     throw error;
   } finally {
     stopForwarding();
-    if (ownsRecord) await clearOwnRoomAppRuntimeFile({ dataDir: context.dataDir, pid: process.pid });
+    await ownership.release();
   }
 }
 
 export function runLauncherEntry(entry: () => Promise<void>): void {
   void entry().catch((error: unknown) => {
-    process.stderr.write(`${error instanceof Error ? (error.stack ?? error.message) : String(error)}\n`);
+    process.stderr.write(
+      `${error instanceof Error ? (error.stack ?? error.message) : String(error)}\n`,
+    );
     process.exitCode = 1;
   });
 }
