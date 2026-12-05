@@ -85,6 +85,8 @@ case "$joined" in
   *" issue comment "*|*" issue edit "*|*" issue reopen "*) exit 0 ;;
   *" issue view "*) printf '%s\\n' "\${GH_ISSUE_STATE:-OPEN}"; exit 0 ;;
   *" run view "*) printf '%s\\n' "\${GH_RUN_LOG:-}"; exit 0 ;;
+  *" api "*"has_issues"*)
+    printf '%s\\n' "\${GH_HAS_ISSUES:-true}"; exit 0 ;;
   *" api "*"git/ref/tags/nightly-latest"*)
     if [ -n "\${GH_TAG_SHA:-}" ]; then printf '%s\\n' "$GH_TAG_SHA"; exit 0; fi
     printf 'gh: Not Found (HTTP 404)\\n' >&2; exit 1 ;;
@@ -531,6 +533,43 @@ describe("nightly failure issue fixture", () => {
     const body = readFileSync(ghBodyLog, "utf8");
     expect(body).toContain("https://example.invalid/actions/runs/42");
     expect(body).toContain("logs from the failed build");
+  });
+
+  it("skips reporting when the repository disabled Issues", () => {
+    const root = mkdtempSync(join(tmpdir(), "cloudroom-failure-issue-"));
+    onTestFinished(() => rmSync(root, { force: true, recursive: true }));
+    const bin = makeGhStub(root);
+    const ghLog = join(root, "gh.log");
+    const ghBodyLog = join(root, "gh-body.log");
+    writeFileSync(ghLog, "");
+    writeFileSync(ghBodyLog, "");
+
+    const result = spawnSync("bash", [failureScript], {
+      encoding: "utf8",
+      env: {
+        ...process.env,
+        GH_BODY_LOG: ghBodyLog,
+        GH_HAS_ISSUES: "false",
+        GH_ISSUE_NUMBER: "7",
+        GH_ISSUE_STATE: "CLOSED",
+        GH_LOG: ghLog,
+        GH_REPO: "owner/repo",
+        GH_RUN_LOG: "logs from the failed build\n",
+        NEEDS_RESULTS: "prepare=success build-and-smoke=failure",
+        PACKAGE_VERSION: "0.1.1-nightly.42.1",
+        PATH: `${bin}:${process.env.PATH ?? ""}`,
+        RUN_ID: "42",
+        RUN_URL: "https://example.invalid/actions/runs/42",
+        TARGET_SHA: "a".repeat(40),
+      },
+    });
+
+    expect(result.status).toBe(0);
+    const ghLogText = readFileSync(ghLog, "utf8");
+    expect(ghLogText).toContain("api repos/owner/repo --jq .has_issues");
+    expect(ghLogText).not.toContain("run view 42");
+    expect(ghLogText).not.toContain("issue create");
+    expect(ghLogText).not.toContain("issue comment");
   });
 });
 

@@ -820,7 +820,24 @@ jobs:
           set -euo pipefail
           published="${RUNNER_TEMP}/cloudroom-published"
           mkdir -p "$published"
-          npm pack --pack-destination "$published" "cloudroom-npx@${PACKAGE_VERSION}"
+          # npm can accept the publish metadata before the tarball is readable
+          # ("Your package is being processed"). Retry for up to 30 minutes so
+          # a slow registry propagation does not fail an otherwise good release.
+          deadline=$((SECONDS + 1800))
+          attempt=1
+          while true; do
+            rm -f "$published"/*.tgz
+            if npm pack --pack-destination "$published" "cloudroom-npx@${PACKAGE_VERSION}"; then
+              break
+            fi
+            if (( SECONDS >= deadline )); then
+              echo "::error::npm tarball for cloudroom-npx@${PACKAGE_VERSION} was not available within 30 minutes"
+              exit 1
+            fi
+            echo "npm tarball not available yet (attempt ${attempt}); retrying in 30s"
+            attempt=$((attempt + 1))
+            sleep 30
+          done
           tarball="$(find "$published" -name '*.tgz' -print -quit)"
           if [ -z "$tarball" ]; then
             echo "::error::npm pack did not download cloudroom-npx@${PACKAGE_VERSION}"

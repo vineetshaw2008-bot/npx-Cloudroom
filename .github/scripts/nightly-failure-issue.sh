@@ -9,6 +9,14 @@ set -euo pipefail
 : "${GH_REPO:?GH_REPO is required}"
 : "${RUN_URL:?RUN_URL is required}"
 
+# Forks and mirrors often disable Issues. The reporter is best-effort: a
+# disabled issue tracker must not turn an otherwise published nightly red.
+issues_enabled="$(gh api "repos/${GH_REPO}" --jq '.has_issues' 2>/dev/null || echo true)"
+if [ "${issues_enabled}" = "false" ]; then
+  echo "::warning::GitHub Issues are disabled for ${GH_REPO}; skipping the nightly failure issue."
+  exit 0
+fi
+
 title="${ISSUE_TITLE:-Cloudroom nightly pipeline failed}"
 label="${ISSUE_LABEL:-nightly-failure}"
 version="${PACKAGE_VERSION:-unknown}"
