@@ -1,12 +1,10 @@
 name: Sync upstream Cloudroom
 
 on:
-  schedule:
-    # GitHub Actions cron is UTC. This is a backup only: GitHub's scheduler has
-    # been dropping or delaying runs since August 2026, so the reliable trigger
-    # is the 24-hour self-dispatch chain started by a manual workflow_dispatch.
-    # The chain waits in four 5h55m hops and syncs once per 24 hours.
-    - cron: "15 1 * * *"
+  # Disabled 2026-12-06: upstream is now tracked and reviewed locally under
+  # automations/ (see automations/SPEC.md). No scheduled merge, no chain.
+  # Manual runs still work when UPSTREAM_SYNC_ENABLED=true is set as a
+  # repository variable, which is the emergency override.
   workflow_dispatch:
     inputs:
       dry_run:
@@ -46,7 +44,7 @@ permissions:
 jobs:
   delay:
     name: Wait for the next chain hop
-    if: github.event_name == 'workflow_dispatch' && inputs.delay_seconds != '' && inputs.delay_seconds != '0'
+    if: vars.UPSTREAM_SYNC_ENABLED == 'true' && github.event_name == 'workflow_dispatch' && inputs.delay_seconds != '' && inputs.delay_seconds != '0'
     runs-on: ubuntu-latest
     timeout-minutes: 358
     steps:
@@ -67,7 +65,7 @@ jobs:
   run:
     name: Sync upstream and advance the chain
     needs: delay
-    if: always() && (needs.delay.result == 'success' || needs.delay.result == 'skipped')
+    if: always() && vars.UPSTREAM_SYNC_ENABLED == 'true' && (needs.delay.result == 'success' || needs.delay.result == 'skipped')
     runs-on: ubuntu-latest
     timeout-minutes: 20
     # Only the sync holds the lock. A manual run is not blocked while a chained
