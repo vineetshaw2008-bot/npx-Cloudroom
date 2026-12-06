@@ -144,6 +144,20 @@ automations/state/pending.json  watcher output for the next run
 automations/inbox/<batch>/  raw collector output, handoffs, digests
 ```
 
+## Loop snapshot rule
+
+`room-cli loop create --script-file` copies the script into the loop. Editing
+`automations/scripts/*.sh` does not change what runs until:
+
+```
+room-cli loop update <loopId> --project proj_ht6svf2z25 \
+  --script-file /root/code/npx-Cloudroom/automations/scripts/watch-upstream.sh \
+  --host host_fg2tyrdvwf --interpreter bash
+```
+
+The scripts therefore resolve the checkout from `CLOUDROOM_REPO`, defaulting to
+`/root/code/npx-Cloudroom`, never from `$BASH_SOURCE`.
+
 ## Triggers
 
 - **Watcher** — local script-only loop, `--every 5m`, no agent, 0 tokens. Fetches

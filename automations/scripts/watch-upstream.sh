@@ -3,7 +3,13 @@
 # Never advances the ledger: that happens only after a digest is posted.
 set -euo pipefail
 
-repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
+# The loop runner copies this file out of the repo, so do not derive the root
+# from $BASH_SOURCE. Override with CLOUDROOM_REPO when the checkout moves.
+repo_root="${CLOUDROOM_REPO:-/root/code/npx-Cloudroom}"
+if [ ! -d "$repo_root/.git" ]; then
+  echo "watcher: $repo_root is not a git checkout" >&2
+  exit 1
+fi
 cd "$repo_root"
 
 state_dir="$repo_root/automations/state"
