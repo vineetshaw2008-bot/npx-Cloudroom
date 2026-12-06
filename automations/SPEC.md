@@ -42,6 +42,21 @@ Non-goals:
 8. **Fail closed.** Any failure leaves the ledger untouched and says so once.
 9. **Durable docs are committed, runtime state is ignored.** See "Data layout".
 
+## What upstream history actually is
+
+Verified 2026-12-06, and it changes the unit of review:
+
+- Public `main` is **release snapshots**, not feature commits. A release commit can be
+  226 files and +13.7k lines. There is no per-feature history to read.
+- Each release carries `Private-Commit: <sha>`. Development happens in a private repo;
+  that SHA is a provenance pointer, not something we can fetch.
+- `gui/CHANGELOG.md` is the only human-written feature list upstream publishes. It is
+  the primary input for items.
+- `core/docs/api.md` is the API surface. Its diff is the highest-risk signal for the fork.
+
+So an **item** is a changelog entry (or a group of entries in the same subsystem), not a
+commit. A commit is a container. Release commits never become items of their own.
+
 ## Pipeline
 
 ```
@@ -61,9 +76,12 @@ Every new upstream commit is covered. Cost is bounded by metadata, not diffs:
 
 - `git log --format` (SHA, author, date, subject, body) for the range.
 - `--name-status` per commit (file list only, no hunks).
-- PR association via `gh api repos/davidondrej/cloudroom/commits/<sha>/pulls`.
-- Grouping: release commits (`Publish GUI vN and core x.y.z`) collapse into the
-  feature commits they ship. They never become their own item.
+- `gui/CHANGELOG.md` additions: one item per entry, grouped by subsystem.
+- `core/docs/api.md` additions: flagged separately, always reviewed.
+- `Private-Commit:` recorded as provenance only.
+- Collision count against the fork's divergence set, per commit.
+
+Release commits never become items of their own; their changelog entries do.
 
 Output per item: one line, files touched, `requires:`, `collides:`, `risk:`.
 Output per batch: a Mermaid graph. No diff bodies in pass 1.
@@ -121,8 +139,9 @@ automations/inbox/.gitkeep
 Ignored (volatile):
 
 ```
-automations/state/          ledger.json, pending.json, cursor
-automations/inbox/<batch>/  raw logs, per-commit summaries, handoffs
+automations/state/seen.txt    SHAs already digested or decided
+automations/state/pending.json  watcher output for the next run
+automations/inbox/<batch>/  raw collector output, handoffs, digests
 ```
 
 ## Triggers
@@ -149,9 +168,15 @@ automations/inbox/<batch>/  raw logs, per-commit summaries, handoffs
 - Backlog: oldest first, no truncation of pass 1 coverage.
 - Dirty working tree: analysis only, never checkout/reset. Apply refuses and says why.
 
+## Built
+
+- `automations/scripts/watch-upstream.sh` — zero-token watcher, tested.
+- `automations/scripts/collect.sh` — pass 1 collector, tested.
+- First digest: `automations/inbox/2026-12-06/digest.md`.
+
 ## Not built yet
 
-- `automations/scripts/*.sh`
-- the local watcher loop and the review loop
+- the watcher loop and the review loop (agent choice pending)
 - the child-thread apply flow
-- the first digest
+- ledger updates after a decision
+- `push` handling and PR creation
