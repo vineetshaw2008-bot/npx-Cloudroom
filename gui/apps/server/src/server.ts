@@ -9,7 +9,7 @@ import { createHash } from "node:crypto";
 import { readFile, stat } from "node:fs/promises";
 import { performance } from "node:perf_hooks";
 import { extname, join, resolve } from "node:path";
-import { Hono } from "hono";
+import { Hono, type Context } from "hono";
 import { terminalWebSocketQuerySchema } from "@cloudroom/server-contract";
 import { BROWSER_AUTH_PATH } from "@cloudroom/config/caller-proof";
 import { compress } from "hono/compress";
@@ -825,7 +825,9 @@ export function createApp(
   app.route("/internal", internalApi);
 
   const assertBrowserWebSocketAllowed = (
-    context: Parameters<typeof browserRequestProblem>[0] & CallerTrustReader,
+    context: Parameters<typeof browserRequestProblem>[0] &
+      CallerTrustReader &
+      Pick<Context, "env">,
   ): void => {
     const problem = browserRequestProblem(context, deps);
     if (problem !== null) {

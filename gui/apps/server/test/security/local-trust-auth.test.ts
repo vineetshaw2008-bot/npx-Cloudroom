@@ -89,13 +89,15 @@ function socketFetch(
     socket: SocketAddresses;
   },
 ): Promise<Response> {
-  return app.fetch(
-    new Request(`http://127.0.0.1:3334${path}`, {
-      method: init.method ?? (init.body === undefined ? "GET" : "POST"),
-      headers: { "content-type": "application/json", ...init.headers },
-      ...(init.body === undefined ? {} : { body: JSON.stringify(init.body) }),
-    }),
-    { incoming: { socket: init.socket } },
+  return Promise.resolve(
+    app.fetch(
+      new Request(`http://127.0.0.1:3334${path}`, {
+        method: init.method ?? (init.body === undefined ? "GET" : "POST"),
+        headers: { "content-type": "application/json", ...init.headers },
+        ...(init.body === undefined ? {} : { body: JSON.stringify(init.body) }),
+      }),
+      { incoming: { socket: init.socket } },
+    ),
   );
 }
 
@@ -120,9 +122,11 @@ function socketRequest(
   path: string,
   socket: { localAddress?: string; remoteAddress?: string },
 ): Promise<Response> {
-  return app.fetch(new Request(`http://localhost${path}`), {
-    incoming: { socket },
-  });
+  return Promise.resolve(
+    app.fetch(new Request(`http://localhost${path}`), {
+      incoming: { socket },
+    }),
+  );
 }
 
 describe("local-trust caller auth", () => {
