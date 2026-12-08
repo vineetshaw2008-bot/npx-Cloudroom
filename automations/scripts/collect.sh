@@ -22,7 +22,14 @@ else
   if [ ! -s "$pending" ]; then
     exit 1
   fi
-  mapfile -t shas < <(sed -n 's/.*"sha": "\([0-9a-f]\{7,\}\)".*/\1/p' "$pending")
+  seen="$repo_root/automations/state/seen.txt"
+  mapfile -t pending_shas < <(sed -n 's/.*"sha": "\([0-9a-f]\{7,\}\)".*/\1/p' "$pending")
+  shas=()
+  for sha in "${pending_shas[@]}"; do
+    if [ ! -f "$seen" ] || ! grep -qx "$sha" "$seen"; then
+      shas+=("$sha")
+    fi
+  done
   range="pending batch"
 fi
 
@@ -63,7 +70,7 @@ for sha in "${shas[@]}"; do
   fi
 
   # API surface changes are the fork's highest-risk category.
-  api="$(git show "$sha" -- core/docs/api.md | sed -n 's/^+//p' | grep -v '^+++' | grep -E '^(\#|[-*]|```)' || true)"
+  api="$(git show "$sha" -- core/docs/api.md | sed -n 's/^+//p' | grep -v '^++' | grep -v '^$' || true)"
   if [ -n "$api" ]; then
     echo "### core/docs/api.md additions"
     echo
