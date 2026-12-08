@@ -6,7 +6,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { resolveRuntime } from "../src/context.js";
 
 const entrypoint = pathToFileURL("/repo/packages/bb-app/dist/bb-app.js").href;
-const dataDirs = [];
+const dataDirs: string[] = [];
 
 afterEach(() => {
   for (const dataDir of dataDirs.splice(0)) {
@@ -14,7 +14,7 @@ afterEach(() => {
   }
 });
 
-function createDataDir(savedBindHost) {
+function createDataDir(savedBindHost: string) {
   const dataDir = mkdtempSync(join(tmpdir(), "cloudroom-npx-bind-lock-"));
   dataDirs.push(dataDir);
   writeFileSync(
@@ -24,7 +24,7 @@ function createDataDir(savedBindHost) {
   return dataDir;
 }
 
-function resolveNpxRuntime(dataDir, marker = true) {
+function resolveNpxRuntime(dataDir: string, marker = true) {
   return resolveRuntime({
     entrypointUrl: entrypoint,
     env: {
