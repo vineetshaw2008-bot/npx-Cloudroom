@@ -81,12 +81,14 @@ fi
 
 for _ in 1 2 3 4 5 6 7 8 9 10; do
   env_after="$(room-cli environment show "$environment_id" --json 2>/dev/null || true)"
-  if printf '%s\n' "$env_after" | grep -q '"status": "destroyed"'; then
-    echo "done: thread archived, environment destroyed"
+  if printf '%s\n' "$env_after" | grep -q '"status": "destroyed"' \
+    || printf '%s\n' "$env_after" | grep -q '"phase": "parked"' \
+    || { [ -n "$environment_path" ] && [ ! -e "$environment_path" ]; }; then
+    echo "done: thread archived, environment parked/destroyed"
     exit 0
   fi
   sleep 1
 done
 
-echo "cleanup: delete requested, environment not destroyed yet; check environment $environment_id" >&2
+echo "cleanup: delete requested, environment still present at $environment_path; check $environment_id" >&2
 exit 1

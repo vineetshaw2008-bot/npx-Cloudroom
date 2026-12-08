@@ -305,9 +305,9 @@ case "${1:-} ${2:-}" in
     if [ "${FAKE_UNMANAGED:-0}" = "1" ]; then
       printf '{"id": "env_test", "path": "/tmp/wt", "isWorktree": false, "managed": false, "status": "ready"}\n'
     elif [ -e "${FAKE_DESTROYED:?}" ]; then
-      printf '{"id": "env_test", "path": "/tmp/wt", "isWorktree": true, "managed": true, "status": "destroyed"}\n'
+      printf '{"id": "env_test", "path": "/tmp/wt", "isWorktree": true, "managed": true, "status": "ready", "lifecycle": {"phase": "parked"}}\n'
     else
-      printf '{"id": "env_test", "path": "/tmp/wt", "isWorktree": true, "managed": true, "status": "ready"}\n'
+      printf '{"id": "env_test", "path": "/tmp/wt", "isWorktree": true, "managed": true, "status": "ready", "lifecycle": {"phase": "active"}}\n'
     fi
     ;;
   "environment delete") touch "${FAKE_DESTROYED:?}" ;;
@@ -327,7 +327,7 @@ assert_not_contains "$(cat "$FAKE_ROOM_LOG")" "thread archive" "cleanup dry-run 
 
 : > "$FAKE_ROOM_LOG"
 out="$(PATH="$cleanup_bin:$PATH" bash "$scripts/cleanup.sh" thr_test 2>&1)"
-assert_contains "$out" "done: thread archived, environment destroyed" "cleanup archives and deletes"
+assert_contains "$out" "done: thread archived, environment parked/destroyed" "cleanup archives and deletes"
 archive_line="$(grep -n 'thread archive' "$FAKE_ROOM_LOG" | head -1 | cut -d: -f1)"
 delete_line="$(grep -n 'environment delete' "$FAKE_ROOM_LOG" | head -1 | cut -d: -f1)"
 if [ -n "$archive_line" ] && [ -n "$delete_line" ] && [ "$archive_line" -lt "$delete_line" ]; then
