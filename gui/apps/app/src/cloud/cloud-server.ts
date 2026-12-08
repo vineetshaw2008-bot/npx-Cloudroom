@@ -7,6 +7,7 @@ import { appToast } from "@/components/ui/app-toast";
 import { sidebarNavigationQueryKey } from "@/hooks/queries/query-keys";
 import { appQueryClient } from "@/lib/app-query-client";
 import { getAppSurface } from "@/lib/app-surface";
+import { isVoiceInputBusy } from "@/lib/voice-recording-backup";
 import { wsManager } from "@/lib/ws";
 import {
   cloudApi,
@@ -787,7 +788,7 @@ class CloudServer {
     const reloadIfMacBack = () =>
       void macOnline().then((online) => {
         if (!online) return;
-        if (this.busy === 0) window.location.reload();
+        if (this.busy === 0 && !isVoiceInputBusy()) window.location.reload();
         else setTimeout(reloadIfMacBack, BUSY_RECHECK_MS);
       });
     const checkMac = (delay: number) =>
@@ -1175,6 +1176,19 @@ class CloudServer {
       }
       return empty();
     }
+    if (path === "/api/v1/system/voice-transcription" && request.method === "POST") {
+      const response = await this.network("/__cloud/transcribe", {
+        method: "POST",
+        body: await request.blob(),
+        headers: request.headers.get("content-type")
+          ? { "content-type": request.headers.get("content-type")! }
+          : undefined,
+        signal: request.signal,
+      });
+      if (!response.ok) return response;
+      const body = object(await response.json().catch(() => null));
+      return json({ text: body.text ?? "", source: "backup" });
+    }
     return needsMac();
   }
 
@@ -1420,10 +1434,21 @@ class CloudServer {
       (summary?.turn_state !== undefined
         ? summary.turn_state === "waiting" && status !== "active"
         : Boolean(entry.hasPendingInteraction));
+    const activeBackgroundCommandCount =
+      this.threads.get(entry.id)?.events.activeBackgroundCommandCount ?? 0;
+    const activity =
+      entry.activity && typeof entry.activity === "object"
+        ? {
+            ...(entry.activity as Json),
+            activeBackgroundCommandCount,
+          }
+        : undefined;
     return {
       ...entry,
       ...(summary?.title ? { title: summary.title } : {}),
       ...(summary?.harness ? { providerId: summary.harness } : {}),
+      ...(activity ? { activity } : {}),
+      activeBackgroundCommandCount,
       pinnedAt,
       status,
       hasPendingInteraction,

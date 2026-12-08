@@ -5,7 +5,7 @@ import {
 } from "@cloudroom/config/caller-proof";
 import { createLocalCallerAuth } from "./local-caller-auth.js";
 import { randomUUID } from "node:crypto";
-import { accessSync, appendFileSync, constants as fsConstants, mkdirSync, readFileSync, renameSync, statSync } from "node:fs";
+import { accessSync, appendFileSync, constants as fsConstants, existsSync, mkdirSync, readFileSync, renameSync, statSync } from "node:fs";
 import { readFile, rm, writeFile } from "node:fs/promises";
 import { arch, homedir, release, type as osType } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -168,7 +168,7 @@ import {
   type DesktopAboutFacts,
 } from "./desktop-about-panel.js";
 import { registerDesktopContextMenu } from "./desktop-context-menu.js";
-import { isSessionEnding, saveCrash, startCrashReports, watchWindowCrashes } from "./desktop-crash-report.js";
+import { isSessionEnding, saveCrash, startCrashReports, startProcessMetricsLog, watchWindowCrashes } from "./desktop-crash-report.js";
 import {
   getDesktopVersion,
   resolveRoomDesktopPlatform,
@@ -227,8 +227,11 @@ import {
 import { allowQuitWithoutAsking, canQuitNow } from "./desktop-quit-prompt.js";
 import {
   ROOM_DESKTOP_APP_COMMAND_CHANNEL,
+  ROOM_DESKTOP_AUTO_RELOAD_CHECK_CHANNEL,
+  ROOM_DESKTOP_AUTO_RELOAD_RESPONSE_CHANNEL,
   ROOM_DESKTOP_CLOSE_WINDOW_REQUEST_CHANNEL,
   ROOM_DESKTOP_CLOSE_WINDOW_RESPONSE_CHANNEL,
+  ROOM_DESKTOP_REPORT_FREEZES_CHANNEL,
   ROOM_DESKTOP_GET_WINDOW_STATE_CHANNEL,
   ROOM_DESKTOP_OPEN_LINK_CHANNEL,
   ROOM_DESKTOP_OPEN_NEW_TAB_CHANNEL,
@@ -272,6 +275,10 @@ import {
   reloadWhenRendererGone,
   resolveDesktopReloadShortcut,
 } from "./desktop-reload-shortcut.js";
+import {
+  createRendererAutoRefresh,
+  type RendererAutoRefreshController,
+} from "./desktop-renderer-refresh.js";
 import { registerAltChordMenuGuard } from "./desktop-alt-chord-menu-guard.js";
 import {
   createLogTailer,
@@ -488,6 +495,7 @@ let computerList: ComputerList | null = null;
 let computersSkipReason: ComputersFailure | null = null;
 let relayCredentialCache: ConnectCredentialCache | null = null;
 let relayCredential: ConnectCredential | null = null;
+let rendererAutoRefresh: RendererAutoRefreshController | null = null;
 // Set while this Mac stands in for the chosen Mac: it didn't answer, or the user picked "Use this Mac" (`chosen`).
 // Once that Mac is online again, the app goes back to it by itself (ADR 20261113-210101). After "Use this Mac",
 // `back` turns true instead, so the app only offers to switch.
@@ -2560,6 +2568,14 @@ function registerDesktopUpdateIpc(): void {
       resolveApplicationWindow(event.sender)?.close();
     }
   });
+  ipcMain.on(ROOM_DESKTOP_AUTO_RELOAD_RESPONSE_CHANNEL, (event, payload) => {
+    if (!isAppWindowMainFrameSender(event) || typeof payload !== "boolean") return;
+    rendererAutoRefresh?.handleCheckResponse(event.sender.id, payload);
+  });
+  ipcMain.on(ROOM_DESKTOP_REPORT_FREEZES_CHANNEL, (event, payload) => {
+    if (!isAppWindowMainFrameSender(event) || typeof payload !== "number" || !Number.isFinite(payload)) return;
+    rendererAutoRefresh?.reportFreezes(event.sender.id, payload);
+  });
   ipcMain.on(
     ROOM_DESKTOP_OPEN_EXTERNAL_URL_CHANNEL,
     (event, payload: unknown) => {
@@ -2634,6 +2650,10 @@ async function startOwnedRuntime(
     return null;
   }
   await shellPathReady;
+  const bundledPiCandidate = app.isPackaged
+    ? join(process.resourcesPath, "app.asar.unpacked", "node_modules", "room-runtime", "server", "dist", "assets", "pi", "dist", "bundle", "cli.js")
+    : join(app.getAppPath(), ".bundled-runtimes", "pi", "dist", "bundle", "cli.js");
+  const bundledPiCli = existsSync(bundledPiCandidate) ? bundledPiCandidate : undefined;
   const roomProcess = startRoomAppProcess({
     bridgePath: args.bridgePath,
     cwd: homedir(),
@@ -2644,6 +2664,7 @@ async function startOwnedRuntime(
       [HUMAN_CLICK_PUBLIC_KEY_ENV]: humanClickSigner.publicKey,
       ROOM_DESKTOP_VERSION: process.env.ROOM_DESKTOP_VERSION,
       ROOM_DESKTOP_UPDATE_NEEDS_PASSWORD: appUpdateNeedsPassword() ? "1" : undefined,
+      ...(bundledPiCli ? { ROOM_BUNDLED_PI_CLI: bundledPiCli } : {}),
     },
     logLineLimit: PROCESS_LOG_LINE_LIMIT,
     runtime: resolveRoomAppProcessRuntime({
@@ -3615,18 +3636,34 @@ async function runDesktopApp(): Promise<void> {
     getDesktopVersion(process.env.ROOM_DESKTOP_VERSION),
     () => quitting,
   );
+  if (!hideWindowsForTests && process.env.ROOM_DISABLE_AUTO_REFRESH !== "1") {
+    rendererAutoRefresh = createRendererAutoRefresh({
+      beforeReload: (win) => desktopBrowserViewManager?.prepareWindowReload(win),
+      isQuitting: () => quitting || isSessionEnding(),
+      log: writeDesktopLog,
+      sendCheck: (win) =>
+        sendToApplicationRenderer(win, ROOM_DESKTOP_AUTO_RELOAD_CHECK_CHANNEL, null),
+      systemIdleSeconds: () => powerMonitor.getSystemIdleTime(),
+    });
+    powerMonitor.on("lock-screen", () => rendererAutoRefresh?.onPowerEvent("lock-screen"));
+    powerMonitor.on("resume", () => rendererAutoRefresh?.onPowerEvent("resume"));
+  }
+  startProcessMetricsLog(writeDesktopLog, (metrics) =>
+    rendererAutoRefresh?.onMetrics(metrics),
+  );
   const browserWindowCreator: DesktopBrowserWindowCreator = {
     create(options) {
       const window = new BrowserWindow(options);
       // Install before the factory loads the first URL, so no window is ever unguarded.
       installAppWindowNavigationGuard(window.webContents);
-      watchWindowCrashes(window);
+      watchWindowCrashes(window, writeDesktopLog);
       reloadWhenRendererGone(window, {
         // Windows shutdown and sign-out skip before-quit.
         isQuitting: () => quitting || isSessionEnding(),
         beforeReload: () =>
           desktopBrowserViewManager?.prepareWindowReload(window),
       });
+      rendererAutoRefresh?.watch(window);
       return window;
     },
   };

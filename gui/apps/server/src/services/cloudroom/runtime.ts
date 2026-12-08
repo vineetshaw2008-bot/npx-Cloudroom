@@ -27,6 +27,7 @@ import {
   connectionSchema,
   HOSTED_WEBSITE,
   keySourceOf,
+  mergeKnownHarnessModels,
   neverReached,
   publicError,
   retiredVmMessage,
@@ -87,6 +88,7 @@ export interface ThreadState {
   /** Threads whose cloud disk is full or low, from Core's storage records. The composer shows one live card for it. */
   disk?: DiskState;
   outOfMemory?: boolean;
+  agentWaking?: boolean;
   /** Failed tries to mark a new thread's files status, so a lasting failure fails its start (#816). */
   prepTries: number;
   /** When Core began refusing a thread's start with a retryable 409, until another outcome (#865). */
@@ -271,15 +273,18 @@ export class CloudRuntime implements SyncHost {
     s.streamClient = undefined;
     s.streamError = undefined;
     s.connectionIssues = undefined;
+    s.agentWaking = undefined;
   }
 
   clearAllStreamsAndIssues(): void {
+    this.sandboxes.stopTimers();
     for (const s of this.threads.values()) {
       s.stream?.abort();
       s.stream = undefined;
       s.streamClient = undefined;
       s.connectionIssues = undefined;
       s.sleptAtCheck = undefined;
+      s.agentWaking = undefined;
     }
   }
 
@@ -413,9 +418,11 @@ export class CloudRuntime implements SyncHost {
   async rememberCapabilities(capabilities: Capabilities, sandbox: boolean): Promise<void> {
     this.lastCapabilities = capabilities;
     if (!sandbox) return;
-    const changed = JSON.stringify(this.sandboxCapabilities) !== JSON.stringify(capabilities);
-    this.sandboxCapabilities = capabilities;
-    if (changed) await writeFile(this.capabilitiesPath, JSON.stringify(capabilities), { mode: 0o600 }).catch(() => {});
+    const prev = this.sandboxCapabilities ?? await this.savedCapabilities();
+    const merged = prev ? mergeKnownHarnessModels(capabilities, prev, true) : capabilities;
+    const changed = JSON.stringify(this.sandboxCapabilities) !== JSON.stringify(merged);
+    this.sandboxCapabilities = merged;
+    if (changed) await writeFile(this.capabilitiesPath, JSON.stringify(merged), { mode: 0o600 }).catch(() => {});
   }
 
   /** Asks the website what the cloud offers, so a new account knows before its first sandbox runs. The saved copy is
@@ -457,7 +464,7 @@ export class CloudRuntime implements SyncHost {
    *  Null for threads without a sandbox, like a VM's. */
   async macLimit(threadId: string): Promise<"keys" | "environment" | "unchecked" | null> {
     const reach = await this.sandboxReach(threadId).catch(() => undefined);
-    return !reach ? "unchecked" : reach.environment ? "environment" : reach.keys ? "keys" : null;
+    return !reach ? "unchecked" : reach.environment ? "environment" : (reach.allowMac === false || reach.keys) ? "keys" : null;
   }
 
   /** The only keys the sandbox a thread runs in may take from this computer (`loopSecrets`: a Cloud loop's pick, ADR
@@ -472,9 +479,9 @@ export class CloudRuntime implements SyncHost {
   /** `keyList`, with the Cloud environment of the sandbox a thread runs in (null: Default, ADR 20261201-163000), from
    *  the same answer: undefined unless the website found its row. A thread without a sandbox, like a VM's, has every
    *  key and is in Default. */
-  async sandboxReach(threadId: string, saved?: Binding): Promise<{ keys: string[] | null; environment: string | null } | undefined> {
+  async sandboxReach(threadId: string, saved?: Binding): Promise<{ keys: string[] | null; environment: string | null; allowMac: boolean } | undefined> {
     const sandbox = sandboxThread((binding(this.host.db, threadId) ?? saved)?.coreUrl ?? "");
-    return sandbox ? this.sandboxes.sandboxReach(sandbox) : { keys: null, environment: null };
+    return sandbox ? this.sandboxes.sandboxReach(sandbox) : { keys: null, environment: null, allowMac: true };
   }
 
   /** Capture the signed-in account once; check the entire family before changing any thread. */
@@ -541,7 +548,7 @@ export class CloudRuntime implements SyncHost {
     try { health = await client.health(AbortSignal.timeout(5000)); }
     catch (error) {
       if (error instanceof CloudroomError && error.status === 404) return null;
-      if (error instanceof DOMException && error.name === "AbortError") throw new CloudroomConnectionError("Cloud storage health request timed out. Available disk space is unknown.", error);
+      if (error instanceof DOMException && error.name === "AbortError") throw new CloudroomConnectionError("Could not reach the cloud sandbox (health check timed out).", error);
       throw error;
     }
     if (health.storage === undefined) return null;
@@ -556,10 +563,10 @@ export class CloudRuntime implements SyncHost {
     return storage;
   }
 
-  async capabilities(client: CloudroomClient, storage?: Storage | null, options?: { models?: boolean }): Promise<Capabilities> {
+  async capabilities(client: CloudroomClient, storage?: Storage | null, options?: { models?: boolean; harness?: string; signal?: AbortSignal }): Promise<Capabilities> {
     const message = storageMessage(storage === undefined ? await this.storage(client) : storage);
     if (message) throw new ApiError(503, "storage_blocked", message, { retryable: true });
-    return capabilitiesSchema.parse(await client.capabilities(undefined, options));
+    return capabilitiesSchema.parse(await client.capabilities(options?.signal, options));
   }
 
   async liveCapabilities(saved: Binding): Promise<Capabilities> {
@@ -693,12 +700,31 @@ export class CloudRuntime implements SyncHost {
     })();
   }
 
-  /** Wakes a sleeping cloud thread before work is sent, when the user opens it or starts typing (ADR 0176). */
-  async wakeAhead(threadId: string, trigger: SandboxWakeTrigger): Promise<void> {
-    const saved = binding(this.host.db, threadId);
-    const thread = this.host.getThread(threadId);
-    if (!saved?.sessionId || !sandboxThread(saved.coreUrl) || !thread || thread.archivedAt || thread.deletedAt) return;
-    await this.client(saved, true, trigger);
+  /** Wakes a sleeping cloud thread and optionally its agent on click or typing (ADR 0176, 20261205-095438). */
+  async wakeAhead(threadId: string, trigger: SandboxWakeTrigger, warmAgent = trigger !== "teleport_local"): Promise<void> {
+    const saved = binding(this.host.db, threadId), thread = this.host.getThread(threadId);
+    const sandbox = saved ? sandboxThread(saved.coreUrl) : null;
+    if (!saved?.sessionId || !sandbox || !thread || thread.archivedAt || thread.deletedAt) return;
+    const wasAwake = this.sandboxes.isAwake(sandbox);
+    const wake = () => this.client(saved, true, trigger).catch((error: unknown) => {
+      if (!this.stopped && trigger !== "teleport_local" && error instanceof CloudroomError && error.code === "sandbox_restoring") {
+        this.sandboxes.continueRestore(sandbox, () => {
+          if (!this.stopped) void this.wakeAhead(threadId, this.host.watching(threadId) ? "thread_view" : "restore_retry", warmAgent).catch(() => {});
+        });
+      }
+      throw error;
+    });
+    let client = await wake();
+    if (wasAwake && !await client.health(AbortSignal.timeout(5_000)).then(() => true, (e: unknown) => !staleSandboxAddress(e))) {
+      this.sandboxes.forget(sandbox);
+      client = await wake();
+    }
+    if (!warmAgent) return;
+    this.state(threadId).agentWaking = true;
+    if (!await client.wakeSession(saved.sessionId, AbortSignal.timeout(5_000)).catch(() => false)) {
+      const current = this.peek(threadId);
+      if (current) current.agentWaking = false;
+    }
   }
 
   async preload(threadIds: string[]): Promise<void> {

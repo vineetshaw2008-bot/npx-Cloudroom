@@ -19,6 +19,7 @@ import {
 import { Icon } from "@cloudroom/shared-ui/icon";
 import { Input } from "@cloudroom/shared-ui/input";
 import { Textarea } from "@cloudroom/shared-ui/textarea";
+import { AgentTip } from "@/components/settings/AgentTip";
 import { ScopedInstructionRules } from "@/components/settings/ScopedInstructionRules";
 import {
   SettingsSection,
@@ -170,14 +171,17 @@ function PluginSettingField({
         : typeof storedValue === "string"
           ? storedValue
           : "";
+    const labels = descriptor.experimental_optionLabels ?? {};
+    const optionLabel = (option: string) =>
+      Object.hasOwn(labels, option) ? labels[option] : option;
     return (
       <SettingOptionPicker
         ariaDescribedBy={ariaDescribedBy}
         ariaInvalid={ariaInvalid}
         ariaLabel={descriptor.label}
-        valueLabel={value.length > 0 ? value : "Select…"}
+        valueLabel={value.length > 0 ? optionLabel(value) : "Select…"}
         options={descriptor.options.map((option) => ({
-          label: option,
+          label: optionLabel(option),
           value: option,
         }))}
         onSelect={onChange}
@@ -763,6 +767,10 @@ export function PluginSettingsDetail({ plugin }: { plugin: PluginListItem }) {
   if (plugin.id === "custom-instructions" && settingsAvailable) {
     return (
       <div className="space-y-6">
+        <AgentTip
+          title="Your agent can change these settings too."
+          prompt="Add to my custom instructions: use pnpm, never npm"
+        />
         <PluginSettingsForm pluginId={plugin.id} />
         <ScopedInstructionRules />
       </div>

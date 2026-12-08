@@ -3,6 +3,10 @@ import {
   reasoningLevelValues,
 } from "@cloudroom/domain";
 import type { AvailableModel, ReasoningLevel, ServiceTier } from "@cloudroom/domain";
+import {
+  isLocalProviderId,
+  resolveLocalModelDisplayName,
+} from "@cloudroom/process-utils/local-models";
 import type { AcpConfigOption, AcpSessionModels } from "../wire.js";
 
 interface RawAgentModel {
@@ -275,15 +279,52 @@ export function buildModelCatalogFromConfigOptions(
       );
 }
 
+function stripLocalProviderPrefix(modelId: string): string {
+  const parts = modelId.split(":");
+  if (
+    parts[0]?.toLowerCase() === "custom" &&
+    parts[1] &&
+    isLocalProviderId(parts[1]) &&
+    parts.length >= 3
+  ) {
+    return parts.slice(2).join(":");
+  }
+  if (parts.length >= 2 && isLocalProviderId(parts[0])) {
+    return parts.slice(1).join(":");
+  }
+  return modelId;
+}
+
 function sessionModelDisplayName(
   model: NonNullable<AcpSessionModels["availableModels"]>[number],
+  localOnly: boolean,
 ): string {
   const name = model.name ?? model.modelId;
   const split = name.indexOf(" · ");
   const provider = name.slice(0, split);
-  return split > 0 && model.description?.startsWith(`Provider: ${provider}`)
-    ? `${name.slice(split + 3)} (${provider})`
-    : name;
+  const hasProviderPrefix =
+    split > 0 && model.description?.startsWith(`Provider: ${provider}`);
+  const baseName = hasProviderPrefix ? name.slice(split + 3) : name;
+  if (localOnly) {
+    const strippedId = stripLocalProviderPrefix(model.modelId);
+    const rawName = hasProviderPrefix
+      ? baseName
+      : stripLocalProviderPrefix(baseName);
+    const fallbackName = rawName !== strippedId ? rawName : undefined;
+    return resolveLocalModelDisplayName(strippedId, fallbackName);
+  }
+  return hasProviderPrefix ? `${baseName} (${provider})` : name;
+}
+
+function sessionModelRouteProvider(
+  model: NonNullable<AcpSessionModels["availableModels"]>[number],
+): string | undefined {
+  const descMatch = model.description?.match(/^Provider:\s*([^\s,;|]+)/u);
+  if (descMatch?.[1]) return descMatch[1];
+  const parts = model.modelId.split(":");
+  if (parts[0] === "custom" && parts[1]) return parts[1];
+  if (parts.length >= 2 && isLocalProviderId(parts[0])) return parts[0];
+  return undefined;
 }
 
 export function buildModelCatalogFromSessionModels(
@@ -299,21 +340,65 @@ export function buildModelCatalogFromSessionModels(
       currentModelId !== undefined
         ? model.modelId === currentModelId
         : index === 0;
+    const routeProviderId = sessionModelRouteProvider(model);
+    const localOnly =
+      isLocalProviderId(routeProviderId) || isLocalProviderId(model.modelId);
     return {
       id: model.modelId,
       model: model.modelId,
-      displayName: sessionModelDisplayName(model),
+      displayName: sessionModelDisplayName(model, localOnly),
+      ...(routeProviderId ? { routeProviderId } : {}),
       description: model.description ?? "",
       supportedReasoningEfforts: ACP_NATIVE_REASONING_EFFORTS,
       defaultReasoningEffort: "medium",
       isDefault,
+      ...(localOnly ? { localOnly: true } : {}),
     };
   });
-  return models.some((model) => model.isDefault)
-    ? models
-    : models.map((model, index) =>
+  const deduped = dedupeLocalSessionModels(models);
+  return deduped.some((model) => model.isDefault)
+    ? deduped
+    : deduped.map((model, index) =>
         index === 0 ? { ...model, isDefault: true } : model,
       );
+}
+
+/**
+ * Hermes lists each model of a `providers:` local engine twice, as `llamacpp:<id>` and
+ * `custom:llamacpp:<id>`, and both get the same display name. Only the `custom:` form reaches
+ * the local server (the bare form went to the default cloud provider in a real run), so keep
+ * one row per engine and model, preferring `custom:`, and carry the current-model mark over.
+ */
+function dedupeLocalSessionModels(models: AvailableModel[]): AvailableModel[] {
+  const keyOf = (model: AvailableModel): string | null => {
+    if (!model.localOnly) return null;
+    const provider = (model.routeProviderId ?? "").toLowerCase().replace(/^custom:/u, "");
+    return `${provider}/${stripLocalProviderPrefix(model.id).toLowerCase()}`;
+  };
+  const isCustom = (model: AvailableModel) => model.id.toLowerCase().startsWith("custom:");
+  const groups = new Map<string, AvailableModel[]>();
+  for (const model of models) {
+    const key = keyOf(model);
+    if (key !== null) groups.set(key, [...(groups.get(key) ?? []), model]);
+  }
+  const keep = new Map<string, AvailableModel>();
+  for (const [key, group] of groups) {
+    const kept = group.find(isCustom) ?? group[0]!;
+    const isDefault = group.some((model) => model.isDefault);
+    keep.set(key, kept.isDefault === isDefault ? kept : { ...kept, isDefault });
+  }
+  const out: AvailableModel[] = [];
+  const placed = new Set<string>();
+  for (const model of models) {
+    const key = keyOf(model);
+    if (key === null) {
+      out.push(model);
+    } else if (!placed.has(key)) {
+      placed.add(key);
+      out.push(keep.get(key)!);
+    }
+  }
+  return out;
 }
 
 function splitVariant(id: string): {

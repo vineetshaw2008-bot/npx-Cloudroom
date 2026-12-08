@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it, vi } from "vitest";
 import { cloudroom } from "../../src/services/cloudroom/commands.js";
+import { capabilitiesSchema, mergeKnownHarnessModels } from "../../src/services/cloudroom/protocol.js";
 import { binding, command, saveStatus } from "../../src/services/cloudroom/store.js";
 import { setCopyLogins } from "../../src/services/cloudroom/sync.js";
 import { HELPER_NOT_STARTED } from "../../src/services/cloudroom/status-previews.js";
@@ -45,6 +46,7 @@ it("gives each cloud thread its own sandbox, wakes it only for work, and archive
   let state: "new" | "awake" | "asleep" | "archived" = "new";
   let refusal: string | null = null;
   let coreDown: "502" | "storage" | null = null;
+  let goalWaking = false;
   let sandboxThread = "";
   let coreUrl = "";
   const coreServer = createServer(async (req, res) => {
@@ -58,6 +60,7 @@ it("gives each cloud thread its own sandbox, wakes it only for work, and archive
     if (req.url?.includes("/stream?")) { res.writeHead(200, { "Content-Type": "text/event-stream" }); res.end(`id: 1\nevent: record\ndata: ${JSON.stringify({ sequence: 1, session_id: "cr_one", kind: "state", data: { state: "running" } })}\n\n`); return; }
     const input = await body(req);
     if (req.url === "/v1/sessions") return json({ session_id: "cr_one", receipt: { request_id: input.request_id, command: "start", input, state: "accepted" }, saving: {} }, 202);
+    if (req.url === "/v1/sessions/cr_one/goal" && goalWaking) return json({ error: "the agent is starting; try again in a few seconds", code: "session_waking" }, 409);
     if (req.url?.startsWith("/v1/sessions/cr_one/prompts")) prompts.push(input.request_id);
     if (req.url?.startsWith("/v1/sessions/cr_one/prompts")) return json({ session_id: "cr_one", receipt: { request_id: input.request_id, command: "prompt", input, state: "accepted" }, saving: {} }, 202);
     const control = req.url?.match(/^\/v1\/sessions\/cr_one\/(stop|resume|reorder)$/)?.[1];
@@ -128,8 +131,8 @@ it("gives each cloud thread its own sandbox, wakes it only for work, and archive
     await waitFor(() => core.some(call => call.path.startsWith("/v1/sessions/cr_one/prompts")), "prompt delivery");
     // Cloud threads and messages count in anonymous usage, tagged with where they run.
     expect(capture).toHaveBeenCalledWith({ name: "thread_created", properties: { execution: "cloud_sandbox", is_child_thread: false, provider: "codex" } });
-    expect(capture).toHaveBeenCalledWith({ name: "user_message_sent", properties: { execution: "cloud_sandbox", is_child_thread: false, message_source: "thread_create", provider: "codex" } });
-    expect(capture).toHaveBeenCalledWith({ name: "user_message_sent", properties: { execution: "cloud_sandbox", is_child_thread: false, message_source: "thread_send", provider: "codex" } });
+    expect(capture).toHaveBeenCalledWith({ name: "user_message_sent", properties: expect.objectContaining({ execution: "cloud_sandbox", is_child_thread: false, message_source: "thread_create", provider: "codex", started_by: "script" }) });
+    expect(capture).toHaveBeenCalledWith({ name: "user_message_sent", properties: expect.objectContaining({ execution: "cloud_sandbox", is_child_thread: false, message_source: "thread_send", provider: "codex", started_by: "script" }) });
 
     // Out of credits, the website refuses every wake. Stop still works without one (#553).
     await waitFor(() => getThread(harness.deps.db, thread.id)?.status === "active", "running follow-up");
@@ -225,6 +228,24 @@ it("gives each cloud thread its own sandbox, wakes it only for work, and archive
     // This Core can't scope a stop to its turn, so the ones held while unreachable never go out.
     expect(harness.deps.db.select().from(cloudroomCommands).all().filter(item => item.command === "stop" && JSON.parse(item.input).guarded).map(item => item.state)).toEqual(["cancelled", "cancelled", "cancelled"]);
     expect(paths.filter(path => /\/(rewind|goal)$/.test(path))).toEqual([]);
+
+    // A Goal Core turns away while its agent starts (here waiting for the setup script) never holds a Stop back, and
+    // never goes out after it (#2628).
+    goalWaking = true;
+    const goals = () => core.filter(call => call.path === "/v1/sessions/cr_one/goal").length;
+    harness.deps.db.insert(cloudroomCommands).values({ id: "goal-waking", threadId: thread.id, command: "goal", input: JSON.stringify({ objective: "Ship it" }), createdAt: Date.now() }).run();
+    await waitFor(() => goals() > 0, "goal turned away");
+    const stopsAt = core.filter(call => call.path === "/v1/sessions/cr_one/stop").length;
+    const stoppedGoal = await request(`/threads/${thread.id}/stop`, {});
+    expect(stoppedGoal.status, await stoppedGoal.clone().text()).toBe(200);
+    expect([commandState("goal-waking"), core.filter(call => call.path === "/v1/sessions/cr_one/stop").length]).toEqual(["cancelled", stopsAt + 1]);
+    const goalTries = goals();
+    // Commands go out in order, so a message sent next reaches Core only if the Goal never goes out again.
+    const afterGoal = await request(`/threads/${thread.id}/send`, { requestId: "after-goal-stop", mode: "auto", input: [{ type: "text", text: "Go on", mentions: [] }] });
+    expect(afterGoal.status, await afterGoal.clone().text()).toBeLessThan(300);
+    await waitFor(() => prompts.some(id => id.endsWith("_after-goal-stop")), "message after the stopped Goal");
+    expect(goals()).toBe(goalTries);
+    goalWaking = false;
 
     // Archive goes to the website, which stops the sandbox even mid-task, so the thread stops showing as running.
     saveStatus(harness.deps.db, thread.id, "active");
@@ -1460,6 +1481,55 @@ it("exposes cloudCapacity in status, keeps concurrent/capacity wait notices, and
   } finally { service.stop(); website.close(); await harness.cleanup(); }
 });
 
+it("hides transient sandbox_full waitNotice while a retry wake is in flight and prunes it once stale", async () => {
+  const harness = await createTestAppHarness();
+  const service = cloudroom(harness.deps);
+  let holdWake: (() => void) | null = null;
+  let wakes = 0;
+  const website = createServer(async (req, res) => {
+    const input = await body(req);
+    res.setHeader("Content-Type", "application/json");
+    if (input.action === "awake") { res.writeHead(200); res.end(JSON.stringify({ sandboxes: [] })); return; }
+    if (input.action === "mode") { res.writeHead(200); res.end(JSON.stringify({ sandboxes: true, plan: "ultra" })); return; }
+    if (input.action === "wake") {
+      wakes++;
+      if (wakes === 1) {
+        res.writeHead(429);
+        res.end(JSON.stringify({ code: "sandbox_full", error: "The server running this thread is full right now. Try again in a minute." }));
+        return;
+      }
+      await new Promise<void>((resolve) => { holdWake = resolve; });
+      res.writeHead(200);
+      res.end(JSON.stringify({ thread: input.thread, state: "awake", generation: 1, issue: null, origin: "http://127.0.0.1:1", token: "t".repeat(64) }));
+      return;
+    }
+    res.writeHead(200);
+    res.end(JSON.stringify({}));
+  });
+  try {
+    await service.configure(null, { id: "11111111-1111-4111-8111-111111111111", email: "sandbox@example.com" }, undefined, await listen(website), "a".repeat(64));
+    const project = { id: "proj_a", repository: null, folder: "a" };
+    await expect(service.sandboxes.connection("thr_full", project, true)).rejects.toMatchObject({ code: "sandbox_full" });
+    expect(service.sandboxes.waitNotice("thr_full")).toContain("full right now");
+
+    // Once cooldown passes and a retry wake is actively in flight, hide the stale full-server pill.
+    const backoff = (service.sandboxes as unknown as { backoff: Map<string, { until: number; delay: number; tries: number; refusal: unknown }> }).backoff;
+    backoff.get("thr_full")!.until = Date.now() - 1_000;
+    const retry = service.sandboxes.connection("thr_full", project, true);
+    await vi.waitFor(() => expect(holdWake).not.toBeNull());
+    expect(service.sandboxes.isWaking("thr_full")).toBe(true);
+    expect(service.sandboxes.waitNotice("thr_full")).toBeNull();
+    holdWake!();
+    await retry;
+
+    // A stale sandbox_full (>90s past until with no wake in flight) is pruned on read instead of flashing.
+    wakes = 0;
+    await expect(service.sandboxes.connection("thr_stale", project, true)).rejects.toMatchObject({ code: "sandbox_full" });
+    backoff.get("thr_stale")!.until = Date.now() - 95_000;
+    expect(service.sandboxes.waitNotice("thr_stale")).toBeNull();
+  } finally { service.stop(); website.close(); await harness.cleanup(); }
+});
+
 it("recovers from Core 404 session not found on a pruned fresh sandbox by starting a new session and delivering the follow-up prompt", async () => {
   const harness = await createTestAppHarness();
   const { host } = seedHostSession(harness.deps);
@@ -1830,5 +1900,70 @@ it("falls back once to legacy upload when an older website rejects computer iden
     await harness.cleanup();
     if (savedHome === undefined) delete process.env.HOME; else process.env.HOME = savedHome;
     await rm(home, { recursive: true, force: true });
+  }
+});
+
+it("preserves cached harness models when a sandbox capabilities poll returns models: null", async () => {
+  const base = { version: 1, repository: "/code", stop: true, resume: true, launch_settings: true, workspaces: true, direct_workspaces: true };
+  const full = capabilitiesSchema.parse({
+    ...base,
+    harnesses: [
+      { id: "codex", model: "gpt-6-astra", models: [{ model: "gpt-6-astra", reasoning_levels: ["low", "high", "xhigh"] }] },
+      { id: "claude-code", model: "claude-opus-5-5", models: [{ model: "claude-opus-5-5", reasoning_levels: ["low", "high", "xhigh"] }] },
+      { id: "antigravity", model: "default", prompt_reasoning: true, models: [{ model: "gemini-4-neon", reasoning_levels: ["low", "medium", "high", "xhigh"] }] },
+    ],
+  });
+  const degraded = capabilitiesSchema.parse({
+    ...base,
+    queue_reorder: true,
+    harnesses: [
+      { id: "codex", model: "gpt-6-astra", models: null },
+      { id: "claude-code", model: "claude-opus-5-5", models: null },
+      { id: "antigravity", model: "default", prompt_reasoning: true, models: null },
+    ],
+  });
+  const refreshed = capabilitiesSchema.parse({
+    ...base,
+    harnesses: [
+      { id: "antigravity", model: "default", prompt_reasoning: true, models: [{ model: "gemini-4-neon", reasoning_levels: ["low", "medium", "high", "xhigh"] }, { model: "gemini-4-carbon", reasoning_levels: ["low", "medium", "high"] }] },
+    ],
+  });
+
+  // Switch-time merge keeps live null so failed probes still surface; cache merge preserves known models and accepts fresh lists.
+  expect(mergeKnownHarnessModels(degraded, full).harnesses.map((h) => h.models)).toEqual([null, null, null]);
+  expect(mergeKnownHarnessModels(degraded, full, true).harnesses.map((h) => h.models?.length)).toEqual([1, 1, 1]);
+  expect(mergeKnownHarnessModels(refreshed, full, true).harnesses[0]?.models?.length).toBe(2);
+
+  // End-to-end: rememberCapabilities via status() keeps cached models across a degraded sandbox poll.
+  const harness = await createTestAppHarness();
+  const service = cloudroom(harness.deps);
+  const websiteServer = createServer(async (req, res) => {
+    const json = (value: unknown, status = 200) => { res.writeHead(status, { "Content-Type": "application/json" }); res.end(JSON.stringify(value)); };
+    const input = await body(req);
+    if (req.url === "/api/desktop/logins") return json({ claude: false, codex: false, pi: false, github: false });
+    if (input.action === "capabilities") return json({ capabilities: degraded });
+    if (input.action === "awake") return json({ sandboxes: [] });
+    return json({ ok: true });
+  });
+  const websiteUrl = await listen(websiteServer);
+  const cachePath = join(harness.deps.config.dataDir, "cloudroom-capability-cache.json");
+  try {
+    await writeFile(cachePath, JSON.stringify(full));
+    await service.configure(null, { id: "11111111-1111-4111-8111-111111111111", email: "cache@example.com" }, undefined, websiteUrl, "a".repeat(64));
+    let latest = await service.status();
+    await vi.waitFor(async () => {
+      latest = await service.status();
+      expect(latest.queue_reorder).toBe(true);
+    }, { timeout: 5_000 });
+    expect(latest.harnesses?.find((h) => h.id === "antigravity")?.models).toEqual([{ model: "gemini-4-neon", reasoning_levels: ["low", "medium", "high", "xhigh"] }]);
+    expect(latest.harnesses?.find((h) => h.id === "codex")?.models).toEqual([{ model: "gpt-6-astra", reasoning_levels: ["low", "high", "xhigh"] }]);
+    expect(latest.harnesses?.find((h) => h.id === "claude-code")?.models).toEqual([{ model: "claude-opus-5-5", reasoning_levels: ["low", "high", "xhigh"] }]);
+    const onDisk = JSON.parse(await readFile(cachePath, "utf8")) as { queue_reorder?: boolean; harnesses: { id: string; models?: unknown[] }[] };
+    expect(onDisk.queue_reorder).toBe(true);
+    expect(onDisk.harnesses.find((h) => h.id === "antigravity")?.models).toHaveLength(1);
+  } finally {
+    service.stop();
+    websiteServer.close();
+    await harness.cleanup();
   }
 });

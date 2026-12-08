@@ -33,7 +33,7 @@ static FAILING_SINCE: Mutex<Option<Instant>> = Mutex::new(None);
 static THREAD_FAILING_SINCE: Mutex<Option<Instant>> = Mutex::new(None);
 const GIVE_UP_AWAKE: Duration = Duration::from_secs(30 * 60);
 /// The child starts a task drives right now, by session and request ID, so each has one.
-static DRIVING: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Mutex::default);
+pub(super) static DRIVING: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Mutex::default);
 /// The spawns still waiting for their child's ID, by session and request ID: a refusal reaches the agent through one,
 /// and through a notice once none waits (thread.rs).
 pub(super) static WAITING: LazyLock<Mutex<HashSet<String>>> = LazyLock::new(Mutex::default);
@@ -723,8 +723,9 @@ fn next_due(local: &Local) -> Option<u64> {
 /// `thread list` also shows children in sandboxes of their own, at any depth, from the website's links (ADR 0256):
 /// what this thread last heard of each, or else its sandbox's state. Ones started in the last few minutes show as
 /// `starting` until their sandbox wakes, linked or not. `wait` caps the website's answer: `status` must not hang on it.
-/// Returns the parent the website saves now for this sandbox's thread (null: top-level), when it names one and the
-/// caller is that thread: the user may have moved it since its start (#2785). A side chat has another thread ID.
+/// Returns what the website saves now for this sandbox's thread, when the caller is that thread: its `parent` (null:
+/// top-level), as the user may have moved it since its start (#2785), and its `title` and `pinned` (#3452). A side
+/// chat has another thread ID.
 pub(super) async fn own_children(
     m: &Manager,
     caller: &str,
@@ -772,12 +773,20 @@ pub(super) async fn own_children(
             Value::Null
         }
     };
-    let parent = found.get("parent").filter(|p| p.is_string() || p.is_null());
-    let parent =
-        parent.filter(|_| thread.is_some() && found["thread"].as_str() == thread.as_deref());
-    let parent = parent.cloned();
+    let own = (thread.is_some() && found["thread"].as_str() == thread.as_deref()).then(|| {
+        let keep = |(k, _): &(&String, &Value)| ["parent", "title", "pinned"].contains(&k.as_str());
+        Value::Object(
+            found
+                .as_object()
+                .into_iter()
+                .flatten()
+                .filter(keep)
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+        )
+    });
     let Some(list) = answer["children"].as_array_mut() else {
-        return parent;
+        return own;
     };
     let recent = starting(m, caller, false);
     for child in found["children"].as_array().into_iter().flatten() {
@@ -803,6 +812,7 @@ pub(super) async fn own_children(
         }
         let status = super::children::status(state, false);
         let mut item = json!({"id":id,"threadId":id,"title":child["title"],"state":state,"status":status,"parent":child["parent"],"sandbox":"own"});
+        agent(child, &mut item);
         // Its sandbox didn't start yet, say after a failed wake, or its start was refused (#1058).
         let refused = start_error(m, caller, id).filter(|_| state == "error");
         let why = waiting_start(m, caller, id).filter(|_| state == "starting");
@@ -828,7 +838,23 @@ pub(super) async fn own_children(
             list.push(item);
         }
     }
-    parent
+    own
+}
+
+/// The agent the website's label names for a child in a sandbox of its own, under Core's harness name, as `thread list`
+/// names a shared child's (#3557). The app's Uncensored is Core's Pi. An older website sends neither, and none is added.
+fn agent(child: &Value, item: &mut Value) {
+    if let Some(name) = child["harness"].as_str() {
+        let kind = if name == "uncensored" {
+            Some(crate::runtime::Kind::Pi)
+        } else {
+            crate::runtime::Kind::named(name)
+        };
+        item["harness"] = kind.map_or_else(|| json!(name), |kind| json!(kind));
+    }
+    if child["model"].is_string() {
+        item["model"] = child["model"].clone();
+    }
 }
 
 /// A child's state in `thread list`: its sandbox's, or what this thread last heard of it. `archiving`: this thread
@@ -905,10 +931,12 @@ fn next_thread_report(local: &Local) -> Option<(String, Value)> {
 
 /// Next live turn state (`working`, `waiting`, `error`, `idle`) to report to the website for the primary session.
 /// Only reports real transitions and skips initial `idle` before any prompt has run so new sandboxes stay silent.
+/// With its time, taken while `local` is still locked: a turn that starts after this read records a later time, so
+/// the website never takes the turn before's end for its own (#3456).
 fn next_turn_state(
     local: &Local,
     secrets: &crate::secrets::Secrets,
-) -> Option<(String, &'static str)> {
+) -> Option<(String, &'static str, u64)> {
     local.sessions.values().find_map(|s| {
         if s.archived || s.parent_session.is_some() || s.close_request.is_some() {
             return None;
@@ -927,7 +955,7 @@ fn next_turn_state(
         if s.reported_turn_state.is_none() && state == "idle" && !s.has_dispatched {
             return None;
         }
-        Some((s.session_id.clone(), state))
+        Some((s.session_id.clone(), state, crate::observability::now_ms()))
     })
 }
 
@@ -1011,14 +1039,16 @@ async fn drive_start(
     body: Value,
 ) {
     let mut wait = Duration::from_secs(3);
-    // The child's ID, for the notice of a failure.
-    let mut named = m
+    // The child's ID, for the notice of a failure, and how often a same-ID spawn reopened the start.
+    let (mut named, reopened) = m
         .local
         .lock()
         .unwrap()
         .sessions
         .get(&session)
-        .and_then(|s| s.child_starts.get(&request)?.child.clone());
+        .and_then(|s| s.child_starts.get(&request))
+        .map(|s| (s.child.clone(), s.reopened))
+        .unwrap_or_default();
     let error = loop {
         if m.is_stopping() || !still_pending(&m, &session, &request) {
             break None;
@@ -1037,7 +1067,7 @@ async fn drive_start(
                 let key = format!("{session}/{request}");
                 LAST_TRY.lock().unwrap().retain(|(k, _)| *k != key);
                 let Some(child) = answer["id"].as_str().filter(|c| thread_id(c)) else {
-                    break Some("the website gave no thread ID".to_owned());
+                    break Some(("the website gave no thread ID".to_owned(), false));
                 };
                 let started = answer["started"] == true;
                 note_start(
@@ -1063,15 +1093,20 @@ async fn drive_start(
                 // The website keeps starting it meanwhile.
                 wait = Duration::from_secs(10);
             }
-            // Refused for good: out of credits, a missing login, an archived parent.
-            Err(ApiError::Status(status, error)) if status < 500 => break Some(error),
+            // Refused: a missing login, an archived parent. A Cloud cap or Cloud Credits (429) refuse only for now, so
+            // a spawn with the same request ID asks again (#2908).
+            Err(ApiError::Status(status, error)) if status < 500 => {
+                break Some((error, status == 429));
+            }
             Err(error) => note_try(&m, &session, &request, try_failure(&error)),
         }
         tell_slow_starts(&m, &session).await;
         tokio::time::sleep(wait).await;
         wait = (wait * 2).min(Duration::from_secs(300));
     };
-    if let Some(error) = error {
+    // A refusal for now this recorded, which a same-ID spawn may reopen (state.rs).
+    let mut again = false;
+    if let Some((error, retry)) = error {
         let error = error.trim().trim_end_matches('.').to_owned();
         // Recorded under the waiting spawns' lock: a spawn still waiting answers with it, and the parent hears it here
         // only once none does, once per request (thread.rs).
@@ -1081,16 +1116,29 @@ async fn drive_start(
                 .note(
                     &session,
                     "child_start_state",
-                    json!({"request_id":request,"error":error}),
+                    json!({"request_id":request,"error":error,"again":retry}),
                 )
                 .is_ok();
             (recorded, waiting.contains(&format!("{session}/{request}")))
         };
+        again = recorded && retry;
         // A named child shows the refusal in `list`, `output` and `tell` even when a waiting spawn answers with it. One
-        // the parent has heard of since (say, archived it) keeps that, and gets no late failure notice.
-        let fresh = named
-            .as_deref()
-            .is_none_or(|child| recorded && note_start(&m, &session, child, "error"));
+        // the parent has heard of since (say, archived it) keeps that, and gets no late failure notice, as does one a
+        // same-ID spawn already asks for again.
+        let fresh = named.as_deref().is_none_or(|child| {
+            let mut local = m.local.lock().unwrap();
+            let kept = (local.sessions.get(&session)).is_some_and(|s| {
+                s.child_states.get(child).is_some_and(|s| s != "starting")
+                    || (s.child_starts.get(&request)).is_some_and(|c| c.error.is_none())
+            });
+            if !recorded || kept {
+                return false;
+            }
+            // Marked as this start's refusal, which a reopen undoes (state.rs).
+            let data = json!({"child":child,"state":"error","refused":request});
+            let _ = local.append(&session, "child_state", data, None);
+            true
+        });
         // An archived parent never hears: the notice would wake it for a turn (#2562).
         let archived = (m.local.lock().unwrap().sessions.get(&session)).is_some_and(|s| s.archived);
         if recorded && !waiting && fresh && !archived {
@@ -1102,17 +1150,27 @@ async fn drive_start(
                     "[Cloudroom] The child thread you spawned with request ID {request} could not be started: {error}."
                 ),
             };
-            let id = format!("start_{}", request.chars().take(40).collect::<String>());
+            let mut id = format!("start_{}", request.chars().take(40).collect::<String>());
+            // Each reopened try's refusal too: one with the same ID would be taken for the first.
+            if reopened > 0 {
+                id = format!("{id}_{reopened}");
+            }
             let prompt = json!({"text":text});
             let _ = deliver(&m, &session, &id, prompt, true, None, false).await;
         }
     }
+    stop_driving(&m, &session, &request, again);
+}
+
+/// Ends the task driving a start. One refused for now (`again`) that a same-ID spawn reopened meanwhile, which the
+/// watcher skipped while this still drove it, goes to the watcher again (#2908).
+pub(super) fn stop_driving(m: &Manager, session: &str, request: &str, again: bool) {
     let key = format!("{session}/{request}");
     LAST_TRY.lock().unwrap().retain(|(k, _)| *k != key);
-    DRIVING
-        .lock()
-        .unwrap()
-        .remove(&format!("{session}/{request}"));
+    DRIVING.lock().unwrap().remove(&key);
+    if again && still_pending(m, session, request) {
+        m.local.lock().unwrap().changed.send_modify(|_| {});
+    }
 }
 
 /// How long a child may take to start before its parent hears (ADR 20261128-121637).
@@ -1270,8 +1328,7 @@ impl Manager {
                     };
                     (due, turn)
                 };
-                if let Some((session, turn_state)) = turn_due {
-                    let now = crate::observability::now_ms();
+                if let Some((session, turn_state, now)) = turn_due {
                     let body = json!({
                         "request_id": format!("turn_{now}_{turn_state}"),
                         "session": session,
@@ -1435,6 +1492,48 @@ mod tests {
             local.append("a", "child_start_state", slow, None).unwrap();
         }
         assert!(slow_starts(&local, "a", old + 3 * SLOW_START_MS).is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// #3557: a child in a sandbox of its own names its agent as a shared child does; an older website's names none.
+    #[test]
+    fn a_child_of_its_own_names_its_harness_and_model() {
+        let cases = [
+            (
+                json!({"harness":"acp-hermes-agent","model":"x"}),
+                json!({"harness":"hermes","model":"x"}),
+            ),
+            (json!({"harness":"uncensored"}), json!({"harness":"pi"})),
+            (
+                json!({"harness":"new-agent"}),
+                json!({"harness":"new-agent"}),
+            ),
+            (json!({"harness":null,"model":null}), json!({})),
+        ];
+        for (child, named) in cases {
+            let mut item = json!({});
+            agent(&child, &mut item);
+            assert_eq!(item, named);
+        }
+    }
+
+    /// #3456: a turn state's time comes with it, from under the lock, so a turn started after it was read is never
+    /// recorded as older than the turn before's end.
+    #[test]
+    fn a_turn_state_is_timed_before_the_next_turn_starts() {
+        let dir = std::env::temp_dir().join(format!("cloudroom-turn-time-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut local = Local::open(&dir).unwrap();
+        local
+            .append("a", "state", json!({"state":"idle"}), None)
+            .unwrap();
+        local.sessions.get_mut("a").unwrap().has_dispatched = true;
+        let secrets = crate::secrets::Secrets::default();
+        let (session, state, at) = next_turn_state(&local, &secrets).unwrap();
+        assert_eq!((session.as_str(), state), ("a", "idle"));
+        let start = json!({"state":"starting_turn"});
+        let record = local.append("a", "state", start, None).unwrap();
+        assert!(record.timestamp_ms.unwrap() >= at);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

@@ -1,4 +1,4 @@
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import {
   chmodSync,
   existsSync,
@@ -16,7 +16,7 @@ import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   markRemovalStarted,
   restoreWorktreeWork,
@@ -27,11 +27,14 @@ import {
 
 const git = (cwd: string, ...args: string[]) =>
   execFileSync("git", ["-C", cwd, ...args], { stdio: "pipe" }).toString();
-const withRepo = async (run: (base: string, repo: string) => Promise<void>) => {
+const withRepo = async (
+  run: (base: string, repo: string) => Promise<void>,
+  init: string[] = [],
+) => {
   const base = mkdtempSync(path.join(tmpdir(), "worktree-work-"));
   const repo = path.join(base, "repo");
   try {
-    execFileSync("git", ["init", "-q", repo]);
+    execFileSync("git", ["init", "-q", ...init, repo]);
     writeFileSync(path.join(repo, ".gitignore"), "private/\nnode_modules/\n");
     git(repo, "add", ".");
     git(repo, "-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "base");
@@ -78,7 +81,7 @@ describe("saveWorktreeWork and restoreWorktreeWork", () => {
       writeFileSync(path.join(tree, "target", "CACHEDIR.TAG"), "");
       writeFileSync(path.join(tree, "node_modules", "dep.js"), "");
 
-      expect(await saveWorktreeWork(tree, notes, "cloudroom/saved-env", undefined, true)).toBe("room/task");
+      expect(await saveWorktreeWork(tree, notes, "cloudroom/saved-env", undefined, () => undefined)).toBe("room/task");
       git(repo, "worktree", "remove", "--force", tree);
       git(repo, "worktree", "add", "-q", tree, "room/task");
       await restoreWorktreeWork(tree, notes);
@@ -104,12 +107,12 @@ describe("saveWorktreeWork and restoreWorktreeWork", () => {
         try {
           writeFileSync(path.join(tree, ".env"), "SECRET=1");
           chmodSync(path.join(tree, ".env"), 0);
-          expect(await saveWorktreeWork(tree, notes, "cloudroom/saved-env", undefined, true)).toBeNull();
+          expect(await saveWorktreeWork(tree, notes, "cloudroom/saved-env", undefined, () => undefined)).toBeNull();
           expect(git(tree, "log", "-1", "--format=%s")).toBe("base\n");
           expect(git(tree, "status", "--porcelain").split("\n").sort()).toEqual(["", " M .gitignore", "?? draft.txt"]);
 
           chmodSync(path.join(tree, ".env"), 0o600);
-          expect(await saveWorktreeWork(tree, notes, "cloudroom/saved-env", undefined, true)).toBe("room/task");
+          expect(await saveWorktreeWork(tree, notes, "cloudroom/saved-env", undefined, () => undefined)).toBe("room/task");
           expect(readFileSync(path.join(`${notes}.ignored`, ".env"), "utf8")).toBe("SECRET=1");
           expect(existsSync(path.join(`${notes}.ignored`, "dev.sock"))).toBe(false);
         } finally {
@@ -126,7 +129,7 @@ describe("saveWorktreeWork and restoreWorktreeWork", () => {
       writeFileSync(path.join(tree, ".gitignore"), ".env\n");
       symlinkSync("../shared.env", path.join(tree, ".env"));
 
-      expect(await saveWorktreeWork(tree, notes, "cloudroom/saved-env", undefined, true)).toBe("room/task");
+      expect(await saveWorktreeWork(tree, notes, "cloudroom/saved-env", undefined, () => undefined)).toBe("room/task");
       git(repo, "worktree", "remove", "--force", tree);
       git(repo, "worktree", "add", "-q", tree, "room/task");
       writeFileSync(path.join(tree, ".env"), "copied by .worktreeinclude");
@@ -139,14 +142,30 @@ describe("saveWorktreeWork and restoreWorktreeWork", () => {
     withRepo(async (base, repo) => {
       const tree = path.join(base, "tree");
       git(repo, "worktree", "add", "-q", "-b", "room/task", tree);
-      writeFileSync(path.join(tree, ".gitignore"), "data.bin\n");
-      writeFileSync(path.join(tree, "data.bin"), "");
-      truncateSync(path.join(tree, "data.bin"), 201e6);
+      writeFileSync(path.join(tree, ".gitignore"), "data/\n");
+      const locked = path.join(tree, "data", "locked");
+      const data = path.join(tree, "data", "out.bin");
+      mkdirSync(locked, { recursive: true });
+      writeFileSync(data, "");
+      truncateSync(data, 201e6);
+      const notes = path.join(base, "notes");
+      const save = (keep?: () => void) =>
+        saveWorktreeWork(tree, notes, "cloudroom/saved-env", undefined, keep);
+      const tooBig = vi.fn();
 
-      expect(await saveWorktreeWork(tree, path.join(base, "notes"), "cloudroom/saved-env", undefined, true)).toBeNull();
+      expect(await save(tooBig)).toBeNull();
+      expect(tooBig).toHaveBeenCalledOnce();
       expect(git(tree, "status", "--porcelain")).toBe(" M .gitignore\n");
-      // An archive drops them, as it always did.
-      expect(await saveWorktreeWork(tree, path.join(base, "notes"), "cloudroom/saved-env")).toBe("room/task");
+      // Unlisted files keep the folder too, but aren't called too big (#3706).
+      truncateSync(data, 0);
+      chmodSync(locked, 0);
+      const unlisted = await save(tooBig);
+      chmodSync(locked, 0o755);
+      expect(unlisted).toBeNull();
+      expect(tooBig).toHaveBeenCalledOnce();
+      // Removing a deleted thread's folder drops them.
+      truncateSync(data, 201e6);
+      expect(await save()).toBe("room/task");
       expect(existsSync(path.join(base, "notes.ignored"))).toBe(false);
     }));
 
@@ -218,6 +237,175 @@ describe("saveWorktreeWork and restoreWorktreeWork", () => {
       expect(git(repo, "rev-parse", "HEAD")).toBe(head);
       expect(git(repo, "status", "--porcelain")).toBe("");
     }));
+
+  it.skipIf(process.platform === "win32").each([
+    ["before staging", "add", false],
+    ["before the commit lands", "update-ref", true],
+  ])(
+    "never commits onto a branch the folder switched to %s (#3442)",
+    (_name, step, kept) =>
+      withRepo(async (base, repo) => {
+        const tree = path.join(base, "tree");
+        git(repo, "worktree", "add", "-q", "-b", "saved", tree);
+        git(repo, "branch", "feature");
+        writeFileSync(path.join(tree, "draft.txt"), "draft");
+        const tip = git(repo, "rev-parse", "saved");
+        // A `git` that switches the folder to `feature` right before `step`.
+        const bin = path.join(base, "bin");
+        mkdirSync(bin);
+        const run = `PATH='${process.env.PATH}' git`;
+        writeFileSync(
+          path.join(bin, "git"),
+          `#!/bin/sh\nfor a; do [ "$a" = ${step} ] && [ ! -e '${bin}/raced' ] && : > '${bin}/raced' && ${run} -C '${tree}' checkout -q feature; done\n${run} "$@"\n`,
+        );
+        chmodSync(path.join(bin, "git"), 0o755);
+        const PATH = process.env.PATH;
+        process.env.PATH = `${bin}${path.delimiter}${PATH}`;
+        try {
+          expect(
+            await saveWorktreeWork(
+              tree,
+              path.join(base, "notes"),
+              "cloudroom/saved-env",
+            ),
+          ).toBeNull();
+        } finally {
+          process.env.PATH = PATH;
+        }
+
+        expect(existsSync(path.join(bin, "raced"))).toBe(true);
+        expect(git(tree, "branch", "--show-current")).toBe("feature\n");
+        expect(git(repo, "rev-parse", "feature")).toBe(tip);
+        // A save that landed first keeps its work on its own branch.
+        expect(git(repo, "rev-parse", kept ? "saved~1" : "saved")).toBe(tip);
+        if (kept) expect(git(repo, "show", "saved:draft.txt")).toBe("draft");
+      }),
+  );
+
+  it("undoes a save only on its own branch (#3442)", () =>
+    withRepo(async (base, repo) => {
+      const tree = path.join(base, "tree");
+      const notes = path.join(base, "notes");
+      git(repo, "worktree", "add", "-q", "-b", "saved", tree);
+      writeFileSync(path.join(tree, "draft.txt"), "draft");
+      const branch = await saveWorktreeWork(tree, notes, "cloudroom/saved-env");
+      const save = git(repo, "rev-parse", "saved");
+      // Another checkout takes the folder, on a new branch from the save.
+      git(tree, "checkout", "-q", "-b", "feature");
+
+      await undoWorktreeSave(tree, notes, branch);
+
+      expect(git(repo, "rev-parse", "feature")).toBe(save);
+      expect(git(repo, "rev-parse", "saved")).toBe(save);
+      expect(git(tree, "status", "--porcelain")).toBe("");
+    }));
+
+  it("saves a resolved merge with both parents, and undoes it (#3442)", () =>
+    withRepo(async (base, repo) => {
+      const tree = path.join(base, "tree");
+      const notes = path.join(base, "notes");
+      git(repo, "worktree", "add", "-q", "-b", "saved", tree);
+      const tip = git(repo, "rev-parse", "saved");
+      writeFileSync(path.join(repo, "m.txt"), "merged");
+      git(repo, "add", "m.txt");
+      git(
+        repo,
+        "-c",
+        "user.name=t",
+        "-c",
+        "user.email=t@t",
+        "commit",
+        "-qm",
+        "m",
+      );
+      const incoming = git(repo, "rev-parse", "HEAD");
+      git(tree, "merge", "-q", "--no-commit", "--no-ff", incoming.trim());
+      writeFileSync(path.join(tree, "draft.txt"), "draft");
+
+      expect(await saveWorktreeWork(tree, notes, "cloudroom/saved-env")).toBe(
+        "saved",
+      );
+      expect(git(repo, "rev-parse", "saved^1", "saved^2")).toBe(tip + incoming);
+      expect(() =>
+        git(tree, "rev-parse", "-q", "--verify", "MERGE_HEAD"),
+      ).toThrow();
+
+      await undoWorktreeSave(tree, notes, "saved");
+      expect(git(repo, "rev-parse", "saved")).toBe(tip);
+      expect(git(tree, "status", "--porcelain").split("\n").sort()).toEqual([
+        "",
+        "?? draft.txt",
+        "?? m.txt",
+      ]);
+    }));
+
+  it("reapplies a conflicted squash merge's autostash, not drops it (#3442)", () =>
+    withRepo(async (base, repo) => {
+      const tree = path.join(base, "tree");
+      const as = ["-c", "user.name=t", "-c", "user.email=t@t"];
+      git(repo, "worktree", "add", "-q", "-b", "saved", tree);
+      writeFileSync(path.join(repo, "f.txt"), "theirs");
+      git(repo, "add", "f.txt");
+      git(repo, ...as, "commit", "-qm", "theirs");
+      const incoming = git(repo, "rev-parse", "HEAD").trim();
+      writeFileSync(path.join(tree, "f.txt"), "ours");
+      git(tree, "add", "f.txt");
+      git(tree, ...as, "commit", "-qm", "ours");
+      const tip = git(repo, "rev-parse", "saved");
+      writeFileSync(path.join(tree, "draft.txt"), "draft");
+      git(tree, "add", "draft.txt");
+      const merge = ["-c", "merge.autoStash=true", "merge", "--squash"];
+      expect(() => git(tree, ...as, ...merge, incoming)).toThrow();
+      expect(existsSync(path.join(tree, "draft.txt"))).toBe(false);
+
+      expect(
+        await saveWorktreeWork(tree, path.join(base, "notes"), "cloudroom/x"),
+      ).toBeNull();
+      expect(git(repo, "rev-parse", "saved")).toBe(tip);
+      expect(readFileSync(path.join(tree, "draft.txt"), "utf8")).toBe("draft");
+    }));
+
+  // Git 2.45+ can keep refs in a reftable, where these refs aren't files.
+  const reftable = spawnSync("git", ["init", "-h"]).stdout.includes(
+    "--ref-format",
+  );
+  it.skipIf(!reftable).each([
+    ["cherry-pick", "CHERRY_PICK_HEAD"],
+    ["revert", "REVERT_HEAD"],
+  ])(
+    "finishes a conflicted %s kept in a reftable, not leaves it pending (#3739)",
+    (op, ref) =>
+      withRepo(
+        async (base, repo) => {
+          const tree = path.join(base, "tree");
+          const as = ["-c", "user.name=t", "-c", "user.email=t@t"];
+          const commit = (folder: string, text: string) => {
+            writeFileSync(path.join(folder, "f.txt"), text);
+            git(folder, "add", "f.txt");
+            git(folder, ...as, "commit", "-qm", text);
+          };
+          commit(repo, "base");
+          git(repo, "worktree", "add", "-q", "-b", "saved", tree);
+          commit(repo, "theirs");
+          const incoming = git(repo, "rev-parse", "HEAD").trim();
+          commit(tree, "ours");
+          expect(() => git(tree, ...as, op, "--no-edit", incoming)).toThrow();
+          git(tree, "show-ref", "--verify", "--quiet", ref);
+
+          expect(
+            await saveWorktreeWork(
+              tree,
+              path.join(base, "notes"),
+              "cloudroom/x",
+            ),
+          ).toBe("saved");
+          expect(() =>
+            git(tree, "show-ref", "--verify", "--quiet", ref),
+          ).toThrow();
+        },
+        ["--ref-format=reftable"],
+      ),
+  );
 
   it.each([
     ["files the cut-off removal deleted", "room/task", "old", (tree: string) => rmSync(path.join(tree, "draft.txt"))],
@@ -494,7 +682,9 @@ describe("partial clones and sparse checkouts (#2189)", () => {
       );
       git(repo, "config", "remote.origin.uploadpack", launcher);
 
-      await expect(undoWorktreeSave(tree, notes)).rejects.toThrow();
+      await expect(
+        undoWorktreeSave(tree, notes, "room/task"),
+      ).rejects.toThrow();
       expect(existsSync(marker)).toBe(false);
       await expect(restoreWorktreeWork(tree, notes)).rejects.toThrow();
       expect(existsSync(marker)).toBe(false);

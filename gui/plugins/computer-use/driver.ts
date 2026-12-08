@@ -1,19 +1,28 @@
 export const DRIVER = {
-  version: "0.71.1",
-  releaseUrl: "https://github.com/trycua/cua/releases/download/cua-driver-rs-v0.71.1",
+  version: "0.73.1",
+  releaseUrl: "https://github.com/trycua/cua/releases/download/cua-driver-rs-v0.73.1",
   macTeamId: "YCK386LBJ7",
+  windowsPublisher: "Cua AI, Inc.",
   assets: {
     darwin: {
-      file: "cua-driver-rs-0.71.1-darwin-universal-binary.tar.gz",
-      sha256: "06107479f23cd9cf868d285833496173ef582db2d7fa64c71fb8302d5a8273c4",
+      file: "cua-driver-rs-0.73.1-darwin-universal-binary.tar.gz",
+      sha256: "f0a9e8fbce21c20f05337408b54861b9172656ae299a68b4ac8984d856f1efa3",
     },
     "linux-x64": {
-      file: "cua-driver-rs-0.71.1-linux-x86_64-binary.tar.gz",
-      sha256: "dd0bb3b33c58e7dd4a9157fcd37671c82d3f06c2f617afd14ead8e593a378a1c",
+      file: "cua-driver-rs-0.73.1-linux-x86_64-binary.tar.gz",
+      sha256: "b0be52942719d9a06bf7cd62aded31cef4874a83ef0805685e132bc56e31f925",
     },
     "linux-arm64": {
-      file: "cua-driver-rs-0.71.1-linux-arm64-binary.tar.gz",
-      sha256: "ee24e69365db48426ba9dbd4201f339a7a08e4f0e3f7d501fd7d4f6f808d2779",
+      file: "cua-driver-rs-0.73.1-linux-arm64-binary.tar.gz",
+      sha256: "e6839364751f5e49dc38fe0e9644175b567d74f1a5de82a75dc7b830b27f09f6",
+    },
+    "win32-x64": {
+      file: "cua-driver-rs-0.73.1-windows-x86_64-binary.zip",
+      sha256: "7a8ce0f05b86f4af8d5e13daa266acd7da3f7a926c88541187fe8937e1428ad9",
+    },
+    "win32-arm64": {
+      file: "cua-driver-rs-0.73.1-windows-arm64-binary.zip",
+      sha256: "4e808b230086d2bf74c6efb5abadf24b4d770ae8f477a774547ecd09f3c5af33",
     },
   },
 } as const;
@@ -22,6 +31,8 @@ export function assetFor(platform: string, arch: string) {
   if (platform === "darwin") return DRIVER.assets.darwin;
   if (platform === "linux" && arch === "x64") return DRIVER.assets["linux-x64"];
   if (platform === "linux" && arch === "arm64") return DRIVER.assets["linux-arm64"];
+  if (platform === "win32" && arch === "x64") return DRIVER.assets["win32-x64"];
+  if (platform === "win32" && arch === "arm64") return DRIVER.assets["win32-arm64"];
   return null;
 }
 

@@ -165,7 +165,9 @@ adds a Git config hook to every process it starts, so commits drop agent
 keep human ones. It also turns off Claude Code's own commit attribution, and
 ends the pull requests Claude Code opens with `Built with [Cloudroom](https://cloudroom.dev)`
 in place of Claude's own line ([ADR](../../docs/adr/20261117-113618-built-with-cloudroom-pr-footer.md)).
-The hook needs Git 2.54 or newer; older Git ignores it. When it removes a line,
+The hook needs Git 2.54 or newer; older Git ignores it. Local agents use the
+login shell's Git, so with an older one the first non-Claude Code session after
+the app starts shows one configuration warning to update Git. When it removes a line,
 it prints one line to stderr naming the setting below. In Cloud it only touches
 real repositories: the session's own (any worktree or submodule), `/repos/<owner>/<name>`,
 and `/code/<name>` in a Personal thread. Test fixture repos in `/tmp` or nested in
@@ -984,8 +986,9 @@ Plugin state lives under the data dir:
 ```
 <dataDir>/plugins/<id>/data.db     Per-plugin SQLite database
 <dataDir>/plugins/<id>/secrets/    Secret settings and the plugin HTTP token
-<dataDir>/plugins/<id>/logs/       bb.log output (plugin.log, JSONL, rotated
-                                   at 5MB; read with `bb plugin logs <id>`)
+<dataDir>/plugins/<id>/logs/       bb.log output and handler failures (plugin.log,
+                                   JSONL, rotated at 5MB; the same failure at most
+                                   once a minute; read with `bb plugin logs <id>`)
 <dataDir>/plugins/git/, npm/       Managed installs for git:/npm: sources
 <dataDir>/marketplaces/staging/    Throwaway checkouts a git: marketplace
                                    refresh reads its manifest from, deleted

@@ -12,6 +12,10 @@ import { moveLegacyUserSkills, resolveUserSkillsRootPath } from "@cloudroom/conf
 import { toOptionalString } from "@cloudroom/config/strings";
 import { createLogger } from "@cloudroom/logger";
 import { getAppSettings } from "@cloudroom/db";
+import {
+  detectLocalInference,
+  stopManagedLlamaServer,
+} from "@cloudroom/process-utils/local-models";
 import { initDb } from "./db.js";
 import { createApp } from "./server.js";
 import { PendingInteractionLifecycle } from "./services/interactions/pending-interactions.js";
@@ -364,6 +368,10 @@ export async function runServer(serverConfig: ServerConfig): Promise<void> {
     if (Date.now() >= nextProviderCheck) {
       nextProviderCheck = Date.now() + PROVIDER_AUTO_UPDATE_INTERVAL_MS;
       void runProviderAutoUpdates(sweepDeps);
+  if (!process.env.VITEST && process.env.NODE_ENV !== "test") {
+    // Server owns LM Studio fallback symlink sync + managed llama.cpp startup so bridges stay read-only.
+    void detectLocalInference({ autoStartManaged: true, syncLmStudioFallbacks: true }).catch(() => {});
+  }
     }
   }, 10_000);
   sweepInterval.unref();
@@ -373,6 +381,10 @@ export async function runServer(serverConfig: ServerConfig): Promise<void> {
     }
   });
   void runProviderAutoUpdates(sweepDeps);
+  if (!process.env.VITEST && process.env.NODE_ENV !== "test") {
+    // Server owns LM Studio fallback symlink sync + managed llama.cpp startup so bridges stay read-only.
+    void detectLocalInference({ autoStartManaged: true, syncLmStudioFallbacks: true }).catch(() => {});
+  }
 
   let shutdownPromise: Promise<void> | null = null;
   const runShutdown = (): Promise<void> => {
@@ -381,6 +393,7 @@ export async function runServer(serverConfig: ServerConfig): Promise<void> {
     }
     shutdownPromise = (async () => {
       // The last events get as long as shutdown takes, and at most 1.5 s.
+      telemetry.flushFeatureUsage();
       const sendEvents = () => Promise.race([telemetry.flush(), new Promise((resolve) => setTimeout(resolve, 1_500))]);
       let lastEvents = sendEvents();
       providerModelCatalogPrewarm.stop();
@@ -397,6 +410,7 @@ export async function runServer(serverConfig: ServerConfig): Promise<void> {
       stopProjectSummaries();
       clearInterval(sweepInterval);
       stopProviderReconnectChecks();
+      await stopManagedLlamaServer().catch(() => {});
       pluginCatalogService.stopPeriodicRefresh();
       await pluginService.stopPeriodicUpdateChecks();
       await pluginService.stop().catch((error: unknown) => {

@@ -1,5 +1,11 @@
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import {
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
@@ -240,5 +246,66 @@ it.runIf(anyPython && spawnSync(anyPython, ["-V"]).status === 0)(
       expect(run.stderr).toContain(said);
       expect(run.stderr).toContain(fix);
     }
+  },
+);
+
+// #3606: antivirus or a cleanup tool can remove an executable and leave .ready, so every run raised FileNotFoundError.
+// Runs main() on any OS with the lock, install, patch and the call faked.
+it.runIf(anyPython && spawnSync(anyPython, ["-V"]).status === 0)(
+  "reinstalls when .ready remains but an executable is gone",
+  async () => {
+    const root = mkdtempSync(join(tmpdir(), "browser-harness-windows-"));
+    roots.push(root);
+    const bin = await installWindowsBrowserHarness(root);
+    const driver = [
+      "import importlib.util, sys",
+      "spec = importlib.util.spec_from_file_location('launcher', sys.argv[1])",
+      "m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)",
+      "m.lock, m.unlock, m.patch = (lambda: None), (lambda held: None), (lambda pkg: None)",
+      "m.install = lambda: print('install', end=' ')",
+      "scripts = m.VENV / 'Scripts'",
+      "m.subprocess.call = lambda argv, env: print(argv[0] == str(scripts / 'browser-harness.exe'), end=' ') or 0",
+      "scripts.mkdir(parents=True); (m.VENV / '.ready').touch()",
+      "for gone in [None, 'browser-harness.exe', 'python.exe']:",
+      "    for name in ['browser-harness.exe', 'python.exe']: (scripts / name).touch()",
+      "    if gone: (scripts / gone).unlink()",
+      "    print(m.main(['--doctor']))",
+    ];
+    const run = spawnSync(
+      anyPython,
+      ["-I", "-c", driver.join("\n"), join(bin, "browser-harness.py")],
+      { encoding: "utf8" },
+    );
+    expect(run.stdout.trim().split(/\r?\n/)).toEqual([
+      "True 0",
+      "install True 0",
+      "install True 0",
+    ]);
+  },
+);
+
+// #3763: the launcher adds select_option to helpers.py once, as the macOS and Linux shim does. Runs patch() on any OS.
+it.runIf(anyPython && spawnSync(anyPython, ["-V"]).status === 0)(
+  "adds select_option to helpers.py once (#3763)",
+  async () => {
+    const root = mkdtempSync(join(tmpdir(), "browser-harness-windows-"));
+    roots.push(root);
+    const bin = await installWindowsBrowserHarness(root);
+    const helpers = join(root, "helpers.py");
+    writeFileSync(
+      helpers,
+      '\n_CREDENTIAL_HEADERS = {"authorization", "cookie", "proxy-authorization"}\n',
+    );
+    const code =
+      "import runpy, sys; from pathlib import Path; p = runpy.run_path(sys.argv[1])['patch']; p(Path(sys.argv[2])); p(Path(sys.argv[2]))";
+    const run = spawnSync(
+      anyPython,
+      ["-I", "-c", code, join(bin, "browser-harness.py"), root],
+      { encoding: "utf8" },
+    );
+    expect(run.status).toBe(0);
+    const src = readFileSync(helpers, "utf8");
+    expect(src.split("def select_option(")).toHaveLength(2);
+    expect(src).toMatch(/def select_option\([\s\S]*\n_CREDENTIAL_HEADERS = /);
   },
 );

@@ -26,8 +26,10 @@ venv="$home/$version"
 export BH_TELEMETRY=0 BH_UPDATE_CHECK=0 BROWSER_USE_OFFLINE BH_TAB_MARKER
 
 sha256() { if command -v sha256sum >/dev/null 2>&1; then sha256sum "$1"; else shasum -a 256 "$1"; fi | cut -d' ' -f1; }
+# .ready stays when antivirus or a cleanup tool removes an executable (or the Python it links to), so reinstall then too (#3606).
+ready() { [ -f "$venv/.ready" ] && [ -x "$venv/bin/browser-harness" ] && [ -x "$venv/bin/python" ]; }
 
-if [ ! -f "$venv/.ready" ]; then
+if ! ready; then
   case "$(uname -s)-$(uname -m)" in
     Darwin-arm64) target=aarch64-apple-darwin sum=e0b1d4743ce64c55d9f0f4a444afa6b81125680070ee04e853fcd0f6c1ebf8f1 ;;
     Darwin-x86_64) target=x86_64-apple-darwin sum=7be2dcd316122f4b3e5a0a7889f6248266c14425374e105ff7dc9779184603a6 ;;
@@ -44,7 +46,7 @@ if [ ! -f "$venv/.ready" ]; then
   tmp=$(mktemp -d "$home/install.XXXXXX")
   trap 'rm -rf "$tmp"; rmdir "$home/install.lock" 2>/dev/null' EXIT
   trap 'exit 1' HUP INT TERM
-  if [ ! -f "$venv/.ready" ]; then
+  if ! ready; then
     echo "browser-harness: installing $version (first use only)..." >&2
     curl -fsSL --proto '=https' "https://github.com/astral-sh/uv/releases/download/$uv_version/uv-$target.tar.gz" -o "$tmp/uv.tgz"
     [ "$(sha256 "$tmp/uv.tgz")" = "$sum" ] || { echo 'browser-harness: uv checksum mismatch' >&2; exit 1; }
@@ -262,6 +264,41 @@ new = '''    # Cloudroom (click approach): short curved mouseMoved trail + brief
 if src.count(old) == 1:
     tmp = f"{path}.tmp{os.getpid()}"
     open(tmp, "w", encoding="utf-8").write(src.replace(old, new, 1))
+    os.replace(tmp, path)
+PY
+fi
+# 0.1.15 has no helper for a native <select>, so agents clicked it open and chose with keys. In a background Mac browser
+# that menu ignored the keys and stalled every later mouse event into 5 s timeouts (#3763). select_option chooses through
+# the DOM and never opens the menu. Swapped in by rename; skips itself once a release has its own.
+if [ -f "$helpers" ] && ! grep -qsF 'def select_option(' "$helpers"; then
+  "$venv/bin/python" -I - "$helpers" <<'PY' 2>/dev/null || true
+import os, sys
+path = sys.argv[1]
+src = open(path, encoding="utf-8").read()
+anchor = '_CREDENTIAL_HEADERS = {"authorization", "cookie", "proxy-authorization"}'
+helper = '''def select_option(target, value):
+    """Choose a <select> option by value, else by its visible text, and fire input and change as a user's choice does,
+    without opening the native menu: in a background Mac browser it ignored keys and stalled mouse input (#3763).
+    target is a CSS selector or a backendNodeId, as in upload_file. A multiple select adds the option."""
+    if isinstance(target, str):
+        nid = cdp("DOM.querySelector", nodeId=cdp("DOM.getDocument")["root"]["nodeId"], selector=target)["nodeId"]
+        if not nid: raise RuntimeError(f"no element for {target}")
+        node = {"nodeId": nid}
+    else:
+        node = {"backendNodeId": target}
+    fn = ("function(v){if(this.localName!=='select')return 'not a <select>: '+this.nodeName;if(this.matches(':disabled'))return 'the <select> is disabled';"
+          "const all=[...this.options],ok=all.filter(o=>!o.matches(':disabled')),o=ok.find(o=>o.value===v)||ok.find(o=>o.label.trim()===v.trim());"
+          "if(!o)return 'no enabled option has value or text '+JSON.stringify(v)+'; options (value = text): '+JSON.stringify(all.slice(0,30).map(o=>o.value+' = '+o.label));"
+          "if(!o.selected){o.selected=true;this.dispatchEvent(new Event('input',{bubbles:true,composed:true}));this.dispatchEvent(new Event('change',{bubbles:true}))}}")
+    err = _runtime_value(cdp("Runtime.callFunctionOn", objectId=cdp("DOM.resolveNode", **node)["object"]["objectId"],
+                             functionDeclaration=fn, arguments=[{"value": str(value)}], returnByValue=True), fn)
+    if err: raise RuntimeError(f"select_option: {err}")
+
+
+'''
+if src.count(anchor) == 1:
+    tmp = f"{path}.tmp{os.getpid()}"
+    open(tmp, "w", encoding="utf-8").write(src.replace(anchor, helper + anchor, 1))
     os.replace(tmp, path)
 PY
 fi

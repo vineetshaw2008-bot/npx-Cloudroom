@@ -21,6 +21,7 @@ import {
   reconcileBringToFront,
   noteSheetWindow,
   reconcileSheetPress,
+  saveImages,
   type SheetWindow,
   unsupportedGnomeHint,
   workingXauthority,
@@ -994,7 +995,7 @@ describe("thread-level approval", () => {
     platform: "darwin",
     supported: true,
     reason: null,
-    version: "0.71.1",
+    version: "0.73.1",
     installed: true,
     running: true,
     permissions: { accessibility: true, screenRecording: true },
@@ -1173,6 +1174,23 @@ describe("thread-level approval", () => {
   });
 });
 
+it("saveImages names a screenshot by its bytes, not its key", async () => {
+  // Cua 0.73 sends JPEG browser screenshots under `screenshot_png_b64`.
+  const dir = await mkdtemp(join(tmpdir(), "cua-shots-"));
+  try {
+    const jpeg = Buffer.from([0xff, 0xd8, 0xff, 0xe0]).toString("base64");
+    const png = Buffer.from([0x89, 0x50, 0x4e, 0x47]).toString("base64");
+    const out = JSON.parse(
+      await saveImages(JSON.stringify({ screenshot_png_b64: jpeg, nested: { shot_png_b64: png } }), dir),
+    );
+    expect(out.screenshot_file).toMatch(/\.jpg$/);
+    expect(out.nested.shot_file).toMatch(/\.png$/);
+    expect((await readdir(dir)).length).toBe(2);
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
 it("pruneOldVersions removes sibling driver versions and keeps the active one and staging dirs", async () => {
   const root = await mkdtemp(join(tmpdir(), "cua-prune-"));
   try {
@@ -1186,7 +1204,7 @@ it("pruneOldVersions removes sibling driver versions and keeps the active one an
   }
 });
 
-// #2745: ordinary Mac launch_app must confirm user-home prelaunch instead of falling back to the driver's private HOME.
+// #2745: ordinary Mac launch_app must confirm user-home prelaunch instead of an unconfirmed driver launch.
 it("Mac launch_app requires confirmed user-home prelaunch and preserves bypass flags", async () => {
   const root = await mkdtemp(join(tmpdir(), "cua-prelaunch-"));
   const driverDir = join(root, "cua-driver", DRIVER.version);
@@ -1252,7 +1270,7 @@ it("Mac launch_app requires confirmed user-home prelaunch and preserves bypass f
     );
   };
   try {
-    // Already-running and freshly prelaunched apps use the user's HOME, then hand off to the driver's private HOME.
+    // Already-running and freshly prelaunched apps use the user's HOME, then hand off to the driver process (private HOME).
     for (const status of ["running", "launched"]) {
       launcherReply = async () => status;
       const res = await launch({ bundle_id: "com.apple.TextEdit" });
@@ -1279,7 +1297,8 @@ it("Mac launch_app requires confirmed user-home prelaunch and preserves bypass f
       expect(JSON.parse(res.stdout).error, label).toBe("launch_failed");
       expect(driverHomes, label).toEqual([]);
     }
-    // Explicit inspector, new-instance, and extra-argument launches bypass prelaunch and keep the driver's private HOME.
+    // Explicit inspector, new-instance, and extra-argument launches bypass prelaunch. This checks the driver process's
+    // private HOME; the app's own environment (user's HOME since Cua 0.73.1) needs a real Mac to test.
     launcherReply = async () => {
       throw new Error("bypass should not call osascript");
     };
@@ -1667,6 +1686,40 @@ describe("browser control detection and setup", () => {
       isDefault: true,
       ready: true,
     });
+
+    // 8. Windows with Opera default: a fallback must be installed. A leftover Chrome profile loses to Edge, even one
+    // never opened, and an opened install beats an unopened one (#3736).
+    const chromeExe = "/pf/Google/Chrome/Application/chrome.exe";
+    const edgeExe = "/pf86/Microsoft/Edge/Application/msedge.exe";
+    for (const [profiles, exes, browserName] of [
+      [["Google/Chrome"], [edgeExe], "Microsoft Edge"],
+      [["Microsoft/Edge"], [chromeExe, edgeExe], "Microsoft Edge"],
+      [["Google/Chrome"], [], "Opera"],
+    ] as [string[], string[], string][]) {
+      const windows = await inspectBrowserControl({
+        platform: "win32",
+        home: "/lad",
+        env: {
+          PROGRAMFILES: "/pf",
+          "PROGRAMFILES(X86)": "/pf86",
+          LOCALAPPDATA: "/lad",
+        },
+        detectDefault: async () => ({
+          bundleId: "OperaStable",
+          name: "Opera",
+          executablePath: null,
+        }),
+        readdir: async (p) =>
+          profiles.some((dir) => p === `/lad/${dir}/User Data`)
+            ? []
+            : Promise.reject(err("ENOENT")),
+        readFile: async () => Promise.reject(err("ENOENT")),
+        accessReadable: async (p) =>
+          exes.includes(p) ? undefined : Promise.reject(err("ENOENT")),
+        probeCdpHttp: async () => false,
+      });
+      expect(windows.browserName).toBe(browserName);
+    }
   });
 
   it("setup --browser fails fast on unsupported browser, aborts stale cards on ready, and handles dismiss", async () => {

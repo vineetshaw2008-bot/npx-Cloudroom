@@ -1,8 +1,13 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import * as react from "react";
 import * as jsxRuntime from "react/jsx-runtime";
-import clsx from "clsx";
+import * as clsx from "@cloudroom/shared-ui/lib/clsx";
 import { cva, cx } from "@cloudroom/shared-ui/lib/cva";
+import * as radixAlertDialog from "@cloudroom/shared-ui/lib/alert-dialog-primitive";
+import * as radixTooltip from "@cloudroom/shared-ui/lib/tooltip-primitive";
+import * as sonner from "@cloudroom/shared-ui/lib/sonner";
+import * as tailwindMerge from "@cloudroom/shared-ui/lib/tailwind-merge";
+import * as vaul from "@cloudroom/shared-ui/lib/vaul";
 import { Icon } from "@cloudroom/shared-ui/icon";
 import {
   createPluginFrontendPageLifecycle,
@@ -181,10 +186,117 @@ describe("installPluginRuntime", () => {
       "tailwindMerge",
       "vaul",
     ]);
-    expect((runtime.clsx as { default: unknown }).default).toBe(clsx);
+    expect(runtime.clsx).toBe(clsx);
+    expect(Object.keys(runtime.clsx as Record<string, unknown>).sort()).toEqual(
+      ["clsx", "default"],
+    );
+    expect((runtime.clsx as { default: unknown }).default).toBe(clsx.clsx);
+    expect((runtime.clsx as { clsx: unknown }).clsx).toBe(clsx.clsx);
     expect(
       runtime.classVarianceAuthority as { cva: unknown; cx: unknown },
     ).toMatchObject({ cva, cx });
+    expect((runtime.classVarianceAuthority as { cx: unknown }).cx).toBe(
+      clsx.clsx,
+    );
+    expect(runtime.radixAlertDialog).toBe(radixAlertDialog);
+    expect(
+      Object.keys(runtime.radixAlertDialog as Record<string, unknown>).sort(),
+    ).toEqual([
+      "Action",
+      "AlertDialog",
+      "AlertDialogAction",
+      "AlertDialogCancel",
+      "AlertDialogContent",
+      "AlertDialogDescription",
+      "AlertDialogOverlay",
+      "AlertDialogPortal",
+      "AlertDialogTitle",
+      "AlertDialogTrigger",
+      "Cancel",
+      "Content",
+      "Description",
+      "Overlay",
+      "Portal",
+      "Root",
+      "Title",
+      "Trigger",
+      "createAlertDialogScope",
+    ]);
+    expect(runtime.radixTooltip).toBe(radixTooltip);
+    expect(
+      Object.keys(runtime.radixTooltip as Record<string, unknown>).sort(),
+    ).toEqual([
+      "Arrow",
+      "Content",
+      "Portal",
+      "Provider",
+      "Root",
+      "Tooltip",
+      "TooltipArrow",
+      "TooltipContent",
+      "TooltipPortal",
+      "TooltipProvider",
+      "TooltipTrigger",
+      "Trigger",
+      "createTooltipScope",
+    ]);
+    expect(runtime.vaul).toBe(vaul);
+    expect(Object.keys(runtime.vaul as Record<string, unknown>).sort()).toEqual(
+      [
+        "Content",
+        "Drawer",
+        "Handle",
+        "NestedRoot",
+        "Overlay",
+        "Portal",
+        "Root",
+      ],
+    );
+    expect(
+      Object.keys(
+        (runtime.vaul as { Drawer: Record<string, unknown> }).Drawer,
+      ).sort(),
+    ).toEqual([
+      "Close",
+      "Content",
+      "Description",
+      "Handle",
+      "NestedRoot",
+      "Overlay",
+      "Portal",
+      "Root",
+      "Title",
+      "Trigger",
+    ]);
+    const sonnerSlot = runtime.sonner as Record<string, unknown>;
+    expect(Object.keys(sonnerSlot).sort()).toEqual([
+      "Toaster",
+      "toast",
+      "useSonner",
+    ]);
+    expect(sonnerSlot.Toaster).toBe(sonner.Toaster);
+    expect(sonnerSlot.useSonner).toBe(sonner.useSonner);
+    expect(
+      Object.keys(sonnerSlot.toast as Record<string, unknown>).sort(),
+    ).toEqual(Object.keys(sonner.toast).sort());
+    expect(runtime.tailwindMerge).toBe(tailwindMerge);
+    expect(
+      Object.keys(runtime.tailwindMerge as Record<string, unknown>).sort(),
+    ).toEqual([
+      "createTailwindMerge",
+      "extendTailwindMerge",
+      "fromTheme",
+      "getDefaultConfig",
+      "mergeConfigs",
+      "twJoin",
+      "twMerge",
+      "validators",
+    ]);
+    expect(
+      (
+        runtime.tailwindMerge as { twMerge: (...args: string[]) => string }
+      ).twMerge("px-2 py-1 px-4"),
+    ).toBe("py-1 px-4");
     expect((runtime.sharedUiIcon as { Icon: unknown }).Icon).toBe(Icon);
     expect((runtime.react as { useState: unknown }).useState).toBe(
       react.useState,

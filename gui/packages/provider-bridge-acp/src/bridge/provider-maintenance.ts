@@ -1,9 +1,10 @@
 import { execFile, spawn } from "node:child_process";
+import { once } from "node:events";
 import { existsSync } from "node:fs";
-import fs from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
 import type {
   ProviderHealthResult,
@@ -18,6 +19,7 @@ import {
   clampPercent,
   compareVersions,
   downloadedInstallerCommand,
+  endGroupWithProcess,
   formatCommand,
   installationRunUnavailable,
   npmGlobalInstallCommand,
@@ -26,10 +28,16 @@ import {
   versionFrom,
 } from "@cloudroom/provider-bridge-protocol/bridge-kit";
 import {
+  readCursorAuth,
+  stopProcessGroupLeaderFirst,
+  supportsProcessGroups,
+} from "@cloudroom/process-utils";
+import {
   AGY_NO_AUTO_UPDATE,
   readAntigravityStatus,
 } from "@cloudroom/process-utils/antigravity-status";
 import { z } from "zod";
+import { killDescendants } from "./agent-connection.js";
 
 const execFileAsync = promisify(execFile);
 const USAGE_FETCH_TIMEOUT_MS = 15_000;
@@ -86,14 +94,11 @@ const cursorFileCredentialsSchema = z.object({
 async function readAccessToken(): Promise<string | null> {
   const keychain = await readKeychainAccessToken();
   if (keychain) return keychain;
-  try {
-    const parsed = cursorFileCredentialsSchema.safeParse(
-      JSON.parse(await fs.readFile(cursorAuthFilePath(), "utf8")),
-    );
-    return parsed.success ? (parsed.data.accessToken ?? null) : null;
-  } catch {
-    return null;
-  }
+  // auth.json, or the OS secret store its marker points to (#3304, #3498).
+  const parsed = cursorFileCredentialsSchema.safeParse(
+    await readCursorAuth(cursorAuthFilePath()),
+  );
+  return parsed.success ? (parsed.data.accessToken ?? null) : null;
 }
 
 function cursorStateDatabasePath(): string {
@@ -158,12 +163,20 @@ const installerUrlSchema = z
   .string()
   .regex(/^https:\/\/[A-Za-z0-9.-]+(?:\/[A-Za-z0-9._~/-]*)?$/u);
 
-const installerArgSchema = z.string().regex(/^--?[A-Za-z0-9][A-Za-z0-9-]*$/u);
+/** A flag, or a pinned 40-hex commit as the value of the flag before it (#3823). */
+const installerArgSchema = z
+  .string()
+  .regex(/^(?:--?[A-Za-z0-9][A-Za-z0-9-]*|[0-9a-f]{40})$/u);
+
+/** The script's SHA-256: other bytes never run (#3823). */
+const installerSha256Schema = z.string().regex(/^[0-9a-f]{64}$/u);
 
 const acpScriptInstallerSchema = z.object({
   scriptUrl: installerUrlSchema,
+  scriptSha256: installerSha256Schema.optional(),
   /** Windows runs this PowerShell installer instead (#1696). */
   powershellUrl: installerUrlSchema.optional(),
+  powershellSha256: installerSha256Schema.optional(),
   args: z.array(installerArgSchema).max(8).default([]),
   /** Script-level flags for the Windows PowerShell installer (#2715). */
   powershellArgs: z.array(installerArgSchema).max(8).optional(),
@@ -189,12 +202,30 @@ export function acpInstallerCommand(
     return npmGlobalInstallCommand(installer.npmPackage);
   }
   if (platform === "win32" && installer.powershellUrl !== undefined) {
-    const powershellArgs = installer.powershellArgs ?? [];
-    if (powershellArgs.length > 0) {
-      const displayCommand = [
-        `& ([scriptblock]::Create((irm ${installer.powershellUrl})))`,
-        ...powershellArgs,
-      ].join(" ");
+    // Quote commit values: PowerShell reads a bare 1e5 or 12d as a number.
+    const powershellArgs = (installer.powershellArgs ?? []).map((arg) =>
+      arg.startsWith("-") ? arg : `'${arg}'`,
+    );
+    const url = installer.powershellUrl;
+    const sha256 = installer.powershellSha256;
+    if (powershellArgs.length > 0 || sha256 !== undefined) {
+      const run = (source: string) =>
+        [`& ([scriptblock]::Create(${source}))`, ...powershellArgs].join(" ");
+      // A pinned script is downloaded into memory, hashed, and those same
+      // bytes run (#3823): no file to outlive a killed install. TLS 1.2 is
+      // off by default in older Windows PowerShell.
+      const displayCommand =
+        sha256 === undefined
+          ? run(`(irm ${url})`)
+          : [
+              "[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12;",
+              `$b = (New-Object Net.WebClient).DownloadData('${url}');`,
+              "$sha = [BitConverter]::ToString([Security.Cryptography.SHA256]::Create().ComputeHash($b)).Replace('-', '').ToLower();",
+              `if ($sha -ne '${sha256}') { throw "Refusing to run ${url}: its SHA-256 $sha is not the pinned ${sha256}" };`,
+              run(
+                "[Text.Encoding]::UTF8.GetString($b).TrimStart([char]0xFEFF)",
+              ),
+            ].join(" ");
       // Fail on download errors (a null irm result otherwise creates an empty
       // scriptblock and exits 0) and propagate $LASTEXITCODE, which scriptblock-run
       // installers like Hermes set on failure instead of calling exit (#2715).
@@ -224,6 +255,13 @@ export function acpInstallerCommand(
     'tmp=$(mktemp "${TMPDIR:-/tmp}/provider-installation.XXXXXX")',
     "trap 'rm -f \"$tmp\"' EXIT",
     `curl -fsSL ${installer.scriptUrl} -o "$tmp"`,
+    ...(installer.scriptSha256 === undefined
+      ? []
+      : [
+          // A pinned script whose bytes changed never runs (#3823).
+          'sha=$( (sha256sum "$tmp" || shasum -a 256 "$tmp") 2>/dev/null | cut -c1-64)',
+          `{ [ "$sha" = ${installer.scriptSha256} ] || { echo "Refusing to run ${installer.scriptUrl}: its SHA-256 $sha is not the pinned ${installer.scriptSha256}" >&2; exit 1; }; }`,
+        ]),
     ['bash "$tmp"', ...installer.args, "</dev/null"].join(" "),
   ].join(" && ");
   return { command: "sh", args: ["-c", script], displayCommand: script };
@@ -887,6 +925,14 @@ async function probeAntigravityTier(
           if (done) return;
           done = true;
           clearTimeout(timer);
+          // agy leaves the user's MCP servers it started running when it exits (#3564).
+          if (
+            process.platform !== "win32" &&
+            child.exitCode === null &&
+            child.signalCode === null &&
+            child.pid
+          )
+            killDescendants(child.pid);
           child.kill();
           resolve(value);
         };
@@ -937,6 +983,51 @@ async function probeAntigravityTier(
   return tier;
 }
 
+/** `agy models` as execFile runs it, but on Unix in a process group of its own, ended once agy is done: even this
+ *  starts the user's MCP servers and leaves them running (#3564). execFile can't start a group. */
+async function runAgyModels(command: string): Promise<void> {
+  const child = spawn(command, ["models"], {
+    detached: supportsProcessGroups(),
+    env: { ...process.env, ...AGY_NO_AUTO_UPDATE },
+    timeout: USAGE_FETCH_TIMEOUT_MS,
+    windowsHide: true,
+  });
+  const untrack =
+    supportsProcessGroups() && child.pid ? endGroupWithProcess(child) : null;
+  let stdout = "";
+  let stderr = "";
+  child.stdout.setEncoding("utf8").on("data", (chunk: string) => {
+    stdout += chunk;
+  });
+  child.stderr.setEncoding("utf8").on("data", (chunk: string) => {
+    stderr += chunk;
+  });
+  // Wait for agy's exit, not its pipes' close: an MCP server agy started may hold agy's stderr until its group ends.
+  const closed = once(child, "close").catch(() => undefined);
+  let stopped: Promise<unknown> | undefined;
+  const stopGroup = () =>
+    (stopped ??= untrack
+      ? stopProcessGroupLeaderFirst({
+          child,
+          timeoutMs: 2_000,
+          killGraceMs: 0,
+        }).finally(untrack)
+      : Promise.resolve());
+  try {
+    const [code] = await once(child, "exit");
+    // The rest of agy's output, read once the group is gone and its pipes close.
+    await Promise.race([closed, stopGroup().then(() => delay(500))]);
+    if (code !== 0) {
+      throw Object.assign(
+        new Error(`Command failed: ${command} models\n${stderr}`),
+        { stdout, stderr },
+      );
+    }
+  } finally {
+    void stopGroup();
+  }
+}
+
 /** agy keeps its sign-in in the OS keyring, so ask agy itself: signed out, `agy models` says "Please sign in" and
  *  exits 1. It asks Google for the list, so a signed-in answer is kept a minute. Signed out answers at once, so it
  *  is asked again: a sign-in that just ended shows (#2784). Any other failure is not a signed-out CLI. */
@@ -961,11 +1052,7 @@ async function readAntigravityAccount(
     ) {
       return { email: antigravityAccount.email };
     }
-    const signedIn = await execFileAsync(command, ["models"], {
-      timeout: USAGE_FETCH_TIMEOUT_MS,
-      env: { ...process.env, ...AGY_NO_AUTO_UPDATE },
-      windowsHide: true,
-    }).then(
+    const signedIn = await runAgyModels(command).then(
       () => true,
       (error: { stdout?: string; stderr?: string }) => {
         if (/please sign in/iu.test(`${error.stdout ?? ""}${error.stderr ?? ""}`))

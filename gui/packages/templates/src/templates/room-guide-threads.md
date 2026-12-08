@@ -73,6 +73,7 @@ Spawning:
   the same workspace sandbox with provider-native automatic review. full is the
   explicit sandbox and approval bypass. Plan mode is separate from permissions.
   Subagents inherit the parent's permission mode by default, and the parent's mode is a hard ceiling: a child's requested mode can lower it but never exceed it, so a sandboxed parent cannot spawn a full-access child.
+  A machine's permission limit caps it too. A Local spawn warns when either lowers --permission-mode; its --json and thread show --json carry execution (model, reasoningLevel, permissionMode, serviceTier). A scheduled or held spawn (status pending) has no execution yet.
   Parenting is opt-in. Inside a thread, pass --parent-self to parent the new thread to the current thread.
   Hidden threads are for plugin/background workers. They remain addressable by
   ID while staying out of sidebar organization and unread/pending favicon
@@ -167,7 +168,7 @@ Listing:
     --pinned                               Show only pinned threads
     --sort <updated|created>               Newest first by last update (default) or creation
     --limit <count>                        Maximum threads to print
-    --all                                  Print every thread in the table, not just 50
+    --all                                  Print every thread, not just 50 (1000 for --json)
     --fields <keys>                        Print only these comma-separated JSON keys, one thread per line
     --environment <id>                     Filter by environment
     --parent-thread <id>                   Filter by parent thread
@@ -185,10 +186,11 @@ Listing:
   shows the project name; the personal project shows "-".
   An archived thread is never open, whatever its status says.
 
-  The table shows the first 50 threads and says when more exist. Filter
-  first, then read the table. --json prints every match as full records,
-  about 1.5 KB per thread: pipe it to a script, don't read it. To read JSON,
-  pick keys: `room-cli thread list --status active --fields id,title,status`.
+  The table shows the first 50 threads and --json shows the first 1000; both
+  say when more exist (pass --limit or --all to change). Filter first, then
+  read the table. --json prints full records, about 1.5 KB per thread: pipe it
+  to a script, don't read it. To read JSON, pick keys:
+  `room-cli thread list --status active --fields id,title,status`.
 
   room-cli thread search <query> [--limit <1-50>]
                                              Search threads and messages
@@ -222,6 +224,8 @@ Inspecting:
   room-cli thread context [id]                   Show recorded context usage and available breakdown (--self, --json)
   room-cli thread show [id]                      Show thread details and pull request status
     --self                                 Target current thread
+    --request-id <id> --project <id>       Instead of a thread: what a spawn with this request ID made
+                                           (created, creating, deleted, or none), without spawning
     --work-status                          Include git working-tree status
     --git-diff                             Include git diff
     --no-pr                                Skip the GitHub pull request lookup
@@ -305,9 +309,7 @@ Messaging:
   Tell queues Cloud messages automatically. For Local threads it steers into the active
   turn. Use --mode queue for non-urgent follow-ups that can wait until the agent
   is free; --mode auto steers a live turn and starts a new one on an idle
-  thread. Input sent while a turn is starting stays in the queue with
-  `waitingOn: turn-starting`; `turn/started` wakes it and steers it into that
-  turn. A target that is awaiting user interaction (an open question or
+  thread. A target that is awaiting user interaction (an open question or
   approval) cannot take a prompt; tell then adds the message to the thread's
   queue and dispatches it once the interaction settles. That outcome is not a
   failure, so do not resend. If a Stop cancels the interaction, the message
@@ -461,6 +463,7 @@ Lifecycle:
     --turn <requestId>                     Retry this turn request id specifically; fails when it is not the thread's failed turn
     --send-at <when>                       Dispatch at an ISO 8601 timestamp or a duration from now (30s, 10m, 2h, 7d)
     --reason <text>                        Why it is being retried, shown on the queued row
+    --fresh-session                        Run it in a new session that keeps the transcript but drops earlier tool output
 
   Retry re-submits the failed turn by reference: no duplicated user message in
   the timeline, and an attempt number that increments (2 is the first retry).
@@ -473,6 +476,11 @@ Lifecycle:
   (until the server restarts), as does retrying a thread that has not
   failed or a turn that already has a retry queued. Without --send-at the retry
   is attempted now, and may still queue behind a busy thread or a plugin.
+  --fresh-session recovers a Local Codex thread whose latest failure is a lost
+  session (`no rollout found for thread id`), like the app's "Start fresh with
+  the history": the new session gets the transcript, not earlier tool output.
+  The server refuses it for any other thread or failure. It runs now, so it
+  can't be combined with --send-at; its reason defaults to "Start fresh".
   Local threads only. On a Cloud thread, retry a rejected start with
   `room-cli cloud retry-start <id>`; otherwise check `thread show` and
   `thread output` first, and send a follow-up only if work is really unfinished.

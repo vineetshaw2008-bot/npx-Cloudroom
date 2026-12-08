@@ -87,6 +87,7 @@ import {
   cloudHarness,
   cloudOpenCodeCatalog,
   cloudReasoningLevels,
+  resolveCloudFollowUpReasoningOptions,
   cloudServiceTierSupported,
   cloudUltraFastSupported,
   partitionCloudOpenCodeModelOptions,
@@ -97,7 +98,6 @@ import {
 } from "@/hooks/queries/cloudroom-queries";
 import { resolveModelReasoningLevel } from "@/hooks/thread-creation-options/model-catalog-selection";
 import { plainError } from "@/lib/fix-prompts";
-import { reasoningLevelLabel } from "@/lib/reasoning-labels";
 import { useThreadReadTracking } from "@/hooks/useThreadReadTracking";
 import { useComposerTextEffects } from "@/lib/composer-text-effects";
 import { isDefiniteRejection, showMutationErrorToast } from "@/lib/mutation-errors";
@@ -351,9 +351,16 @@ function EmbeddedThreadChatWithComposer({
     .filter((entry) => typeof entry.variables?.model === "string")
     .at(-1);
   const pendingSwitch = pendingSwitchEntry?.variables;
+  const isCloudSessionModelSwitchPending =
+    isCloud &&
+    Boolean(cloudState.data?.sessionId) &&
+    pendingSwitch?.model !== undefined &&
+    pendingSwitch.model !== cloudState.data?.model &&
+    !cloudHarness(cloudConnection.data, threadProviderId)?.idle_set_model;
   const isHarnessSwitchPending =
-    pendingSwitch?.providerId !== undefined &&
-    pendingSwitch.providerId !== threadProviderId;
+    (pendingSwitch?.providerId !== undefined &&
+      pendingSwitch.providerId !== threadProviderId) ||
+    isCloudSessionModelSwitchPending;
   const pendingCloudReasoning = setCloudReasoning.isPending
     ? setCloudReasoning.variables
     : undefined;
@@ -432,28 +439,18 @@ function EmbeddedThreadChatWithComposer({
     () => providerOptions.filter((option) => cloudCanRunHarness(option.value)),
     [providerOptions],
   );
-  const cloudFollowUpReasoningOptions = useMemo(() => {
-    // Before its first message a side chat has no session, so any effort its agent offers can still be picked.
-    const fixed =
-      Boolean(cloudSessionId) &&
-      activeCloudProviderId.startsWith("acp-") &&
-      !cloudHarness(cloudConnection.data, activeCloudProviderId)?.prompt_reasoning;
-    const levels = fixed
-      ? [cloudReasoning]
-      : cloudReasoningLevels(cloudConnection.data, activeCloudProviderId, cloudModel);
-    return [...new Set([cloudReasoning, ...levels])]
-      .flatMap((level) => {
-        const parsed = reasoningLevelSchema.safeParse(level);
-        return parsed.success
-          ? [{ value: parsed.data, label: reasoningLevelLabel(parsed.data, undefined) }]
-          : [];
-      })
-      .sort(
-        (a, b) =>
-          reasoningLevelSchema.options.indexOf(a.value) -
-          reasoningLevelSchema.options.indexOf(b.value),
-      );
-  }, [activeCloudProviderId, cloudConnection.data, cloudModel, cloudReasoning, cloudSessionId]);
+  const cloudFollowUpReasoningOptions = useMemo(
+    () =>
+      resolveCloudFollowUpReasoningOptions({
+        status: cloudConnection.data,
+        harness: activeCloudProviderId,
+        model: cloudModel,
+        current: cloudReasoning,
+        sessionStarted: Boolean(cloudSessionId),
+        localOptions: activeModel?.model === cloudModel ? reasoningOptions : [],
+      }),
+    [activeCloudProviderId, activeModel?.model, cloudConnection.data, cloudModel, cloudReasoning, cloudSessionId, reasoningOptions],
+  );
   const cloudFastSupported =
     isCloud && cloudServiceTierSupported(cloudConnection.data, activeCloudProviderId);
   const ultraFast =
@@ -1191,6 +1188,7 @@ function EmbeddedThreadChatWithComposer({
     () => ({
       providerRouting: executionOptionsRouting,
       disabled: isHarnessSwitchPending,
+      switching: isHarnessSwitchPending,
       onSelectModel: handleSelectModel,
       selectModel: ({
         providerId: shortcutProviderId,

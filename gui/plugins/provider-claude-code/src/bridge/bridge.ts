@@ -21,6 +21,7 @@ import {
   createBridgeLineHandler,
   createPendingToolCallTracker,
   decodeBridgeJsonRpcResponse,
+  experimental_compareVersions as compareVersions,
   runBridgeRequest,
   shouldAutoDenyInteractiveRequest,
   withoutBridgeRuntimeEnv,
@@ -84,6 +85,7 @@ import {
 } from "./provider-maintenance.js";
 import {
   buildChromeExtraArgs,
+  buildDisallowedTools,
   buildReadonlyDenialMessage,
   buildMutableFlagSettings,
   buildPermissionSessionOptions,
@@ -91,6 +93,7 @@ import {
   claudeTempDir,
   buildSessionOptions,
   buildWorkspaceWriteDenialMessage,
+  CLAUDE_SUBAGENT_TOOLS,
   toSdkEffort,
   type BuildSessionOptionsArgs,
   type PermissionEscalationWorkContext,
@@ -143,7 +146,7 @@ const promptInputItemSchema = z.discriminatedUnion("type", [
   }),
 ]);
 
-const CLAUDE_PROVIDER_SUBAGENT_TOOL_NAMES = new Set(["Agent", "Task"]);
+const CLAUDE_PROVIDER_SUBAGENT_TOOL_NAMES = new Set(CLAUDE_SUBAGENT_TOOLS);
 const CLAUDE_WORKFLOW_TOOL_NAME = "Workflow";
 
 interface BridgeEventNotification {
@@ -198,6 +201,8 @@ interface ThreadSession {
   sessionSerial: number;
   /** Set when Claude's init reports a non-bypass mode even though we asked for bypassPermissions (e.g. disableBypassPermissionsMode). */
   bypassDisabledByClaude?: boolean;
+  /** From Claude's init: this Claude Code reads no other input, hook answers included, while a context-usage request runs (#3718). */
+  contextUsageBlocksInput?: boolean;
   closing: boolean;
   /** Why Cloudroom is ending this session: its remaining tool calls are denied with it. */
   closeReason?: string;
@@ -428,6 +433,34 @@ function applyChromeSetting(
   if (attachment.residentSession) {
     attachment.residentSession.restartBeforeNextTurn = {
       reason: CLAUDE_CHROME_SETTING_RESTART_REASON,
+      showRuntimeNote: false,
+    };
+  }
+}
+
+// Claude fixes its tool list when it starts, so turning native subagents on or
+// off rebuilds the session before the next turn (#3499).
+function applySubagentSetting(
+  attachment: ThreadAttachment,
+  enabled: boolean | undefined,
+): void {
+  const sessionOptions = attachment.sessionConstructionConfig.sessionOptions;
+  if (
+    enabled === undefined ||
+    sessionOptions.providerSubagentsEnabled === enabled
+  ) {
+    return;
+  }
+  sessionOptions.providerSubagentsEnabled = enabled;
+  attachment.sessionOptions.disallowedTools =
+    buildDisallowedTools(sessionOptions);
+  attachment.sessionOptions.env = buildSessionEnv(
+    readConfigEnvOverrides(attachment.sessionConstructionConfig.config),
+    enabled,
+  );
+  if (attachment.residentSession) {
+    attachment.residentSession.restartBeforeNextTurn ??= {
+      reason: "Claude Code subagent setting changed",
       showRuntimeNote: false,
     };
   }
@@ -974,11 +1007,14 @@ function emitCanonicalTurnInputAccepted(
   threadSession: ThreadSession,
   acceptance: CanonicalTurnAcceptance,
   threadId: string,
+  openTurn: boolean,
 ): void {
   threadSession.contextUsageCollector.invalidate();
   sendThreadDeltas(
     threadId,
-    threadSession.translator.acceptInput(threadId, acceptance.clientRequestId),
+    threadSession.translator.acceptInput(threadId, acceptance.clientRequestId, {
+      openTurn,
+    }),
   );
 }
 
@@ -1017,6 +1053,7 @@ function toSessionConstructionConfig(
       permissionMode: params.permissionMode,
       permissionScope: params.permissionScope,
       plugins: params.plugins,
+      providerSubagentsEnabled: params.providerSubagentsEnabled ?? true,
     },
   };
 }
@@ -1319,7 +1356,7 @@ function buildSessionTrackingHooks(
             hookEventName: "PreToolUse",
             permissionDecision: "deny",
             permissionDecisionReason:
-              "Cloudroom has disabled Claude Code native subagents; use room-cli thread spawn instead.",
+              'Cloudroom has disabled Claude Code native subagents; use room-cli thread spawn instead. The user can allow them by turning off "Disable provider subagents" (subagentsDisabled) in the Claude Code provider settings.',
           },
         };
       }
@@ -1560,6 +1597,17 @@ function getAuthenticationFailureRestartReason(
   }
 }
 
+/** Claude Code 2.1.304 answers context-usage requests beside its other input; older ones block it. Unknown: false. */
+function contextUsageBlocksInput(version: unknown): boolean {
+  try {
+    return (
+      typeof version === "string" && compareVersions(version, "2.1.304") < 0
+    );
+  } catch {
+    return false;
+  }
+}
+
 function getCurrentThreadSession(
   args: CurrentThreadSessionArgs,
 ): ThreadSession | undefined {
@@ -1622,6 +1670,11 @@ function createOnSdkMessage(
     ) {
       threadSession.bypassDisabledByClaude = true;
     }
+    if (message.type === "system" && message.subtype === "init") {
+      threadSession.contextUsageBlocksInput = contextUsageBlocksInput(
+        message.claude_code_version,
+      );
+    }
     const providerThreadId = message.session_id?.trim() ?? "";
     if (
       providerThreadId.length > 0 &&
@@ -1643,6 +1696,18 @@ function createOnSdkMessage(
       threadId: args.threadIdRef.current,
       message,
     });
+    // A running tool's progress shows nothing, but an empty batch keeps the
+    // runtime's silence watchdog quiet. A subagent's API retry is no progress (#3600).
+    if (
+      message.type === "tool_progress" &&
+      message.subagent_retry === undefined
+    ) {
+      send({
+        jsonrpc: "2.0",
+        method: THREAD_DELTA_NOTIFICATION_METHOD,
+        params: { threadId: args.threadIdRef.current, deltas: [] },
+      });
+    }
     if (
       message.type === "result" ||
       (message.type === "system" && message.subtype === "compact_boundary")
@@ -1657,7 +1722,11 @@ function createOnSdkMessage(
           },
         ]);
       }
-      if (providerThreadId) {
+      // A queued steer starts the next turn right after a result, and compaction runs mid-turn.
+      // Claude Code before 2.1.304 reads none of that turn's hook answers until this request's
+      // token counts return: on a hanging API, every tool call failed as "host client may be
+      // unreachable" (#3718).
+      if (providerThreadId && !threadSession.contextUsageBlocksInput) {
         void threadSession.contextUsageCollector.capture({
           read: () => threadSession.session.getContextUsage(),
           providerSessionId: providerThreadId,
@@ -1888,7 +1957,8 @@ function applyTurnEnvironment(
   };
   attachment.sessionOptions.env = buildSessionEnv(
     envOverrides,
-    attachment.liveSettings.providerSubagentsEnabled,
+    attachment.sessionConstructionConfig.sessionOptions
+      .providerSubagentsEnabled !== false,
   );
   if (attachment.residentSession) {
     attachment.residentSession.restartBeforeNextTurn = {
@@ -2746,6 +2816,7 @@ async function runTurnInput(
       applyTurnEnvironment(attachment, params.config);
     }
     applyChromeSetting(attachment, params.chromeEnabled);
+    applySubagentSetting(attachment, params.providerSubagentsEnabled);
     if (intent === "new-turn") {
       applyPermissionSetting(attachment, params);
       applyTrustdSetting(attachment);
@@ -2852,7 +2923,12 @@ async function runTurnInput(
         );
       });
     }
-    emitCanonicalTurnInputAccepted(threadSession, acceptance, params.threadId);
+    emitCanonicalTurnInputAccepted(
+      threadSession,
+      acceptance,
+      params.threadId,
+      intent === "new-turn",
+    );
     threadSession.attachment.permissionEscalation = params.permissionEscalation;
     sendResult(id, { threadId: params.threadId });
   } catch (error) {

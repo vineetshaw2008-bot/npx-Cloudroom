@@ -261,8 +261,6 @@ export function describeQueueWait(row: {
       return "waiting for the current turn to finish";
     case "stopping":
       return "sending once the thread finishes stopping";
-    case "turn-starting":
-      return "waiting for the current turn to start";
     case "provisioning":
       return "waiting for the workspace";
     case "host-offline":
@@ -515,6 +513,10 @@ export function registerActionsCommands(
   parent
     .command("archive [ids...]")
     .description("Archive a thread, or several at once")
+    .addHelpText(
+      "after",
+      "\nArchiving the last Local thread on a Cloudroom-managed worktree commits its unfinished work to its branch, then removes the folder; unarchive rebuilds it. Dependencies and caches (node_modules, .venv, tagged caches) are dropped. A worktree with over 200 MB of its own other ignored files is kept instead.",
+    )
     .option("--self", "Target the current thread (from ROOM_THREAD_ID)")
     .option("--json", "Print machine-readable JSON output")
     .action(
@@ -884,12 +886,17 @@ export function registerActionsCommands(
       "--reason <text>",
       "Why it is being retried, shown on the queued row",
     )
+    .option(
+      "--fresh-session",
+      "Run it in a new session that keeps the transcript but drops earlier tool output; only for a Local Codex thread whose latest failure is a lost session (no rollout found)",
+    )
     .option("--json", "Print machine-readable JSON output")
     .action(
       action(
         async (
           id: string | undefined,
           opts: {
+            freshSession?: boolean;
             json?: boolean;
             reason?: string;
             self?: boolean;
@@ -897,14 +904,23 @@ export function registerActionsCommands(
             turn?: string;
           },
         ) => {
+          // The server replaces the session as soon as it accepts the retry, so a later --send-at would leave it replaced early.
+          if (opts.freshSession && opts.sendAt !== undefined) {
+            throw new Error(
+              "--fresh-session can't be combined with --send-at: it replaces the lost session right away. Run it when you want the retry.",
+            );
+          }
           const threadId = requireThreadIdOrSelf(id, opts);
+          const reason =
+            opts.reason ?? (opts.freshSession ? "Start fresh" : undefined);
           const res = await createCliRoomSdk(getUrl()).threads.retry({
             threadId,
             ...(opts.turn !== undefined ? { turnRequestId: opts.turn } : {}),
             ...(opts.sendAt !== undefined
               ? { sendAt: parseSendAt(opts.sendAt) }
               : {}),
-            ...(opts.reason !== undefined ? { reason: opts.reason } : {}),
+            ...(reason !== undefined ? { reason } : {}),
+            ...(opts.freshSession ? { freshSession: true as const } : {}),
           });
           if (outputJson(opts, { threadId, ...res })) return;
           console.log(formatRetrySummary(threadId, res));

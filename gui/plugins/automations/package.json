@@ -9,7 +9,8 @@
     "./overview-view": "./overview-view.tsx",
     "./cloud-view": "./cloud-view.tsx",
     "./loop-dialog": "./loop-dialog.tsx",
-    "./rpc-types": "./src/rpc-types.ts"
+    "./rpc-types": "./src/rpc-types.ts",
+    "./templates": "./templates.ts"
   },
   "engines": {
     "room": ">=0.0",
@@ -56,9 +57,7 @@
     "jsdom": "^29.0.1",
     "react": "^19.0.0",
     "react-dom": "^19.0.0",
-    "sonner": "^1.7.4",
     "typescript": "npm:@typescript/typescript6@^6.0.2",
-    "vaul": "^1.1.2",
     "vitest": "^4.1.1"
   }
 }

@@ -40,6 +40,7 @@ import {
   cloudGitEnvironmentId,
   defaultAppSettings,
   isBackgroundCommandTaskType,
+  isMentionableHiddenThread,
   isStopHeldReport,
   parkedEnvironmentMessage,
   resolveEnvironmentMergeBaseBranch,
@@ -56,7 +57,12 @@ import type {
 import type { WorkspaceOpenTarget } from "@cloudroom/host-daemon-contract";
 import { appToast } from "@/components/ui/app-toast";
 import { copyToClipboardWithToast } from "@/lib/clipboard";
-import { useThreadOpenTiming, watchPanelOpen } from "@/lib/perf";
+import {
+  setPerfUiState,
+  useSlowRenderSpan,
+  useThreadOpenTiming,
+  watchPanelOpen,
+} from "@/lib/perf";
 import type {
   ThreadSecondaryPanel as ThreadSecondaryPanelTab,
 } from "@/components/right-panel/store/tab-model";
@@ -556,6 +562,7 @@ function RoutedThreadDetailView() {
 }
 
 export function ThreadDetailView(props: ThreadDetailViewProps) {
+  useSlowRenderSpan("thread_detail");
   if (props.surface === "pane") {
     return <ThreadDetailViewInternal {...props} />;
   }
@@ -573,6 +580,16 @@ function ThreadDetailViewInternal(props: ThreadRoutePathArgs) {
     paneId,
   } = usePaneContext();
   const isPaneVisible = !isHidden;
+  const [postPaintSettled, setPostPaintSettled] = useState(false);
+  useEffect(() => {
+    if (!isPaneVisible || postPaintSettled) return;
+    if (typeof window.requestAnimationFrame !== "function") {
+      setPostPaintSettled(true);
+      return;
+    }
+    const frame = window.requestAnimationFrame(() => setPostPaintSettled(true));
+    return () => window.cancelAnimationFrame(frame);
+  }, [isPaneVisible, postPaintSettled]);
   const navigate = useNavigate();
   const setSplitLayout = useSetAtom(splitLayoutAtom);
   useFixedPanelTabsStorageMaintenance();
@@ -648,6 +665,8 @@ function ThreadDetailViewInternal(props: ThreadRoutePathArgs) {
   const isSecondaryPanelOpen = renderSecondaryPanelAsDrawer
     ? secondaryPanelDrawerVisibility.isDrawerVisible
     : isPersistedSecondaryPanelOpen;
+  const shouldRunDeferredPaneQueries =
+    isPaneVisible && (postPaintSettled || isSecondaryPanelOpen);
   const touchFixedPanelTabsState = useTouchFixedPanelTabsState(
     threadId,
     threadId,
@@ -1971,7 +1990,9 @@ function ThreadDetailViewInternal(props: ThreadRoutePathArgs) {
     isCloudGit ? selectedMergeBaseBranch : requestedMergeBaseBranch,
     {
       enabled:
-        canUseGitUi && (environment !== undefined || isCloudGit) && isPaneVisible,
+        canUseGitUi &&
+        (environment !== undefined || isCloudGit) &&
+        shouldRunDeferredPaneQueries,
       refetchInterval:
         isPaneVisible && isCloudGit && cloudAwake && cloudTurnRunning
           ? 10_000
@@ -1991,7 +2012,8 @@ function ThreadDetailViewInternal(props: ThreadRoutePathArgs) {
       ? workStatusResponse.failure
       : undefined;
   const pullRequestQuery = useEnvironmentPullRequest(thread?.environmentId, {
-    enabled: canUseGitUi && environment !== undefined && isPaneVisible,
+    enabled:
+      canUseGitUi && environment !== undefined && shouldRunDeferredPaneQueries,
   });
   const queryClient = useQueryClient();
   const activeGitEnvironmentId =
@@ -2246,6 +2268,13 @@ function ThreadDetailViewInternal(props: ThreadRoutePathArgs) {
     thread !== undefined && !isThreadTimelinePending,
     isPaneVisible,
   );
+  const perfPanelKind = isSecondaryPanelOpen
+    ? (openFixedSecondaryTab?.kind ?? "open")
+    : "none";
+  useEffect(() => {
+    if (!isPaneVisible) return;
+    setPerfUiState({ panel: perfPanelKind });
+  }, [isPaneVisible, perfPanelKind]);
   useThreadReadTracking({
     active: isPaneVisible,
     markThreadRead,
@@ -2968,6 +2997,11 @@ function ThreadDetailViewInternal(props: ThreadRoutePathArgs) {
       activeBackgroundCommands={activeBackgroundCommands}
       childPendingInteractions={childPendingInteractions}
       pullRequest={pullRequest}
+      promptSuggestionTurnKey={
+        timelineLoading && timelineRows.length === 0
+          ? null
+          : (timelineRows.at(-1)?.sourceSeqEnd ?? 0)
+      }
       thread={thread}
     />
   );
@@ -3034,6 +3068,11 @@ function ThreadDetailViewInternal(props: ThreadRoutePathArgs) {
             activePath={tab.path}
             copyPath={copyPath}
             environmentId={tab.environmentId}
+            hostFallbackPath={
+              !isCloudThread && tab.environmentId === thread.environmentId
+                ? copyPath
+                : null
+            }
             isPanelOpen={isSecondaryPanelOpen}
             lineRange={tab.lineRange}
             markdownLinkRouting={buildMarkdownPreviewLinkRouting({
@@ -3408,8 +3447,14 @@ function ThreadDetailViewInternal(props: ThreadRoutePathArgs) {
         <PluginThreadPanelNavigationProvider
           openThreadPanel={handleOpenTimelinePluginPanel}
         >
-          {/* Marks the thread so a plugin can style its own thread (the Director's messages). */}
-          <div className="contents" data-thread-view={thread.id}>
+          {/* Marks the thread so a plugin can style its own thread (the Director's messages, active or archived). */}
+          <div
+            className="contents"
+            data-thread-view={thread.id}
+            data-director-thread={
+              isMentionableHiddenThread(thread) ? "true" : undefined
+            }
+          >
             {threadDetailContent}
           </div>
         </PluginThreadPanelNavigationProvider>

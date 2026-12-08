@@ -1,6 +1,10 @@
 import { useEffect, useState, type ReactNode } from "react";
 import { useRoomNavigate, useRpc } from "@cloudroom/plugin-sdk/app";
 import { Icon } from "@cloudroom/shared-ui/icon";
+import {
+  ScanPlanConfirmDialog,
+  type CheapScanPlan,
+} from "@cloudroom/shared-ui/scan-plan-confirm-dialog";
 import { showLoopError } from "./cloud-view";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
 import type { automationRpcContract } from "./src/rpc.js";
@@ -82,21 +86,28 @@ export function ScansView() {
   const [agents, setAgents] = useState<Agent[] | null>(null);
   const [plan, setPlan] = useState<string | null | undefined>(undefined);
   const [starting, setStarting] = useState<ScanKind | null>(null);
+  const [cheapPlan, setCheapPlan] = useState<CheapScanPlan | null>(null);
+  const [confirming, setConfirming] = useState<ScanKind | null>(null);
   // `used`: a Free plan's first scan of each kind is free (David, 2026-11-19).
   // `running`: its card opens that scan instead of starting a second one. People started scans again and again,
   // because nothing showed that one was already running (David, 2026-11-26).
   const [state, setState] = useState<ScanState | null>(null);
+  // Off macOS the Cyber scan checks repos only (collect.py), so its card must not promise this computer (#3758).
+  const [computer, setComputer] = useState(true);
   const anyRunning = Boolean(state?.workflow.running || state?.cyber.running);
   useEffect(() => {
     let cancelled = false;
     const load = () =>
       rpc.call("scans_state", null).then(
-        ({ workflow, cyber }) =>
-          !cancelled &&
+        ({ workflow, cyber, cheapPlan: detected, computerChecks }) => {
+          if (cancelled) return;
           setState({
             workflow: { used: workflow.used, running: workflow.running ? workflow.thread : null },
             cyber: { used: cyber.used, running: cyber.running ? cyber.thread : null },
-          }),
+          });
+          setCheapPlan(detected ?? null);
+          setComputer(computerChecks !== false);
+        },
         // Unknown counts as unused and not running: the server still refuses a second free scan.
         () => !cancelled && setState((old) => old ?? { workflow: { used: false, running: null }, cyber: { used: false, running: null } }),
       );
@@ -125,10 +136,14 @@ export function ScansView() {
   }, [rpc]);
   const free = plan === "free";
   const upgrade = (kind: ScanKind) => free && state !== null && state[kind].used;
-  const start = (kind: ScanKind) => {
+  const start = (kind: ScanKind, confirmed = false) => {
     if (upgrade(kind)) {
       rpc.call("scans_upgrade_clicked", null).catch(() => {});
-      return navigate.openUrl("https://www.cloudroom.dev/billing");
+      return navigate.openUrl("https://www.cloudroom.dev/billing?from=scans");
+    }
+    if (!confirmed && cheapPlan) {
+      setConfirming(kind);
+      return;
     }
     setStarting(kind);
     rpc.call("scans_start", { kind }).then(
@@ -137,7 +152,7 @@ export function ScansView() {
         setStarting(null);
         showLoopError(
           error instanceof Error ? error.message : "The scan could not start.",
-          () => navigate.openUrl("https://www.cloudroom.dev/billing"),
+          () => navigate.openUrl("https://www.cloudroom.dev/billing?from=scans"),
         );
       },
     );
@@ -179,13 +194,30 @@ export function ScansView() {
         <ScanDoor
           {...cyber}
           title={cyber.running ? <>Finding what's<br />exposed…</> : <>Find what's<br />exposed.</>}
-          body={cyber.running ? runningBody : "Checks this computer and your repos for known CVEs and leaked keys. Gives you 2 loops."}
+          body={
+            cyber.running
+              ? runningBody
+              : computer
+                ? "Checks this computer and your repos for known CVEs and leaked keys. Gives you 2 loops."
+                : "Checks only your repos for known CVEs and leaked keys. Computer checks are Mac only. Gives you 2 loops."
+          }
           note={cyberNote(free)}
         />
       </div>
       <p className="mt-3 text-center text-xs text-muted-foreground/70">
         {free && state !== null && !(state.workflow.used && state.cyber.used) ? "Your first scan of each kind is free." : "Read only. Each scan ends with loops made for you."}
       </p>
+      <ScanPlanConfirmDialog
+        open={confirming !== null}
+        kind={confirming ?? "workflow"}
+        plan={cheapPlan}
+        onOpenChange={(open) => {
+          if (!open) setConfirming(null);
+        }}
+        onConfirm={() => {
+          if (confirming) start(confirming, true);
+        }}
+      />
     </div>
   );
 }

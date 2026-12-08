@@ -1,13 +1,13 @@
 import { createHash } from "node:crypto";
 import { commandGuardBlockReason } from "@cloudroom/plugin-sdk/internal/command-guard";
-import { cloudroomCommands, cloudroomThreads, deleteThreadEventSuffixInTransaction, events, listOpenBackgroundTaskItemRowsForThread, threads, threadConversationOutlines, threadSearchSegments, getThread, type DbConnection, type DbQueryConnection, type DbTransaction, type AppendStoredThreadEventArgs } from "@cloudroom/db";
+import { cloudroomCommands, cloudroomThreads, deleteThreadEventSuffixInTransaction, events, listOpenBackgroundTaskItemRowsForThread, refreshThreadEventCacheInTransaction, threads, threadConversationOutlines, threadSearchSegments, getThread, type DbConnection, type DbQueryConnection, type DbTransaction, type AppendStoredThreadEventArgs } from "@cloudroom/db";
 import { and, desc, eq, gt } from "drizzle-orm";
 import { appendThreadEventsInTransaction, appendThreadProvisioningEventInTransaction } from "../threads/thread-events.js";
 import { markCustomInstructionsLost } from "../threads/custom-instructions.js";
 import { noteCloudReceiptError } from "../system/auth-failure-telemetry.js";
 import { CORE_PLAN_LIMIT, LIMIT_RESUME } from "../system/plan-limit-telemetry.js";
 import { cloudTurnsElsewhere, emitPluginTurnFailed } from "../plugins/plugin-thread-events.js";
-import { LEGACY_CODEX_GOAL_EXTENSION_KIND, CLOUD_AGENT_GONE_STATES, THREAD_ACCOUNT_SWITCH_OPERATION, cloudBackgroundCommandEnd, cloudBackgroundCommandEvent, cloudDeltaEvent, cloudItemEvent, codexItemEvent, isStreamDeltaEvent, joinStreamDeltas, reasoningLevelSchema, serviceTierSchema, threadEventSchema, threadScope, turnScope, encodeClientTurnRequestIdNumber, type ProvisioningTranscriptEntry, type SystemThreadProvisioningStatus, type ThreadEvent, type ThreadEventTurnStatus, type CloudBackgroundCommand } from "@cloudroom/domain";
+import { LEGACY_CODEX_GOAL_EXTENSION_KIND, CLOUD_AGENT_GONE_STATES, THREAD_ACCOUNT_SWITCH_OPERATION, THREAD_CONTEXT_CLEAR_OPERATION, cloudBackgroundCommandEnd, cloudBackgroundCommandEvent, cloudDeltaEvent, cloudItemEvent, codexItemEvent, isStreamDeltaEvent, joinStreamDeltas, reasoningLevelSchema, serviceTierSchema, threadEventSchema, threadScope, turnScope, encodeClientTurnRequestIdNumber, type ProvisioningTranscriptEntry, type SystemThreadProvisioningStatus, type ThreadEvent, type ThreadEventTurnStatus, type CloudBackgroundCommand } from "@cloudroom/domain";
 import { z } from "zod";
 import { cloudAccountSwitch } from "./account-switches.js";
 import { CloudroomError, type SessionRecord } from "./client.js";
@@ -17,10 +17,15 @@ import { binding, command, coreFailure, queuedPrompts, saveBinding, saveCommandS
 const object = z.record(z.string(), z.unknown());
 const nativeFrame = z.object({ method: z.string(), params: object.optional() });
 // GUI provider ID → cloud core harness ID.
-export const CLOUD_HARNESSES = { codex: "codex", pi: "pi", "claude-code": "claude-code", "acp-cursor": "cursor", "acp-fx": "fx", "acp-opencode": "opencode", "acp-hermes-agent": "hermes", "acp-devin": "devin", "acp-droid": "droid", "acp-kimi": "kimi", "acp-antigravity": "antigravity", "acp-openclaw": "openclaw", "acp-agent-zero": "agent-zero" } as const;
+export const CLOUD_HARNESSES = { codex: "codex", pi: "pi", uncensored: "pi", "claude-code": "claude-code", "acp-cursor": "cursor", "acp-fx": "fx", "acp-opencode": "opencode", "acp-hermes-agent": "hermes", "acp-devin": "devin", "acp-droid": "droid", "acp-kimi": "kimi", "acp-antigravity": "antigravity", "acp-openclaw": "openclaw", "acp-agent-zero": "agent-zero" } as const;
 export type CloudProvider = keyof typeof CLOUD_HARNESSES;
 export const isCloudProvider = (id: string | undefined): id is CloudProvider => id !== undefined && Object.hasOwn(CLOUD_HARNESSES, id);
-export const HARNESS_NAMES: Record<CloudProvider, string> = { codex: "Codex", pi: "Pi", "claude-code": "Claude Code", "acp-cursor": "Cursor", "acp-fx": "fx", "acp-opencode": "opencode", "acp-hermes-agent": "Hermes Agent", "acp-devin": "Devin", "acp-droid": "Droid", "acp-kimi": "Kimi Code", "acp-antigravity": "Antigravity", "acp-openclaw": "OpenClaw", "acp-agent-zero": "Agent Zero" };
+export const HARNESS_NAMES: Record<CloudProvider, string> = { codex: "Codex", pi: "Pi", uncensored: "Uncensored", "claude-code": "Claude Code", "acp-cursor": "Cursor", "acp-fx": "fx", "acp-opencode": "opencode", "acp-hermes-agent": "Hermes Agent", "acp-devin": "Devin", "acp-droid": "Droid", "acp-kimi": "Kimi Code", "acp-antigravity": "Antigravity", "acp-openclaw": "OpenClaw", "acp-agent-zero": "Agent Zero" };
+/** Uncensored runs on Core's Pi with its own provider (ADR 20261206-131201), so Pi's rules cover both. */
+export const isPi = (id: string | null | undefined): id is "pi" | "uncensored" => id === "pi" || id === "uncensored";
+/** The app's agent for one of Core's harnesses. */
+export const appProvider = (harness: unknown, model?: string | null): CloudProvider | undefined =>
+  harness === "pi" && model?.startsWith("uncensored/") ? "uncensored" : (Object.keys(CLOUD_HARNESSES) as CloudProvider[]).find((id) => CLOUD_HARNESSES[id] === harness);
 export const isAcpProvider = (id: string | undefined): id is Extract<CloudProvider, `acp-${string}`> => isCloudProvider(id) && id.startsWith("acp-");
 const FINISHED = ["completed", "failed", "interrupted", "unknown", "unknown_after_restart"];
 /** A message that failed or was cancelled may never have reached the agent. If it carried the custom instructions, the next one must. */
@@ -194,6 +199,7 @@ export function retractStillQueuedPrompts(db: DbConnection, threadId: string, re
       tx.delete(threadSearchSegments).where(and(eq(threadSearchSegments.threadId, threadId), eq(threadSearchSegments.sourceKey, `event:${row.sequence}`))).run();
     }
     tx.delete(threadConversationOutlines).where(eq(threadConversationOutlines.threadId, threadId)).run();
+    refreshThreadEventCacheInTransaction(tx, threadId);
   });
   return true;
 }
@@ -237,7 +243,7 @@ export type EarlierSession = { session: string; after: number; nativeId: string 
 /** The app's agent for a session, from its start receipt (Core names its own harness). */
 export function sessionHarness(records: readonly SessionRecord[]): string | null {
   const start = records.find((record) => record.kind === "receipt" && (record.data as { command?: unknown }).command === "start")?.data as { input?: { harness?: unknown } } | undefined;
-  return (Object.keys(CLOUD_HARNESSES) as CloudProvider[]).find((id) => CLOUD_HARNESSES[id] === start?.input?.harness) ?? null;
+  return appProvider(start?.input?.harness) ?? null;
 }
 
 /** Saved history shown here (#237, App 4): never acted on, and its turns change no status or date and tell no plugin.
@@ -337,8 +343,8 @@ export function projectRecords(
       }
       if (saveCommandState(tx, threadId, receipt.request_id, receipt.state, { step: "core" })) turnedError = true;
       if (["failed", "unknown", "unknown_after_restart"].includes(receipt.state)) lostInstructions(tx, threadId, previous);
-      if (receipt.command === "start" && receipt.state === "accepted" && object.parse(data.input).workspace) saveStatus(tx, threadId, "pending");
-      if ((harness === "pi" || isAcpProvider(harness) || harness === "claude-code") && (receipt.command === "auto" || (previous && receipt.command === "prompt")) && FINISHED.includes(receipt.state) && saved.nativeId && turnStarted(tx, threadId, receipt.request_id)) {
+      if (receipt.command === "start" && receipt.state === "accepted" && object.parse(data.input).workspace && (getThread(tx, threadId)?.status !== "idle" || unstartedTurn(tx, threadId))) saveStatus(tx, threadId, "pending");
+      if ((isPi(harness) || isAcpProvider(harness) || harness === "claude-code") && (receipt.command === "auto" || (previous && receipt.command === "prompt")) && FINISHED.includes(receipt.state) && saved.nativeId && turnStarted(tx, threadId, receipt.request_id)) {
         emit({ threadId, providerThreadId: saved.nativeId, scope: turnScope(receipt.request_id), type: "turn/completed", status: turnStatus(receipt.state) });
       }
       // Only this turn's error counts: the same plan limit on the next turn is a new card, not a repeat.
@@ -382,6 +388,21 @@ export function projectRecords(
     if (record.kind === "rewind_failed") saveStatus(tx, threadId, "idle");
     if (record.kind === "native_identity" && typeof data.id === "string") {
       saveBinding(tx, threadId, { nativeId: data.id });
+    }
+    if (record.kind === "context_cleared") {
+      saveBinding(tx, threadId, { nativeId: null, turnId: null, queuePaused: false, error: null });
+      saveStatus(tx, threadId, "idle");
+      markCustomInstructionsLost(tx, threadId);
+      if (typeof data.request_id === "string") saveCommandState(tx, threadId, data.request_id, "completed");
+      emit({
+        type: "system/operation",
+        scope: threadScope(),
+        threadId,
+        operation: THREAD_CONTEXT_CLEAR_OPERATION,
+        operationId: typeof data.request_id === "string" ? data.request_id : `context-clear:${record.sequence}`,
+        status: "completed",
+        message: "Earlier chat is hidden from the active timeline. Durable history and workspace are unchanged.",
+      });
     }
     if (record.kind === "rewind" && typeof data.id === "string") {
       const checkpoints = tx.select({ data: events.data }).from(events).where(and(eq(events.threadId, threadId), eq(events.type, "system/operation"))).all();
@@ -433,7 +454,7 @@ export function projectRecords(
         type: "thread/contextWindowUsage/updated",
         scope: usageTurn ? turnScope(usageTurn) : threadScope(),
         threadId, providerThreadId: saved.nativeId,
-        contextWindowUsage: { usedTokens: used, modelContextWindow: total, estimated: harness === "pi" },
+        contextWindowUsage: { usedTokens: used, modelContextWindow: total, estimated: isPi(harness) },
       });
       if (data.tokens && data.lastUsage && usageTurn) {
         const totals = object.parse(data.tokens);
@@ -458,7 +479,7 @@ export function projectRecords(
             status: "completed", message: `Continued on ${switched.to}.`, metadata: switched });
           emit(promptRequestedEvent(tx, saved, request, undefined, switched !== null));
         }
-        if ((harness === "pi" || isAcpProvider(harness) || harness === "claude-code") && saved.nativeId) {
+        if ((isPi(harness) || isAcpProvider(harness) || harness === "claude-code") && saved.nativeId) {
           const base = { threadId, providerThreadId: saved.nativeId, scope: turnScope(data.request_id) };
           emit({ ...base, type: "turn/started" });
           if (request) emit({ ...base, type: "turn/input/accepted", clientRequestId: roomRequestId(data.request_id) });
@@ -468,9 +489,9 @@ export function projectRecords(
       if (status === null) console.warn(`Cloud thread ${threadId}: unknown Core state "${state}"; its status stays as it was.`);
       else {
         const waiting = status !== "error" && status !== "stopping" && !saved.queuePaused && unstartedTurn(tx, threadId);
-        // A wake restarts an idle thread's agent (`resuming`) with nothing to run: it stays idle, so its row neither spins nor jumps up.
-        const wake = state === "resuming" && !waiting && getThread(tx, threadId)?.status === "idle";
-        const entered = !wake && saveStatus(tx, threadId, waiting ? "active" : status, status === "error" ? coreFailure(state, data) : undefined, record.timestamp_ms);
+        // A wake or harness switch starts an idle thread's agent with nothing to run: it stays idle, so its row neither spins nor jumps up.
+        const quietStart = (state === "resuming" || state === "starting" || state === "pending") && !waiting && getThread(tx, threadId)?.status === "idle";
+        const entered = !quietStart && saveStatus(tx, threadId, waiting ? "active" : status, status === "error" ? coreFailure(state, data) : undefined, record.timestamp_ms);
         if (entered && status === "error") turnedError = true;
         if (entered && status === "error" && !cloudTurnsElsewhere.has(threadId) && ((typeof data.reason === "string" && data.reason.includes(CORE_PLAN_LIMIT)) || receiptPlanLimit)) {
           cloudPlanLimit = true;
@@ -500,8 +521,10 @@ export function projectRecords(
       return row?.type === "item/backgroundTask/progress" ? { description: String(JSON.parse(row.data).item?.description ?? ""), startedAt: row.createdAt } : null;
     };
     const commandBase = saved.nativeId ? { threadId, providerThreadId: saved.nativeId, scope: threadScope() } : null;
-    if (harness === "claude-code" && data.type === "system" && record.native && commandBase) {
-      const event = cloudBackgroundCommandEvent(object.parse(JSON.parse(record.native)), commandBase, openCommand, record.timestamp_ms ?? null);
+    const commandFrame = record.kind === "background_task" ? data
+      : harness === "claude-code" && data.type === "system" && record.native ? object.parse(JSON.parse(record.native)) : null;
+    if (commandFrame && commandBase) {
+      const event = cloudBackgroundCommandEvent(commandFrame, commandBase, openCommand, record.timestamp_ms ?? null);
       if (event) emit(event);
     }
     // The agent's process is gone, and its commands with it: Claude never reports how they ended.
@@ -512,7 +535,7 @@ export function projectRecords(
       }
     }
     const recordTurn = typeof data.request_id === "string" ? data.request_id : saved.turnId;
-    if (harness === "pi" && record.native && record.kind !== "native_record" && saved.nativeId && recordTurn && turnStarted(tx, threadId, recordTurn)) {
+    if (isPi(harness) && record.native && record.kind !== "native_record" && saved.nativeId && recordTurn && turnStarted(tx, threadId, recordTurn)) {
       const frame = object.parse(JSON.parse(record.native));
       const base = { threadId, providerThreadId: saved.nativeId, scope: turnScope(recordTurn) };
       const latestMessage = () => tx.select({ id: events.itemId }).from(events).where(and(eq(events.threadId, threadId), eq(events.turnId, recordTurn), eq(events.type, "item/started"), eq(events.itemKind, "agentMessage"))).orderBy(desc(events.sequence)).limit(1).get()?.id;

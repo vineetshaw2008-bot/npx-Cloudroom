@@ -85,8 +85,8 @@ const SPAWN_NOTE: &str = "Started in this sandbox and folder. Keep working: Clou
 const STARTING_NOTE: &str = "Still starting: Cloudroom keeps starting it, and `thread archive --self` waits up to 75 s for it to start.";
 const CANCELLED_NOTE: &str = "The children in cancelled_starts were still starting after 75 s. This archive stopped waiting, so they may not get their prompt.";
 // The copy is async; Git history usually arrives only when the folder has commits and a GitHub.com or GitLab.com origin
-// (web/lib/cloud-start.ts, #198).
-const OWN_NOTE: &str = "It runs in its own sandbox with a copy of your code, which may still be landing after this answer; the child's `room-cli files wait` waits for it. It gets your commits and uncommitted changes usually only when your folder has commits and its `origin` is on GitHub.com or GitLab.com (without dependencies or gitignored files except your allowed `.env` files; nested Git repos arrive empty or without history); otherwise it usually gets only your files. It doesn't see your later edits; share work through Git. Use this ID with tell, stop and archive. Keep working: Cloudroom sends you a message each time it finishes a turn.";
+// (web/lib/cloud-start.ts, #198). A plain-file copy leaves out its SKIPPED folders, `.cloudroom` too (#3451).
+const OWN_NOTE: &str = "It runs in its own sandbox with a copy of your code, which may still be landing after this answer; the child's `room-cli files wait` waits for it. It gets your commits and uncommitted changes usually only when your folder has commits and its `origin` is on GitHub.com or GitLab.com (without dependencies or gitignored files except your allowed `.env` files; nested Git repos arrive empty or without history); otherwise it usually gets only your files, without dependencies, build output or the `.cloudroom` folder, so put handoff files in a regular folder. It doesn't see your later edits; share work through Git. Use this ID with tell, stop and archive. Keep working: Cloudroom sends you a message each time it finishes a turn.";
 /// What `thread tell` answers once its message is steered, unconfirmed or queued: for a subagent, which reports back,
 /// or for another thread, which doesn't (#177). The website words its own relayed tells the same.
 const CHILD_NOTES: [&str; 3] = [
@@ -167,11 +167,13 @@ pub(super) fn start_error(m: &Manager, parent: &str, child: &str) -> Option<Stri
 
 enum Outcome {
     /// Waiting for the app: the fork's thread ID, or why it could not make it. A thread request also holds a miss
-    /// (`missed`) for up to its grace, since another computer may hold the thread (#3124).
+    /// (`missed`) for up to its grace, since another computer may hold the thread (#3124). A search takes no answer
+    /// after its cutoff: Core's deadline, then also the grace after the first answer (#3277).
     Waiting(
         oneshot::Sender<Result<String, String>>,
         Option<Result<String, String>>,
         Duration,
+        Option<Instant>,
     ),
     /// The app made the fork.
     Started(String, Instant),
@@ -671,7 +673,8 @@ async fn own_child(
             .and_then(|s| s.child_starts.get(&key).cloned())
     };
     let mut changed = m.subscribe();
-    if known().is_none() {
+    // A start refused only for now goes to the website again (#2908).
+    if known().is_none_or(|s| s.again) {
         let title = input.title.as_ref().map(|t| t.trim().to_owned());
         // With no effort given, the website picks medium or the parent's level; a Claude model without effort gets
         // none, and a level its own row lacks is refused before the website starts a sandbox (#1059).
@@ -881,7 +884,7 @@ async fn ask_app(
         }
         children.insert(
             slot.clone(),
-            Outcome::Waiting(reply, None, grace(kind, &data)),
+            Outcome::Waiting(reply, None, grace(kind, &data), None),
         );
     }
     // If the agent stops waiting before the app answers, nothing starts and a late start is cancelled.
@@ -896,7 +899,13 @@ async fn ask_app(
     }
     let _pending = Pending(slot.clone());
     let _ = record(m, parent, kind, data)?;
-    let answer = tokio::time::timeout(wait, answer).await;
+    // One deadline from the recorded request, for Core's wait and a search's cutoff alike: a slow write never
+    // shortens the time the computers get (#3277).
+    let deadline = Instant::now() + wait;
+    if let Some(Outcome::Waiting(.., cutoff)) = CHILDREN.lock().unwrap().get_mut(&slot) {
+        *cutoff = Some(cutoff.map_or(deadline, |cutoff| cutoff.min(deadline)));
+    }
+    let answer = tokio::time::timeout_at(deadline.into(), answer).await;
     match answer {
         Ok(Ok(Ok(thread))) => Ok(Asked::Started(thread)),
         Ok(Ok(Err(error))) => Ok(Asked::Refused(error)),
@@ -907,8 +916,8 @@ async fn ask_app(
                 Some(Outcome::Started(thread, _)) => Ok(Asked::Started(thread.clone())),
                 // A computer that lacks the thread answered, and the one holding it didn't in time.
                 Some(outcome) => match std::mem::replace(outcome, Outcome::Here(Instant::now())) {
-                    Outcome::Waiting(_, Some(Ok(output)), _) => Ok(Asked::Started(output)),
-                    Outcome::Waiting(_, Some(Err(error)), _) => Ok(Asked::Refused(error)),
+                    Outcome::Waiting(_, Some(Ok(output)), ..) => Ok(Asked::Started(output)),
+                    Outcome::Waiting(_, Some(Err(error)), ..) => Ok(Asked::Refused(error)),
                     _ => Ok(Asked::Missed),
                 },
                 None => Ok(Asked::Missed),
@@ -974,14 +983,31 @@ async fn answer_child(
             StatusCode::NOT_FOUND,
             "Unknown or expired child request",
         )),
-        Some(Outcome::Waiting(reply, held, grace)) => {
+        Some(Outcome::Waiting(reply, held, grace, cutoff)) => {
             // A computer without the thread answers too, and another may hold it: its miss waits for theirs (#3124).
-            if !grace.is_zero() && missed(&input) {
+            // A search takes every computer's matches within its grace, since each holds its own Local threads, and
+            // a later refusal never drops the ones it has (#3277).
+            let searching = (held.as_ref()).is_some_and(
+                |held| !matches!(held, Err(e) if e.starts_with("No Local or Cloud thread")),
+            );
+            // One after the cutoff is too late, even when it gets here before the timer that settles the search.
+            let late = cutoff.is_some_and(|cutoff| Instant::now() >= cutoff);
+            if late && (searching || searched(&input)) {
+                children.insert(slot, Outcome::Waiting(reply, held, grace, cutoff));
+                return Err(fail(StatusCode::CONFLICT, ENDED));
+            }
+            if !grace.is_zero() && (missed(&input) || searched(&input) || searching) {
+                let mut cutoff = cutoff;
                 if held.is_none() {
                     tokio::spawn(settle_miss(slot.clone(), grace));
+                    let end = Instant::now() + grace;
+                    cutoff = Some(cutoff.map_or(end, |cutoff| cutoff.min(end)));
                 }
-                let held = held.or(Some(answer(input)));
-                children.insert(slot, Outcome::Waiting(reply, held, grace));
+                let held = Some(match held {
+                    Some(held) => merged(held, answer(input)),
+                    None => answer(input),
+                });
+                children.insert(slot, Outcome::Waiting(reply, held, grace, cutoff));
                 return accepted;
             }
             settle(&mut children, slot, reply, answer(input));
@@ -994,14 +1020,14 @@ async fn answer_child(
             if same {
                 accepted
             } else {
-                Err(fail(
-                    StatusCode::CONFLICT,
-                    "This request already ended another way (Core gave up waiting, or another answer came first)",
-                ))
+                Err(fail(StatusCode::CONFLICT, ENDED))
             }
         }
     }
 }
+
+const ENDED: &str =
+    "This request already ended another way (Core gave up waiting, or another answer came first)";
 
 /// An app's answer: a started child's ID or a thread request's output, else why not.
 fn answer(input: ChildAnswer) -> Result<String, String> {
@@ -1039,14 +1065,38 @@ fn settle(
     let _ = reply.send(result);
 }
 
-/// A held miss decides the request once its grace passes without an answer that has the thread.
+/// A held miss decides the request once its grace passes without an answer that has the thread, and a search gets
+/// every match that came in by then.
 async fn settle_miss(slot: String, grace: Duration) {
     tokio::time::sleep(grace).await;
     let mut children = CHILDREN.lock().unwrap();
-    if let Some(Outcome::Waiting(_, Some(_), _)) = children.get(&slot)
-        && let Some(Outcome::Waiting(reply, Some(miss), _)) = children.remove(&slot)
+    if let Some(Outcome::Waiting(_, Some(_), ..)) = children.get(&slot)
+        && let Some(Outcome::Waiting(reply, Some(miss), ..)) = children.remove(&slot)
     {
         settle(&mut children, slot, reply, miss);
+    }
+}
+
+/// A search's answer: one computer's Local threads matching it, maybe none.
+fn searched(input: &ChildAnswer) -> bool {
+    (input.output.as_ref()).is_some_and(|output| output["threads"].is_array())
+}
+
+/// Two computers' answers to a search as one (#3277): their matches, each thread once; without any, the first
+/// refusal, which says why and what to do; else no matches. A read's held miss stands.
+fn merged(held: Result<String, String>, new: Result<String, String>) -> Result<String, String> {
+    let read = |answer: &Result<String, String>| {
+        (answer.as_ref().ok()).and_then(|text| serde_json::from_str::<Value>(text).ok())
+    };
+    let found = |answer: &Value| answer["threads"].as_array().is_some_and(|t| !t.is_empty());
+    match (read(&held), read(&new)) {
+        (Some(mut all), Some(more)) => {
+            add_local(&mut all, &more);
+            Ok(all.to_string())
+        }
+        (Some(all), None) if !found(&all) && new.is_err() => new,
+        (None, Some(more)) if found(&more) && held.is_err() => new,
+        _ => held,
     }
 }
 
@@ -1086,10 +1136,11 @@ async fn list(
 /// it, from the same website answer, so it names the parent the list does (#2785).
 pub(super) async fn listed(m: &Manager, caller: &str, archived: bool, wait: Duration) -> Value {
     let mut answer = m.children(caller, None, archived).await;
-    let parent = relay::own_children(m, caller, archived, &mut answer, wait).await;
+    let before = m.labels(caller);
+    let own = relay::own_children(m, caller, archived, &mut answer, wait).await;
     // Without the website's answer, its children are missing, and so is the parent it saves.
     let missing = answer["note"].is_string();
-    answer["thread"] = json!(m.thread(caller, parent, missing));
+    answer["thread"] = json!(m.thread(caller, own.as_ref(), missing, &before));
     answer
 }
 
@@ -1378,15 +1429,7 @@ async fn search(
     };
     let local = json!({"action":"search","search":words,"archived":query.include_archived});
     match ask_local(&m, &caller, local, LOCAL_SEARCH_WAIT).await {
-        Ok(Json(local)) => {
-            let found = local["threads"].as_array().cloned().unwrap_or_default();
-            if let Some(threads) = answer["threads"].as_array_mut() {
-                threads.extend(found);
-            }
-            if local["more"] == true {
-                answer["more"] = json!(true);
-            }
-        }
+        Ok(Json(local)) => add_local(&mut answer, &local),
         Err((status, Json(error))) => {
             let why = if status == StatusCode::SERVICE_UNAVAILABLE {
                 "the user's computer is off or its Cloudroom app didn't answer"
@@ -1397,6 +1440,20 @@ async fn search(
         }
     }
     Ok(Json(answer))
+}
+
+/// Adds Local matches to a search's answer, each thread once (#3277).
+fn add_local(answer: &mut Value, local: &Value) {
+    if let Some(threads) = answer["threads"].as_array_mut() {
+        for thread in local["threads"].as_array().into_iter().flatten() {
+            if !threads.iter().any(|t| t["id"] == thread["id"]) {
+                threads.push(thread.clone());
+            }
+        }
+    }
+    if local["more"] == true {
+        answer["more"] = json!(true);
+    }
 }
 
 /// A child this thread started in a sandbox of its own: the website's 404 for it (say, no session yet) is about the
@@ -2617,22 +2674,29 @@ mod tests {
 
     // #3124: Core kept the first answer, so a computer without the thread ("not found", no titles) beat a slower one
     // holding it. A miss now waits its grace for an answer that has the thread, and is used only after that.
+    // #3277: each computer holds its own Local threads, so a search merges every answer within its grace.
     #[tokio::test]
     async fn a_computer_without_the_thread_waits_for_one_holding_it() {
         use super::{CHILDREN, Outcome, answer_child, grace};
-        use axum::{Json, extract::Path};
-        use std::time::Duration;
+        use axum::{Json, extract::Path, http::StatusCode};
+        use std::time::{Duration, Instant};
         let found = json!({"output":{"threads":[{"id":"thr_parent"}],"more":false}});
+        let more =
+            json!({"output":{"threads":[{"id":"thr_local"},{"id":"thr_parent"}],"more":true}});
         let empty = json!({"output":{"threads":[],"more":false}});
+        let read = json!({"output":{"id":"thr_parent","reply":"Done"}});
+        let refused = json!({"error":"Thread access is off."});
         let missing = json!({"error":"No Local or Cloud thread of this user has this ID."});
         // Only side-effect-free requests wait: a tell's "not found" goes at once, as before.
         let wait = |action: &str| grace("thread_request", &json!({ "action": action }));
         assert!(!wait("read").is_zero() && !wait("search").is_zero());
         assert!(wait("tell").is_zero() && grace("fork_request", &json!({})).is_zero());
+        let merged = json!({"threads":[{"id":"thr_parent"},{"id":"thr_local"}],"more":true});
         for (n, (first, then)) in [
-            (&empty, Some(&found)),
-            (&missing, Some(&found)),
-            (&missing, None),
+            (&empty, vec![&found, &refused, &more]),
+            (&missing, vec![&read]),
+            (&missing, vec![]),
+            (&empty, vec![&refused, &empty]),
         ]
         .into_iter()
         .enumerate()
@@ -2641,7 +2705,7 @@ mod tests {
             let grace = Duration::from_millis(200);
             CHILDREN.lock().unwrap().insert(
                 format!("cr_3124/thread_{n}"),
-                Outcome::Waiting(reply, None, grace),
+                Outcome::Waiting(reply, None, grace, None),
             );
             let send = |a: &serde_json::Value| {
                 answer_child(
@@ -2651,16 +2715,50 @@ mod tests {
             };
             assert!(send(first).await.is_ok());
             assert!(got.try_recv().is_err(), "a miss waits");
-            match then {
-                Some(then) => {
-                    tokio::time::sleep(grace / 2).await;
-                    assert!(send(then).await.is_ok());
-                    assert_eq!(got.try_recv().unwrap(), Ok(found["output"].to_string()));
-                }
-                None => {
-                    tokio::time::sleep(grace * 2).await;
-                    assert!(got.try_recv().unwrap().unwrap_err().starts_with("No Local"));
-                }
+            tokio::time::sleep(grace / 2).await;
+            for answer in then {
+                assert!(send(answer).await.is_ok());
+            }
+            if n == 1 {
+                // A read's answer that has the thread goes at once.
+                assert_eq!(got.try_recv().unwrap(), Ok(read["output"].to_string()));
+                continue;
+            }
+            assert!(
+                got.try_recv().is_err(),
+                "a search takes every answer in its grace"
+            );
+            tokio::time::sleep(grace).await;
+            match got.try_recv().unwrap() {
+                Ok(output) => assert_eq!(
+                    serde_json::from_str::<serde_json::Value>(&output).unwrap(),
+                    merged
+                ),
+                Err(error) if n == 3 => assert_eq!(error, refused["error"]),
+                Err(error) => assert!(n == 2 && error.starts_with("No Local")),
+            }
+        }
+        // A search answer after the cutoff (the grace or Core's wait) never merges, even before the timer settles it.
+        let empty = Ok(empty["output"].to_string());
+        for held in [None, Some(empty.clone())] {
+            let (reply, _got) = tokio::sync::oneshot::channel();
+            let late = Outcome::Waiting(
+                reply,
+                held.clone(),
+                Duration::from_secs(3),
+                Some(Instant::now()),
+            );
+            CHILDREN
+                .lock()
+                .unwrap()
+                .insert("cr_3124/thread_late".into(), late);
+            let path = Path(("cr_3124".into(), "thread_late".into()));
+            let sent =
+                answer_child(path, Json(serde_json::from_value(found.clone()).unwrap())).await;
+            assert_eq!(sent.unwrap_err().0, StatusCode::CONFLICT);
+            match CHILDREN.lock().unwrap().remove("cr_3124/thread_late") {
+                Some(Outcome::Waiting(_, kept, ..)) => assert_eq!(kept, held),
+                _ => panic!("the late answer ended the search"),
             }
         }
     }
@@ -2831,5 +2929,108 @@ mod tests {
             Err(TeleportArgError::Message(m)) if m.contains("teleport only itself")
         ));
         assert_eq!(missing_value(&["teleport", "--self", "--to"]), Some("--to"));
+    }
+
+    // #2908: a spawn refused for a Cloud cap isn't final: after the reset, the same request ID asks the website again and
+    // starts the child, also while the worker that refused it still finishes. A retry while that start is in flight
+    // joins it, and one after it started gets its ID.
+    #[tokio::test]
+    async fn a_capped_spawn_starts_on_a_same_id_retry_after_the_reset() {
+        use super::{SpawnBody, own_child, relay};
+        use axum::{Json, Router, http::StatusCode, routing::post};
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        use std::{sync::Arc, time::Duration};
+        let site = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", site.local_addr().unwrap());
+        let hits = Arc::new(AtomicUsize::new(0));
+        let seen = hits.clone();
+        let child = move |Json(body): Json<serde_json::Value>| {
+            // Each try of the start of "n2908" is capped.
+            let n = match body["request_id"] == "r2908" {
+                true => seen.fetch_add(1, SeqCst),
+                false => 0,
+            };
+            async move {
+                if n == 0 {
+                    let capped = json!({"error":"You started 5 new Cloud threads in the last hour.","code":"cloud_thread_limit"});
+                    return (StatusCode::TOO_MANY_REQUESTS, Json(capped));
+                }
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                (StatusCode::OK, Json(json!({"id":"thr_kid","started":true})))
+            }
+        };
+        let routes = Router::new().route("/child", post(child));
+        tokio::spawn(async move { axum::serve(site, routes).await });
+        let dir = std::env::temp_dir().join(format!("cloudroom-2908-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = crate::config::Config {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            token: String::new(),
+            state_dir: dir.clone(),
+            repository: dir.clone(),
+            api_url: Some(url),
+            store: "test".into(),
+            instance: None,
+            account_home: dir.clone(),
+            default_harness: crate::runtime::Kind::Codex,
+            harnesses: Default::default(),
+            storage: None,
+            rpc_timeout: Duration::from_secs(30),
+            diagnostic_upload: Duration::from_secs(1),
+            previous_exit_wait: Duration::ZERO,
+        };
+        let m = super::Manager::open(config).unwrap();
+        let start = json!({"request_id":"s","command":"start","state":"completed","input":{}});
+        m.note("p2908", "receipt", start).unwrap();
+        m.watch_child_starts(&m.local.lock().unwrap());
+        let spawn = |key: &str| {
+            let input: SpawnBody = serde_json::from_value(json!({"prompt":"go"})).unwrap();
+            own_child(&m, "p2908", key.into(), None, input)
+        };
+        let refused = spawn("r2908").await.unwrap_err().1.0["error"].to_string();
+        assert!(refused.contains("in the last hour"));
+        // As if the worker that refused it still finished when the same ID came back.
+        relay::DRIVING.lock().unwrap().insert("p2908/r2908".into());
+        let (first, second, ()) = tokio::join!(
+            spawn("r2908"),
+            async {
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                spawn("r2908").await
+            },
+            async {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                relay::stop_driving(&m, "p2908", "r2908", true);
+            }
+        );
+        assert_eq!(first.unwrap().0["id"], "thr_kid");
+        assert_eq!(second.unwrap().0["id"], "thr_kid");
+        assert_eq!(spawn("r2908").await.unwrap().0["id"], "thr_kid");
+        assert_eq!(hits.load(SeqCst), 2);
+        // A named child's spawn doesn't wait, so its parent hears of each refusal, the reopened try's too.
+        let start = json!({"request_id":"n2908","body":{"prompt":"go"}});
+        m.note("p2908", "child_start", start).unwrap();
+        let named = json!({"request_id":"n2908","child":"thr_named"});
+        m.note("p2908", "child_start_state", named).unwrap();
+        let told = |id: &'static str| {
+            let m = &m;
+            async move {
+                for _ in 0..100 {
+                    if m.receipt("p2908", id).is_some() {
+                        return true;
+                    }
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                }
+                false
+            }
+        };
+        assert!(told("start_n2908").await);
+        let shown = |m: &super::Manager| {
+            m.local.lock().unwrap().sessions["p2908"].child_starts["n2908"].shown
+        };
+        assert!(shown(&m), "a reopen may undo its refusal");
+        assert_eq!(spawn("n2908").await.unwrap().0["id"], "thr_named");
+        assert!(told("start_n2908_1").await);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -150,14 +150,9 @@
 }
 
 @layer components {
-  /*
-   * Tint the prompt editor's text selection with the app's selected-surface
-   * color so it matches the background that mention pills paint on themselves
-   * when selected (mention icons are SVG and never take the native highlight,
-   * so pills can't rely on `::selection` — see PromptMentionPillNodeView).
-   */
+  /* Prompt editor text selection: system blue (see --text-selection). */
   .ProseMirror ::selection {
-    background-color: var(--surface-selected);
+    background-color: var(--text-selection);
   }
 
   /*
@@ -188,6 +183,11 @@
 
   .prompt-skill-mention {
     color: var(--skill-mention-foreground);
+  }
+
+  /* A harness's own command (`/swarm`): teal, apart from lime skills (David, 2026-12-06). */
+  .prompt-harness-command {
+    color: var(--harness-command-foreground);
   }
 
   /*
@@ -958,6 +958,53 @@
 @media (prefers-reduced-motion: reduce) {
   .room-teleport-up,
   .room-teleport-down {
+    animation: none;
+  }
+}
+
+/* Top bar during a local model download: the logo and the download status take turns. */
+@keyframes room-brand-swap-mark {
+  0%,
+  45%,
+  100% {
+    transform: translateY(0);
+    opacity: 1;
+  }
+  50%,
+  95% {
+    transform: translateY(-110%);
+    opacity: 0;
+  }
+}
+
+@keyframes room-brand-swap-status {
+  0%,
+  45%,
+  100% {
+    transform: translateY(110%);
+    opacity: 0;
+  }
+  50%,
+  95% {
+    transform: translateY(0);
+    opacity: 1;
+  }
+}
+
+.room-brand-swap-mark {
+  animation: room-brand-swap-mark 11s ease-in-out infinite;
+}
+
+.room-brand-swap-status {
+  animation: room-brand-swap-status 11s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .room-brand-swap-mark {
+    display: none;
+  }
+
+  .room-brand-swap-status {
     animation: none;
   }
 }

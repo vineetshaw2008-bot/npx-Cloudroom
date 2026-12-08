@@ -765,6 +765,32 @@ export async function createThreadOnce(
   return created;
 }
 
+/** What a spawn's request ID made in a project, read-only (#3556): where a retry finds its thread (a Local thread's
+ *  ID, a Cloud start's saved request ID), and whether a create with it still runs here. */
+export function findThreadByRequestId(
+  deps: Pick<ThreadCreateDeps, "db">,
+  projectId: string,
+  requestId: string,
+): {
+  state: "created" | "creating" | "deleted" | "none";
+  thread: Thread | null;
+} {
+  const cloud = deps.db
+    .select({ threadId: cloudroomThreads.threadId })
+    .from(cloudroomThreads)
+    .where(eq(cloudroomThreads.startRequestId, requestId))
+    .get();
+  const thread =
+    [
+      getThread(deps.db, requestThreadId(projectId, requestId)),
+      cloud ? getThread(deps.db, cloud.threadId) : null,
+    ].find((found) => found?.projectId === projectId) ?? null;
+  if (createsInFlight.has(`${projectId}:${requestId}`))
+    return { state: "creating", thread };
+  if (thread === null) return { state: "none", thread };
+  return { state: thread.deletedAt === null ? "created" : "deleted", thread };
+}
+
 export async function createThreadFromRequest(
   deps: ThreadCreateDeps,
   rawRequestInput: ThreadCreateServiceRequestInput,
@@ -885,7 +911,8 @@ export async function createThreadFromRequest(
     throw new ApiError(409, "cloudroom_unsupported", "Only forks and child threads can start from a Cloud thread; native fallback is blocked.");
   }
   if (rawRequestInput.executionTarget === "cloud" || cloudChild || cloudFork) {
-    const thread = await cloudroom(deps).create({ ...(await withCloudDefaultReasoningLevel(deps, rawRequestInput)), origin: rawRequestInput.origin ?? "sdk", originKind: rawRequestInput.originKind ?? null });
+    const cloudRequest = await withCloudDefaultReasoningLevel(deps, rawRequestInput);
+    const thread = await cloudroom(deps).create({ ...cloudRequest, origin: rawRequestInput.origin ?? "sdk", originKind: rawRequestInput.originKind ?? null });
     // Cloud threads count in the same usage events as local ones, tagged with where they run.
     const execution = cloudExecution(deps, thread.id);
     if (rawRequestInput.origin === "setup") {
@@ -893,7 +920,20 @@ export async function createThreadFromRequest(
     }
     const isChildThread = thread.parentThreadId !== null;
     if (thread.visibility === "visible") deps.telemetry.capture({ name: "thread_created", properties: { execution, is_child_thread: isChildThread, provider: thread.providerId } });
-    if (rawRequestInput.input.length > 0) captureUserMessageSentTelemetry(deps, { execution, isChildThread, messageSource: "thread_create", providerId: thread.providerId, threadId: thread.id });
+    if (rawRequestInput.input.length > 0) {
+      captureUserMessageSentTelemetry(deps, {
+        execution,
+        isChildThread,
+        messageSource: "thread_create",
+        model: cloudRequest.model,
+        permissionMode: cloudRequest.permissionMode,
+        providerId: thread.providerId,
+        reasoningLevel: cloudRequest.reasoningLevel,
+        serviceTier: cloudRequest.serviceTier,
+        ...(rawRequestInput.origin === "plugin" ? { startedBy: "system" as const } : {}),
+        threadId: thread.id,
+      });
+    }
     return { ...thread, cloudDestination: execution === "cloud_sandbox" ? "sandbox" : "vm" };
   }
   if (rawRequestInput.origin === "plugin") {
@@ -1238,7 +1278,12 @@ export async function createThreadFromRequest(
     captureUserMessageSentTelemetry(deps, {
       isChildThread: parentThread !== null,
       messageSource: "thread_create",
+      model: resolvedExecutionDefaults?.model ?? request.model,
+      permissionMode: request.permissionMode,
       providerId: request.providerId,
+      reasoningLevel: resolvedExecutionDefaults?.reasoningLevel ?? request.reasoningLevel,
+      serviceTier: request.serviceTier,
+      ...(request.origin === "plugin" ? { startedBy: "system" as const } : {}),
       // A scheduled first message is timed from when it is due, not from the click.
       ...(request.sendAt !== undefined && request.sendAt !== null && request.sendAt > Date.now() ? { sentAt: request.sendAt } : {}),
       threadId: thread.id,

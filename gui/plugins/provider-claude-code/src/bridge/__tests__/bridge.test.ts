@@ -108,6 +108,7 @@ interface ControlledClaudeQuery {
 
 interface ClaudeQueryCallOptions {
   canUseTool?: CanUseTool;
+  disallowedTools?: string[];
   env?: Record<string, string | undefined>;
   extraArgs?: Record<string, string | null>;
   hooks?: BridgeSessionHooks;
@@ -823,6 +824,100 @@ describe("bridge", () => {
         });
         expect(queries[0].getContextUsage).toHaveBeenCalledTimes(2);
       });
+    } finally {
+      await stopBridgeThread({ bridge, queries, threadId });
+      bridge.restore();
+    }
+  });
+
+  it("asks Claude Code before 2.1.304 for no context usage: it would hold back hook answers (#3718)", async () => {
+    const bridge = createBridgeJsonRpcTestHarness(handleLine);
+    const queries: ControlledClaudeQuery[] = [];
+    queryMock.mockImplementation(() => {
+      const query = createControlledClaudeQuery();
+      queries.push(query);
+      return query;
+    });
+    const threadId = "thread-old-claude-context";
+    try {
+      await startBridgeThread({ bridge, threadId });
+      bridge.sendRequest(
+        3,
+        "turn/start",
+        canonicalTurnParams({
+          threadId,
+          input: [{ type: "text", text: "hi" }],
+        }),
+      );
+      await readNextPrompt(getLatestQueryCall());
+      await bridge.waitForResponse(3);
+      queries[0].emit({
+        type: "system",
+        subtype: "init",
+        claude_code_version: "2.1.303",
+        session_id: threadId,
+      } as unknown as SDKMessage);
+      queries[0].emit(createSuccessfulResultMessage(threadId));
+      // The same result starts the MCP check right after the capture would.
+      await vi.waitFor(() =>
+        expect(queries[0].mcpServerStatus).toHaveBeenCalled(),
+      );
+      expect(queries[0].getContextUsage).not.toHaveBeenCalled();
+    } finally {
+      await stopBridgeThread({ bridge, queries, threadId });
+      bridge.restore();
+    }
+  });
+
+  it("sends a running tool's progress as an empty delta batch, never a subagent retry (#3600)", async () => {
+    const bridge = createBridgeJsonRpcTestHarness(handleLine);
+    const queries: ControlledClaudeQuery[] = [];
+    queryMock.mockImplementation(() => {
+      const query = createControlledClaudeQuery();
+      queries.push(query);
+      return query;
+    });
+    const threadId = "thread-tool-heartbeat";
+    try {
+      await startBridgeThread({ bridge, threadId });
+      const progress = {
+        type: "tool_progress",
+        tool_use_id: "toolu_1-heartbeat-0",
+        tool_name: "Bash",
+        parent_tool_use_id: "toolu_1",
+        elapsed_time_seconds: 30,
+        heartbeat: true,
+        uuid: "00000000-0000-4000-8000-000000000002",
+        session_id: threadId,
+      } as const;
+      queries[0].emit(progress);
+      queries[0].emit({
+        ...progress,
+        subagent_retry: {
+          agent_id: "agent-1",
+          attempt: 1,
+          max_retries: 10,
+          retry_delay_ms: 1_000,
+          error_status: 529,
+          error_category: "overloaded",
+        },
+      });
+      await bridge.flushWork();
+      expect(
+        bridge.messages.filter(
+          (message) =>
+            message.method === "thread/delta" &&
+            isRecord(message.params) &&
+            Array.isArray(message.params.deltas) &&
+            message.params.deltas.length === 0,
+        ),
+      ).toEqual([
+        {
+          jsonrpc: "2.0",
+          method: "thread/delta",
+          params: { threadId, deltas: [] },
+        },
+      ]);
     } finally {
       await stopBridgeThread({ bridge, queries, threadId });
       bridge.restore();
@@ -3907,7 +4002,106 @@ describe("bridge", () => {
     }
   });
 
-  it("applies turn model, reasoning, memory, workflow, and subagent settings live", async () => {
+  it("hides native subagents and restarts Claude before the next turn when the setting changes", async () => {
+    const bridge = createBridgeJsonRpcTestHarness(handleLine);
+    const queries: ControlledClaudeQuery[] = [];
+    queryMock.mockImplementation(() => {
+      const query = createControlledClaudeQuery();
+      queries.push(query);
+      return query;
+    });
+    const threadId = "thread-subagent-setting";
+    const subagentTurn = (text: string, providerSubagentsEnabled: boolean) =>
+      canonicalTurnParams({
+        threadId,
+        providerThreadId: threadId,
+        input: [{ type: "text", text }],
+        providerOptions: { providerSubagentsEnabled },
+      });
+
+    try {
+      bridge.sendRequest(1, "thread/start", {
+        threadId,
+        cwd: "/tmp/worktree",
+        instructionMode: "append",
+        options: {
+          permissionMode: "accept-edits",
+          permissionScope: "workspace",
+          approvalReviewer: "user",
+          permissionEscalation: "ask",
+          instructions: "test",
+          providerOptions: {
+            workflowsEnabled: false,
+            providerSubagentsEnabled: false,
+          },
+        },
+      });
+      await bridge.waitForResponse(1);
+      const hooks = getLatestQueryOptions().hooks;
+      expect(getLatestQueryOptions().disallowedTools).toEqual(
+        expect.arrayContaining(["Agent", "Task"]),
+      );
+      // The hook still denies a call that slips through, and names the setting.
+      await expect(
+        invokeBridgeHooks(
+          hooks?.PreToolUse,
+          {
+            hook_event_name: "PreToolUse",
+            tool_name: "Task",
+            tool_input: {},
+            tool_use_id: "tool-hidden-task",
+            session_id: "session-1",
+            transcript_path: "/tmp/transcript.jsonl",
+            cwd: "/tmp/worktree",
+          },
+          "tool-hidden-task",
+        ),
+      ).resolves.toContainEqual({
+        continue: true,
+        hookSpecificOutput: expect.objectContaining({
+          permissionDecision: "deny",
+          permissionDecisionReason:
+            expect.stringContaining("subagentsDisabled"),
+        }),
+      });
+
+      bridge.sendRequest(2, "turn/start", subagentTurn("same setting", false));
+      await readNextPrompt(getLatestQueryCall());
+      await bridge.waitForResponse(2);
+      expect(queries).toHaveLength(1);
+      queries[0]?.emit(createSuccessfulResultMessage(threadId));
+      await bridge.flushWork();
+
+      bridge.sendRequest(3, "turn/start", subagentTurn("subagents on", true));
+      await bridge.flushWork();
+      expect(queries).toHaveLength(2);
+      expect(queries[0]?.close).toHaveBeenCalled();
+      expect(getLatestQueryOptions()).toMatchObject({ resume: threadId });
+      expect(getLatestQueryOptions().disallowedTools).not.toContain("Agent");
+      expect(getLatestQueryOptions().disallowedTools).not.toContain("Task");
+      expect(
+        getLatestQueryOptions().env?.CLAUDE_CODE_WEB_FETCH_AGENT,
+      ).toBeUndefined();
+      await expect(readNextPromptText(getLatestQueryCall())).resolves.toBe(
+        "subagents on",
+      );
+      await bridge.waitForResponse(3);
+    } finally {
+      bridge.sendRequest(4, "thread/stop", {
+        threadId,
+        providerThreadId: threadId,
+        intent: "interrupt",
+        activeTurnId: null,
+      });
+      await bridge.flushWork();
+      queries.at(-1)?.finish();
+      await bridge.waitForResponse(4);
+      queries.forEach((query) => query.finish());
+      bridge.restore();
+    }
+  });
+
+  it("applies turn model, reasoning, memory, and workflow settings live", async () => {
     const bridge = createBridgeJsonRpcTestHarness(handleLine);
     const queries: ControlledClaudeQuery[] = [];
     queryMock.mockImplementation(() => {
@@ -3962,7 +4156,6 @@ describe("bridge", () => {
           providerOptions: {
             workflowsEnabled: true,
             memoryEnabled: false,
-            providerSubagentsEnabled: false,
           },
         },
       });
@@ -3979,29 +4172,6 @@ describe("bridge", () => {
         ultracode: false,
       });
 
-      for (const toolName of ["Agent", "Task"]) {
-        const toolUseId = `tool-disabled-${toolName.toLowerCase()}`;
-        const disabledSubagentOutputs = await invokeBridgeHooks(
-          hooks.PreToolUse,
-          {
-            hook_event_name: "PreToolUse",
-            tool_name: toolName,
-            tool_input: {},
-            tool_use_id: toolUseId,
-            session_id: "session-1",
-            transcript_path: "/tmp/transcript.jsonl",
-            cwd: "/tmp/worktree",
-          },
-          toolUseId,
-        );
-        expect(disabledSubagentOutputs).toContainEqual(
-          expect.objectContaining({
-            hookSpecificOutput: expect.objectContaining({
-              permissionDecision: "deny",
-            }),
-          }),
-        );
-      }
       const enabledWorkflowOutputs = await invokeBridgeHooks(
         hooks.PreToolUse,
         {

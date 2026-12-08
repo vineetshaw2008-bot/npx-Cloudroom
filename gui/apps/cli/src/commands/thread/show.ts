@@ -28,6 +28,7 @@ import {
 import { Command } from "commander";
 import { action } from "../../action.js";
 import { CLI_READ_TIMEOUT_MS, createCliRoomSdk } from "../../client.js";
+import { resolveExplicitIdFlag } from "../../context-env.js";
 import {
   fetchEnvironmentInfo,
   printEnvironmentInfo,
@@ -38,7 +39,13 @@ import {
   outputJson,
   requireThreadIdOrSelf,
 } from "../helpers.js";
-import { cloudIssue, cloudIssueText, type CloudIssue } from "./helpers.js";
+import {
+  cloudIssue,
+  cloudIssueText,
+  fetchLocalExecution,
+  type CloudIssue,
+  type ExecutionSummary,
+} from "./helpers.js";
 import { fetchThreadPendingTodos, printPendingTodos } from "./pending-todos.js";
 
 const DEFAULT_JSON_EVENT_LIMIT = 100;
@@ -57,6 +64,8 @@ interface ShowFlags {
   gitDiff?: boolean;
   json?: boolean;
   pr?: boolean;
+  project?: string;
+  requestId?: string;
   self?: boolean;
   workStatus?: boolean;
 }
@@ -69,8 +78,6 @@ interface LogFlags {
   limit?: string;
   self?: boolean;
 }
-
-type ExecutionSummary = { model: string; reasoningLevel: string } | null;
 
 interface PullRequestOutcome {
   message?: string;
@@ -96,7 +103,11 @@ async function loadExecutionInfo(
   sdk: RoomSdk,
   thread: Thread,
   signal: AbortSignal,
-): Promise<{ cloud: CloudIssue | null; execution: ExecutionSummary }> {
+): Promise<{
+  cloud: CloudIssue | null;
+  execution: ExecutionSummary;
+  executionError?: string;
+}> {
   try {
     if (thread.executionTarget === "cloud") {
       const st = await sdk.cloudroom.threadStatus(thread.id, signal);
@@ -105,19 +116,18 @@ async function loadExecutionInfo(
         cloud: cloudIssue(st),
       };
     }
-    const opts = await sdk.threads.defaultExecutionOptions({
-      threadId: thread.id,
-      signal,
-    });
     return {
-      execution: opts
-        ? { model: opts.model, reasoningLevel: opts.reasoningLevel }
-        : null,
+      execution: await fetchLocalExecution(sdk, thread.id, signal),
       cloud: null,
     };
   } catch (err) {
     if (err instanceof RoomRequestTimeoutError) throw err;
-    return { execution: null, cloud: null };
+    // Say why instead of a bare null, which reads like a thread with no model (#3764).
+    return {
+      execution: null,
+      cloud: null,
+      executionError: getErrorMessage(err),
+    };
   }
 }
 
@@ -260,6 +270,7 @@ function renderPullRequest(prState: PullRequestOutcome | null): void {
 function renderThreadHeader(
   thread: Thread,
   execution: ExecutionSummary,
+  executionError: string | undefined,
   envInfo: ThreadEnvironmentInfo | null,
   prState: PullRequestOutcome | null,
   cloudNote: string | null,
@@ -278,6 +289,11 @@ function renderThreadHeader(
     console.log(
       `  Model: ${execution.model} (effort: ${execution.reasoningLevel})`,
     );
+    if (execution.permissionMode) {
+      console.log(`  Permission mode: ${execution.permissionMode}`);
+    }
+  } else if (executionError) {
+    console.log(`  Model: unavailable (${executionError})`);
   }
   if (thread.parentThreadId) console.log(`  Parent: ${thread.parentThreadId}`);
   if (thread.archivedAt !== null) {
@@ -361,6 +377,46 @@ function resolveLogFormat(opts: LogFlags): ThreadTimelineTextFormat {
   return "minimal";
 }
 
+/** A spawn's request ID, looked up without spawning, so a lost spawn answer can be checked before another provider is
+ *  tried (#3556). */
+async function showRequestLookup(
+  sdk: RoomSdk,
+  id: string | undefined,
+  opts: ShowFlags & { requestId: string },
+): Promise<void> {
+  if (id !== undefined || opts.self) {
+    throw new Error("Cannot combine --request-id with a thread ID or --self.");
+  }
+  const projectId = resolveExplicitIdFlag({
+    flagName: "--project flag",
+    value: opts.project,
+  });
+  if (!projectId) throw new Error("--request-id requires --project <id>.");
+  const { requestId } = opts;
+  const found = await sdk.threads.experimental_findByRequestId({
+    projectId,
+    requestId,
+  });
+  if (outputJson(opts, { requestId, projectId, ...found })) return;
+  if (found.state === "created") {
+    console.log(
+      `Request ID ${requestId} made thread @thread:${found.threadId} (${found.thread?.status}). Details: room-cli thread show ${found.threadId}`,
+    );
+  } else if (found.state === "creating") {
+    console.log(
+      `Cloudroom is still creating the thread for request ID ${requestId}${found.threadId ? ` (${found.threadId})` : ""}. Check again in a few seconds.`,
+    );
+  } else if (found.state === "deleted") {
+    console.log(
+      `Request ID ${requestId} made thread ${found.threadId}, which was deleted. A spawn with this request ID is refused; give the next one a new ID.`,
+    );
+  } else {
+    console.log(
+      `Request ID ${requestId} made no thread in project ${projectId}, and Cloudroom is not making one.`,
+    );
+  }
+}
+
 async function fetchEventChunk(
   sdk: RoomSdk,
   threadId: string,
@@ -424,6 +480,11 @@ export function registerShowCommand(
     .command("show [id]")
     .description("Show thread details and pull request status")
     .option("--self", "Target the current thread (from ROOM_THREAD_ID)")
+    .option(
+      "--request-id <id>",
+      "Instead of a thread ID: say whether a spawn with this request ID made a thread, without spawning (needs --project)",
+    )
+    .option("--project <id>", "Project of the --request-id spawn")
     .option("--json", "Print machine-readable JSON output")
     .option("--work-status", "Include work status (git state) in output")
     .option("--git-diff", "Include git diff in output")
@@ -444,6 +505,16 @@ export function registerShowCommand(
     )
     .action(
       action(async (id: string | undefined, opts: ShowFlags) => {
+        if (opts.requestId !== undefined) {
+          return showRequestLookup(
+            createCliRoomSdk(getUrl(), CLI_READ_TIMEOUT_MS),
+            id,
+            { ...opts, requestId: opts.requestId },
+          );
+        }
+        if (opts.project !== undefined) {
+          throw new Error("--project is only used with --request-id.");
+        }
         const threadId = requireThreadIdOrSelf(id, opts);
         const sdk = createCliRoomSdk(getUrl(), CLI_READ_TIMEOUT_MS);
         const thread = await sdk.threads.get({ threadId });
@@ -539,6 +610,9 @@ export function registerShowCommand(
           const payload: Record<string, unknown> = {
             thread,
             execution: execInfo.execution,
+            ...(execInfo.executionError
+              ? { executionError: execInfo.executionError }
+              : {}),
             ...(execInfo.cloud ? { cloud: execInfo.cloud } : {}),
             environment: jsonEnv
               ? {
@@ -573,6 +647,7 @@ export function registerShowCommand(
         renderThreadHeader(
           thread,
           execInfo.execution,
+          execInfo.executionError,
           envInfo,
           prOutcome,
           cloudIssueText(effectiveCloud),

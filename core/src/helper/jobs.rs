@@ -145,7 +145,8 @@ pub(super) const READ_ONLY_OLD_KEYS: &str = r##"(regex #"/bb-app\.[^/]+/access\.
 const ASK: &str = "on run argv\nactivate\ndisplay dialog (item 1 of argv) with title \"Cloudroom\" buttons {\"Allow\", \"Allow for this sandbox\", \"Deny\"} default button \"Deny\" cancel button \"Deny\" with icon caution giving up after 300\nreturn button returned of result\nend run";
 
 const OFF: &str = "Mac access is off.";
-const LIMITED: &str = "This sandbox has only the API keys picked for its Cloud loop, so it can't use the Mac. Do not retry. If the loop needs the Mac, the user can give it all secrets in its Secrets row. That applies from its next run.";
+const LIMITED: &str = "This sandbox has only the API keys picked for its Cloud loop, so it can't use the Mac. Do not retry. If the loop needs the Mac, turn on Mac access in its loop settings (or `room-cli loop update ID --allow-mac`). That applies from its next run.";
+const NO_MAC: &str = "Mac access is turned off for this Cloud loop. Do not retry. If the loop needs the Mac, turn on Mac access in its loop settings (or `room-cli loop update ID --allow-mac`). That applies from its next run.";
 const ENVIRONMENT: &str = "This thread runs in a named Cloud environment, which keeps its logins and API keys apart from the Mac's, so it can't use the Mac. Do not retry. If the work needs the Mac, the user can run it in a Local thread or in a Cloud thread in the Default environment.";
 const UNCONFIRMED_KEYS: &str = "The Mac could not confirm this sandbox's API keys with Cloudroom, so the command did not run. Try again.";
 const BAD_COPY: &str = "This copy has a name or place the Mac cannot use, so nothing was copied.";
@@ -154,15 +155,18 @@ const UNCONTAINED: &str =
 
 type Key = (String, String);
 
-/// Why the website's row keeps a sandbox off the Mac, or None (`Jobs::limited`). The Mac holds every key, Default's
-/// GitHub login and every project's `.env` files, so only a row it found with every key (no list, ADR 0342) in the
-/// Default environment (a null `environment`, ADR 20261201-163000) allows. The website also gives a named environment an
-/// empty list, which older helpers refuse; the environment's own reason comes first here. An answer without both
-/// fields, as from an older website, is unconfirmed.
+/// Why the website's row keeps a sandbox off the Mac, or None (`Jobs::limited`). A named Cloud environment
+/// (non-null `environment`, ADR 20261201-163000) never uses the Mac. Otherwise `allow_mac` (when the website sends it)
+/// decides independently of `secrets`; older websites without `allow_mac` fall back to `secrets == null` (ADR 0342).
 pub(super) fn scope(answer: &Value) -> Result<Option<&'static str>> {
     let (Some(secrets), Some(environment)) = (answer.get("secrets"), answer.get("environment"))
     else {
         return Err(Error::value("Unconfirmed sandbox scope"));
+    };
+    let allow_mac = match answer.get("allow_mac") {
+        None => None,
+        Some(Value::Bool(v)) => Some(*v),
+        Some(_) => return Err(Error::value("Unconfirmed sandbox scope")),
     };
     if answer["found"] != json!(true)
         || !(secrets.is_null() || secrets.is_array())
@@ -172,6 +176,8 @@ pub(super) fn scope(answer: &Value) -> Result<Option<&'static str>> {
     }
     Ok(if !environment.is_null() {
         Some(ENVIRONMENT)
+    } else if let Some(allowed) = allow_mac {
+        (!allowed).then_some(NO_MAC)
     } else if !secrets.is_null() {
         Some(LIMITED)
     } else {
@@ -804,6 +810,40 @@ fn computer_name() -> String {
     name.chars().take(64).collect()
 }
 
+/// True when `ioreg -r -d1 -c IOPMrootDomain` shows a closed laptop lid that puts the Mac to sleep (so Dark Wake /
+/// Power Nap doesn't advertise a closed laptop as available, while desktop Macs and docked clamshell mode stay on).
+#[cfg_attr(not(target_os = "macos"), allow(dead_code))]
+pub(super) fn clamshell_sleeping(ioreg: &str) -> bool {
+    let (mut closed, mut sleeps) = (false, false);
+    for line in ioreg.lines() {
+        let line = line.trim();
+        if line.contains("\"AppleClamshellState\"") && line.ends_with("= Yes") {
+            closed = true;
+        } else if line.contains("\"AppleClamshellCausesSleep\"") && line.ends_with("= Yes") {
+            sleeps = true;
+        }
+    }
+    closed && sleeps
+}
+
+async fn lid_asleep() -> bool {
+    if !cfg!(target_os = "macos") {
+        return false;
+    }
+    let output = tokio::time::timeout(
+        Duration::from_secs(2),
+        tokio::process::Command::new("/usr/sbin/ioreg")
+            .args(["-r", "-d1", "-c", "IOPMrootDomain"])
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .output(),
+    )
+    .await;
+    output.ok().and_then(|res| res.ok()).is_some_and(|out| {
+        out.status.success() && clamshell_sleeping(&String::from_utf8_lossy(&out.stdout))
+    })
+}
+
 /// This user's login shell, as `pwd.getpwuid(os.getuid()).pw_shell`.
 fn login_shell() -> Option<String> {
     unsafe extern "C" {
@@ -1263,6 +1303,13 @@ impl Jobs {
     async fn follow(self: Arc<Self>, core: Core, device: String) {
         let mut delay = 2;
         while self.wanted.lock().unwrap().contains(&core.key) {
+            if lid_asleep().await {
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_secs(5)) => {}
+                    _ = self.shared.nudge.notified() => {}
+                }
+                continue;
+            }
             let mut opened = false;
             let result = self.stream(&core, &device, &mut opened).await;
             if opened {
@@ -1270,7 +1317,7 @@ impl Jobs {
             }
             if let Err(error) = result {
                 delay = (delay * 2).min(30);
-                // A new sandbox refuses this Mac until it pairs; pair here instead of backing off until the preview loop does.
+                // A new sandbox or `event: pair` wake asks this Mac to pair before reconnecting.
                 if matches!(error, Error::Http(403))
                     && let Ok(key) = net::identity(&self.folder)
                     && core
@@ -1283,12 +1330,14 @@ impl Jobs {
                         .await
                         .is_ok()
                 {
-                    delay = 1;
+                    delay = if opened { 0 } else { 1 };
                 }
             }
-            tokio::select! { // Check now wakes this wait.
-                _ = tokio::time::sleep(Duration::from_secs(delay)) => {}
-                _ = self.shared.nudge.notified() => {}
+            if delay > 0 {
+                tokio::select! { // Check now wakes this wait.
+                    _ = tokio::time::sleep(Duration::from_secs(delay)) => {}
+                    _ = self.shared.nudge.notified() => {}
+                }
             }
         }
     }
@@ -1299,8 +1348,13 @@ impl Jobs {
         device: &str,
         opened: &mut bool,
     ) -> Result<()> {
+        let os = if cfg!(target_os = "macos") {
+            "macos"
+        } else {
+            "linux"
+        };
         let url = format!(
-            "{}/v1/mac/jobs?device={device}&boot={}&fetch=true&name={}",
+            "{}/v1/mac/jobs?device={device}&boot={}&fetch=true&name={}&os={os}&standby=true",
             core.url,
             self.shared.boot,
             quote_url(&self.name)
@@ -1350,11 +1404,19 @@ impl Jobs {
                     match event.as_deref() {
                         Some("job") => self.take(core, device, data),
                         Some("cancel") => self.cancel(data["id"].as_str().unwrap_or_default()),
+                        Some("ping") => {
+                            if lid_asleep().await {
+                                return Ok(());
+                            }
+                            self.pong(core, device, data["id"].as_str().unwrap_or_default());
+                        }
+                        Some("pair") => return Err(Error::Http(403)),
                         _ => {}
                     }
                 } else if line.starts_with(':')
                     && (self.enabled().is_none()
-                        || !self.wanted.lock().unwrap().contains(&core.key))
+                        || !self.wanted.lock().unwrap().contains(&core.key)
+                        || lid_asleep().await)
                 {
                     return Ok(());
                 }
@@ -1364,6 +1426,21 @@ impl Jobs {
             }
         }
         Ok(())
+    }
+
+    /// Answers Core's liveness probe without running anything on this Mac.
+    fn pong(&self, core: &Core, device: &str, id: &str) {
+        if id.is_empty() {
+            return;
+        }
+        let (shared, headers) = (self.shared.clone(), core.headers.clone());
+        let url = format!("{}/v1/mac/results/{}", core.url, quote_url(id));
+        let body = json!({"device": device, "state": "pong"});
+        tokio::spawn(async move {
+            let _ = shared
+                .control(&url, Some(&body), None, &headers, Duration::from_secs(5))
+                .await;
+        });
     }
 
     /// Starts a job from the stream. Until it ends, a stop for it is kept (see cancel).

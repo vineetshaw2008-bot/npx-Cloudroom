@@ -696,6 +696,17 @@ describe("buildCodexConfig", () => {
     expect(JSON.stringify(config)).not.toContain("tools.web_search");
   });
 
+  it("turns off the Codex app's browser and computer-use plugins", () => {
+    expect(configFor(FULL_OPTIONS)).toMatchObject({
+      "plugins.browser@openai-bundled.enabled": false,
+      "plugins.chrome@openai-bundled.enabled": false,
+      "plugins.chrome-dev@openai-bundled.enabled": false,
+      "plugins.chrome-internal@openai-bundled.enabled": false,
+      "plugins.computer-use@openai-bundled.enabled": false,
+      "plugins.unified-computer-use@openai-bundled.enabled": false,
+    });
+  });
+
   it("disables Codex memory recall and generation", () => {
     expect(configFor({ ...FULL_OPTIONS, memoryEnabled: false })).toMatchObject({
       "memories.generate_memories": false,
@@ -979,7 +990,27 @@ describe("private data deny profile", () => {
       ":workspace_roots": { ".": "write" },
       "/data/auth.json": "deny",
       "/data/cloudroom.json": "deny",
+      "/data/config.json": "deny",
+      "/data/env.json": "deny",
+      "/data/plugins/accounts/antigravity": "deny",
+      "/data/plugins/accounts/antigravity-local-backup.json": "deny",
+      "/data/plugins/accounts/antigravity-mac-cloud": "deny",
+      "/data/plugins/provider-cloudroom-agent/bridge-data/pi-home": "deny",
+      "/data/plugins/provider-uncensored/bridge-data/pi-home": "deny",
     });
+  });
+
+  it("adds nothing in Full access, so Codex never runs bwrap to start it (#3622)", () => {
+    expect(
+      usesPrivateDataDenyProfile(
+        buildCodexConfig({
+          threadId: "bb-thread-1",
+          additionalWorkspaceWriteRoots: [],
+          gitWritableRoots: [],
+          options: { ...FULL_OPTIONS, envVars },
+        }),
+      ),
+    ).toBe(false);
   });
 
   it("adds nothing on Windows or without a data folder", () => {

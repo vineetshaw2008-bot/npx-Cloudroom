@@ -3,6 +3,10 @@ import { createHash } from "node:crypto";
 import { mkdir, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { promisify } from "node:util";
+import {
+  HARNESS_SWITCH_CONTINUE_TEXT,
+  THREAD_HARNESS_SWITCH_OPERATION,
+} from "@cloudroom/domain";
 import type { RoomPluginApi } from "@cloudroom/plugin-sdk";
 import { z } from "zod";
 import {
@@ -327,6 +331,27 @@ export function memoryText(notes: string[], runs?: string): string {
   return `${past}${runs ? `${past ? "\n" : "\n\n"}Every past run, with its thread and status: \`${runs}\`` : ""}\n\n${NOTE_ASK}`;
 }
 
+/** The newest note in a thread's last 10 replies. A late message after the run's report, such as a background command's,
+ *  leaves the note in an earlier reply (#3563); Cloud loops read back the same way. */
+async function recentNote(
+  room: AgentRunApi,
+  threadId: string,
+): Promise<string | null> {
+  const rows = (await room.sdk.threads.events?.list({
+    threadId,
+    types: ["item/completed"],
+    experimental_itemKinds: ["agentMessage"],
+    order: "desc",
+    limit: "10",
+  })) as { data?: { item?: { text?: string } } }[] | undefined;
+  return lastNote(
+    (rows ?? [])
+      .map((row) => row.data?.item?.text ?? "")
+      .reverse()
+      .join("\n"),
+  );
+}
+
 /** The newest notes from the loop's earlier runs, dated. A run whose reply can't be read is skipped. Failed, skipped,
  *  or note-less runs don't push older notes out (#1777): up to 100 runs are scanned, their replies read in parallel
  *  batches sized to the notes still missing, until 20 notes are found. */
@@ -347,7 +372,9 @@ async function pastNotes(
           const reply = await room.sdk.threads.output?.({
             threadId: run.threadId!,
           });
-          const note = lastNote(reply?.output ?? "");
+          const note =
+            lastNote(reply?.output ?? "") ??
+            (await recentNote(room, run.threadId!));
           return (
             note &&
             `${new Date(run.startedAt).toISOString().slice(0, 10)}: ${note}`
@@ -843,7 +870,9 @@ type TurnEvent = {
     requestId?: string;
     retryOfRequestId?: string;
     queuedMessageId?: string;
-    input?: unknown[];
+    input?: { type?: string; text?: string; visibility?: string }[];
+    operation?: string;
+    metadata?: { resend?: unknown };
   };
 };
 
@@ -856,7 +885,8 @@ const queuedSentId = (id: string, content: unknown[]) => {
 
 /** The thread's root turns in its newest turn events, newest first, with how each ended (null while it runs) and the
  *  IDs of what it took: each request Core accepted into it, and the queued row it delivered with the content it carried
- *  (#1100). A retry, such as one after a plan limit, adds the request it re-runs (#2763). `sent` gives one request's. */
+ *  (#1100). A retry, such as one after a plan limit, adds the request it re-runs (#2763), and a switch to another agent
+ *  with resend, or a retry of its message, adds what the switch resumed (#3682). `sent` gives one request's. */
 export async function threadTurns(
   room: AgentRunApi,
   threadId: string,
@@ -872,6 +902,7 @@ export async function threadTurns(
         "turn/completed",
         "turn/input/accepted",
         "client/turn/requested",
+        "system/operation",
       ],
       order: "desc",
       limit: "100",
@@ -891,27 +922,82 @@ export async function threadTurns(
     const { queuedMessageId, input = [] } = requests.get(id) ?? {};
     return queuedMessageId ? [id, queuedSentId(queuedMessageId, input)] : [id];
   };
-  const turns = events.flatMap(({ type, scope: { turnId } }) => {
-    if (type !== "turn/started" || !turnId || kids.has(turnId)) return [];
-    const end = events.find(
-      (e) => e.type === "turn/completed" && e.scope.turnId === turnId,
-    );
-    const took = events.flatMap((e) =>
+  const took = (turnId: string) =>
+    events.flatMap((e) =>
       e.type === "turn/input/accepted" &&
       e.scope.turnId === turnId &&
       e.data.clientRequestId
         ? [e.data.clientRequestId]
         : [],
     );
-    // A request read without its record could map to another run: incomplete evidence reports nothing.
-    const ids = took.some((id) => !requests.has(id))
+  const ended = (turnId: string) => {
+    const end = events.find(
+      (e) => e.type === "turn/completed" && e.scope.turnId === turnId,
+    );
+    return end ? (end.data.status ?? "") : null;
+  };
+  // A request read without its record could map to another run: incomplete evidence reports nothing.
+  const turnIds = (turnId: string) => {
+    const ids = took(turnId);
+    return ids.some((id) => !requests.has(id)) ? [] : ids.flatMap(linked);
+  };
+  const resend = (id: string | undefined) =>
+    requests
+      .get(id)
+      ?.input?.some(
+        (block) =>
+          block.type === "text" &&
+          block.visibility === "agent-only" &&
+          block.text === HARNESS_SWITCH_CONTINUE_TEXT,
+      );
+  function linked(id: string): string[] {
+    const original = requests.get(id)?.retryOfRequestId;
+    const ids = original ? [...sent(id), ...sent(original)] : sent(id);
+    const switched = [original, id].find(resend);
+    return switched ? [...ids, ...resumed(switched)] : ids;
+  }
+  // A switch with resend resumes the newest request before it: the turn that took it, or the request alone if it was
+  // refused before a turn started. A turn that completed, or a switch or request outside the window, resumes nothing.
+  const resumes = new Map<string, string[]>();
+  function resumed(message: string): string[] {
+    const known = resumes.get(message);
+    if (known) return known;
+    resumes.set(message, []); // Malformed events that loop back resume nothing.
+    const at = events.findIndex(
+      (e) => e.type === "client/turn/requested" && e.data.requestId === message,
+    );
+    const switchAt = events.findIndex(
+      (e, i) =>
+        i > at &&
+        e.type === "system/operation" &&
+        e.data.operation === THREAD_HARNESS_SWITCH_OPERATION &&
+        e.data.metadata?.resend === true,
+    );
+    const before =
+      switchAt < 0
+        ? undefined
+        : events.find(
+            (e, i) => i > switchAt && e.type === "client/turn/requested",
+          )?.data.requestId;
+    const turnId = events.find(
+      (e) =>
+        e.type === "turn/input/accepted" && e.data.clientRequestId === before,
+    )?.scope.turnId;
+    const ids = !before
       ? []
-      : took.flatMap((id) => {
-          const original = requests.get(id)!.retryOfRequestId;
-          return original ? [...sent(id), ...sent(original)] : sent(id);
-        });
-    return [{ ids, ended: end ? (end.data.status ?? "") : null }];
-  });
+      : !turnId
+        ? linked(before)
+        : kids.has(turnId) || ended(turnId) === "completed"
+          ? []
+          : turnIds(turnId);
+    resumes.set(message, ids);
+    return ids;
+  }
+  const turns = events.flatMap(({ type, scope: { turnId } }) =>
+    type !== "turn/started" || !turnId || kids.has(turnId)
+      ? []
+      : [{ ids: turnIds(turnId), ended: ended(turnId) }],
+  );
   return { turns, sent };
 }
 

@@ -5,7 +5,7 @@ import { Input } from "@cloudroom/shared-ui/input";
 import { Button } from "@cloudroom/shared-ui/button";
 import { Textarea } from "@cloudroom/shared-ui/textarea";
 import type { CHANGED as ChangedChannel, directorRpc } from "../server.js";
-import { DEFAULT_GOAL, type Lesson } from "./learn.js";
+import { DEFAULT_GOAL, isAutonomous, type Lesson } from "./learn.js";
 
 export type View = StandardSchemaV1InferOutput<(typeof directorRpc)["get"]["output"]>;
 export type Config = View["config"];
@@ -98,7 +98,7 @@ export function Prompt({ value, fallback, rows, max, className = "", reset = "ou
     <div className="space-y-1.5">
       <Textarea rows={rows} maxLength={max} value={draft} onChange={(event) => setDraft(event.target.value)} onBlur={() => commit(draft)} className={`font-mono text-xs ${className}`} />
       {value !== fallback ? (
-        <Button variant={reset} size="sm" onClick={() => commit(fallback)}>
+        <Button variant={reset} size="sm" onMouseDown={(event) => event.preventDefault()} onClick={() => commit(fallback)}>
           Reset to default
         </Button>
       ) : null}
@@ -132,8 +132,6 @@ export function Minutes({ value, className = "", onSave }: { value: number; clas
   );
 }
 
-export const MAX_THREADS_MIN = 1;
-export const MAX_THREADS_MAX = 20;
 export const COMPACT_MIN = 30;
 export const COMPACT_MAX = 95;
 export const COMPACT_PRESETS: ReadonlyArray<number> = [30, 50, 70, 85];
@@ -174,37 +172,6 @@ export function CompactPercent({ value, disabled = false, className = "", onSave
         if (event.key === "Enter") commit();
       }}
     />
-  );
-}
-
-/** Compact − N + stepper for how many stopped threads a ping can check and unblock at once. */
-export function MaxThreads({ value, onSave }: { value: number; onSave(next: number): void }) {
-  const step = (delta: number) => {
-    const next = Math.min(MAX_THREADS_MAX, Math.max(MAX_THREADS_MIN, value + delta));
-    if (next !== value) onSave(next);
-  };
-  return (
-    <span className="inline-flex h-7 items-center rounded-full bg-state-hover px-1">
-      <button
-        type="button"
-        aria-label="Decrease max threads per ping"
-        disabled={value <= MAX_THREADS_MIN}
-        onClick={() => step(-1)}
-        className="flex size-5 cursor-pointer items-center justify-center rounded-full text-sm leading-none text-muted-foreground hover:bg-state-active hover:text-foreground disabled:cursor-default disabled:opacity-40 disabled:hover:bg-transparent disabled:hover:text-muted-foreground"
-      >
-        −
-      </button>
-      <span className="min-w-6 text-center font-medium tabular-nums text-foreground">{value}</span>
-      <button
-        type="button"
-        aria-label="Increase max threads per ping"
-        disabled={value >= MAX_THREADS_MAX}
-        onClick={() => step(1)}
-        className="flex size-5 cursor-pointer items-center justify-center rounded-full text-sm leading-none text-muted-foreground hover:bg-state-active hover:text-foreground disabled:cursor-default disabled:opacity-40 disabled:hover:bg-transparent disabled:hover:text-muted-foreground"
-      >
-        +
-      </button>
-    </span>
   );
 }
 
@@ -323,45 +290,50 @@ export function useSettings() {
   return { view, save, run, scan, reset, forget, updateLesson, addLesson, busy: action !== null, resetting: action === "reset", switching, error };
 }
 
-/** How well taught the Director is, in numbers and one sentence. */
+/** How well taught the Director is, in numbers and one sentence (ADR 20261205-123329). */
 export function taught(view: View) {
   const known = view.learned;
-  if (!view.config.learning) return { on: false, asking: false, earlyAutonomous: false, done: 0, goal: DEFAULT_GOAL, note: "Off. It acts on its own and remembers no corrections." };
-  if (known === null) return { on: false, asking: false, earlyAutonomous: false, done: 0, goal: DEFAULT_GOAL, note: "Sign in to Cloudroom to teach the Director. Lessons are saved with your account." };
-  const done = Math.min(known.reviewed, known.goal);
-  const earlyAutonomous = view.config.autonomous && done < known.goal;
-  const asking = !view.config.autonomous && done < known.goal;
-  const note = earlyAutonomous
-    ? "Acting on its own (graduated early). Still learns from your corrections."
-    : view.waiting
-      ? "It is waiting for your answer in its thread."
-      : asking
-        ? "It asks before it acts. Approve or correct it in its thread."
-        : "Taught. It acts on its own and still learns from your corrections.";
-  return { on: true, asking, earlyAutonomous, done, goal: known.goal, note: `${note} ${known.approved} right first time, ${known.lessons.length} lesson${known.lessons.length === 1 ? "" : "s"}.` };
+  if (!view.config.learning) {
+    return { on: false, asking: false, showProgress: false, count: 0, goal: DEFAULT_GOAL, note: "Off. It acts on its own and remembers no corrections." };
+  }
+  if (known === null) {
+    return { on: false, asking: false, showProgress: false, count: 0, goal: DEFAULT_GOAL, note: "Sign in to Cloudroom to teach the Director. Lessons are saved with your account." };
+  }
+  const asking = !isAutonomous(view.config, known);
+  const showProgress = asking && known.reviewed < known.goal && known.lessons.length < known.goal;
+  const count = showProgress ? known.reviewed : known.lessons.length;
+  const note = view.waiting
+    ? "It is waiting for your answer in its thread."
+    : asking
+      ? "It asks before it acts. Approve or correct it in its thread."
+      : "Acting on its own. Still learns from your corrections.";
+  return { on: true, asking, showProgress, count, goal: known.goal, note };
 }
 
-/** The meter: "12 / 30 turns taught", a bar, and what it means right now. `onSkip` stops waiting for an answer. */
+/** The meter: "12 / 30 learnings" while graduating, or uncapped "47 learnings" once autonomous or past 30. */
 export function Meter({ view, onSkip, onAskFirst }: { view: View; onSkip(): void; onAskFirst?: () => void }) {
-  const { on, earlyAutonomous, done, goal, note } = taught(view);
+  const { on, asking, showProgress, count, goal, note } = taught(view);
+  const unit = !showProgress && count === 1 ? "learning" : "learnings";
   return (
     <div>
       <div className="flex items-baseline gap-2">
         <span className={`text-[22px] font-semibold leading-none tabular-nums tracking-[-0.02em] ${on ? "text-foreground" : "text-subtle-foreground"}`}>
-          {done} / {goal}
+          {showProgress ? `${count} / ${goal}` : count}
         </span>
-        <span className="text-[13px] text-muted-foreground">turns taught</span>
+        <span className="text-[13px] text-muted-foreground">{unit}</span>
       </div>
-      <div className="mt-2.5 h-1.5 overflow-hidden rounded-full bg-state-active" role="progressbar" aria-label="Turns taught" aria-valuemin={0} aria-valuemax={goal} aria-valuenow={done}>
-        <div className="h-full rounded-full transition-[width] duration-500" style={{ width: `${(100 * done) / goal}%`, background: view.config.color || "var(--primary)" }} />
-      </div>
+      {showProgress ? (
+        <div className="mt-2.5 h-1.5 overflow-hidden rounded-full bg-state-active" role="progressbar" aria-label="Learnings" aria-valuemin={0} aria-valuemax={goal} aria-valuenow={count}>
+          <div className="h-full rounded-full transition-[width] duration-500" style={{ width: `${(100 * count) / goal}%`, background: view.config.color || "var(--primary)" }} />
+        </div>
+      ) : null}
       <p className="mt-2 text-xs leading-relaxed text-muted-foreground">
         {note}
         {view.waiting ? (
           <button type="button" onClick={onSkip} className="ml-1.5 cursor-pointer font-medium text-foreground underline-offset-2 hover:underline">
             Skip it
           </button>
-        ) : earlyAutonomous && onAskFirst ? (
+        ) : on && !asking && onAskFirst ? (
           <button type="button" onClick={onAskFirst} className="ml-1.5 cursor-pointer font-medium text-foreground underline-offset-2 hover:underline">
             Ask first again
           </button>

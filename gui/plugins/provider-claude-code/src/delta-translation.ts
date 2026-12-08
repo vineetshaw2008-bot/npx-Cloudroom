@@ -382,6 +382,8 @@ interface ClaudeTurnMirror {
 
 interface ClaudeThreadDialectState {
   mirror: ClaudeTurnMirror;
+  /** True when the turn opened on input acceptance before any provider output arrived. */
+  awaitingProviderOutput: boolean;
   cumulativeTokens: ThreadEventTokenUsageBreakdown;
   latestRequestContextTokens: number | undefined;
   latestProviderCheckpointId: string | undefined;
@@ -393,11 +395,15 @@ interface ClaudeThreadDialectState {
   selectedModel: string | null;
   selectedModelContextWindow: number | null;
   suppressUnacceptedTurnStart: boolean;
+  /** A follow-up came in after the last turn opened: Claude may run it as its own turn (#3518). */
+  followUpQueued: boolean;
   /** This turn showed reply text, so a hook stop after it is not a silent turn (#1036). */
   turnReplied: boolean;
   openCompaction: { segment: number } | undefined;
   openThinkingChannels: Set<string>;
   startedTools: Map<string, ClaudeClassifiedTool>;
+  /** This turn's tool uses, kept after their result: Claude can move a Bash to the background and send its task_started after the result (#3600). */
+  forwardedToolUseIds: Set<string>;
   tasksById: ClaudeTaskMap;
   taskPlan: ClaudeTaskPlanState;
 }
@@ -405,6 +411,7 @@ interface ClaudeThreadDialectState {
 function createThreadState(): ClaudeThreadDialectState {
   return {
     mirror: { turnOpen: false, pendingInputs: 0, segment: 0 },
+    awaitingProviderOutput: false,
     cumulativeTokens: ZERO_TOKEN_USAGE,
     latestRequestContextTokens: undefined,
     latestProviderCheckpointId: undefined,
@@ -414,10 +421,12 @@ function createThreadState(): ClaudeThreadDialectState {
     selectedModel: null,
     selectedModelContextWindow: null,
     suppressUnacceptedTurnStart: false,
+    followUpQueued: false,
     turnReplied: false,
     openCompaction: undefined,
     openThinkingChannels: new Set(),
     startedTools: new Map(),
+    forwardedToolUseIds: new Set(),
     tasksById: new Map(),
     taskPlan: new Map(),
   };
@@ -456,6 +465,8 @@ export function createClaudeDeltaTranslator(
       return;
     }
     state.suppressUnacceptedTurnStart = false;
+    state.followUpQueued = false;
+    state.awaitingProviderOutput = false;
     state.mirror.turnOpen = true;
     state.mirror.segment += 1;
     state.mirror.pendingInputs = 0;
@@ -465,14 +476,17 @@ export function createClaudeDeltaTranslator(
     state.armedHardRateLimitRejection = undefined;
     state.openThinkingChannels.clear();
     state.startedTools.clear();
+    state.forwardedToolUseIds.clear();
   }
 
   function mirrorCloseTurn(state: ClaudeThreadDialectState): void {
     state.mirror.turnOpen = false;
+    state.awaitingProviderOutput = false;
     state.armedHardRateLimitRejection = undefined;
     state.assistantError = undefined;
     state.openThinkingChannels.clear();
     state.startedTools.clear();
+    state.forwardedToolUseIds.clear();
   }
 
   function withMirror(
@@ -488,6 +502,7 @@ export function createClaudeDeltaTranslator(
           break;
         case "turn.open":
           mirrorOpenTurn(state);
+          state.awaitingProviderOutput = false;
           break;
         case "turn.boundary":
           if (
@@ -522,11 +537,16 @@ export function createClaudeDeltaTranslator(
     return deltas;
   }
 
-  function isTurnStartSuppressed(state: ClaudeThreadDialectState): boolean {
+  function isTurnStartSuppressed(
+    state: ClaudeThreadDialectState,
+    topLevelOutput = false,
+  ): boolean {
     return (
       state.suppressUnacceptedTurnStart &&
       !state.mirror.turnOpen &&
-      state.mirror.pendingInputs === 0
+      state.mirror.pendingInputs === 0 &&
+      // Claude replying to a follow-up it held past a failed turn (#3518).
+      !(topLevelOutput && state.followUpQueued)
     );
   }
 
@@ -745,7 +765,8 @@ export function createClaudeDeltaTranslator(
       event,
       tasks: state.tasksById,
       turnStartSuppressed: isTurnStartSuppressed(state),
-      hasForwardedToolUse: (toolUseId) => state.startedTools.has(toolUseId),
+      hasForwardedToolUse: (toolUseId) =>
+        state.forwardedToolUseIds.has(toolUseId),
     });
     if (taskDeltas !== null) {
       return withMirror(state, taskDeltas);
@@ -786,10 +807,10 @@ export function createClaudeDeltaTranslator(
       return unexpectedSdkEventDeltas(event, context);
     }
     const message = parsedMessage.data;
-    if (isTurnStartSuppressed(state)) {
+    const parentToolCallId = context?.parentToolCallId;
+    if (isTurnStartSuppressed(state, parentToolCallId === undefined)) {
       return [];
     }
-    const parentToolCallId = context?.parentToolCallId;
     if (parentToolCallId === undefined && message.error !== undefined) {
       state.assistantError = message.error;
     }
@@ -933,6 +954,7 @@ export function createClaudeDeltaTranslator(
         sandboxEnabled,
       });
       state.startedTools.set(toolUse.id, classified);
+      state.forwardedToolUseIds.add(toolUse.id);
       deltas.push({
         kind: "item.open",
         key: { providerItemId: toolUse.id, ...parentRefField },
@@ -958,10 +980,10 @@ export function createClaudeDeltaTranslator(
       return unexpectedSdkEventDeltas(event, context);
     }
     const message = parsedMessage.data;
-    if (isTurnStartSuppressed(state)) {
+    const parentToolCallId = context?.parentToolCallId;
+    if (isTurnStartSuppressed(state, parentToolCallId === undefined)) {
       return [];
     }
-    const parentToolCallId = context?.parentToolCallId;
     const parentRefField = parentToolCallId
       ? { parentRef: parentToolCallId }
       : {};
@@ -1034,7 +1056,7 @@ export function createClaudeDeltaTranslator(
     if (toolResults.length === 0) {
       return [];
     }
-    if (!state.mirror.turnOpen) {
+    if (!state.mirror.turnOpen || state.awaitingProviderOutput) {
       return unexpectedSdkEventDeltas(event, context);
     }
     const parentToolCallId = context?.parentToolCallId;
@@ -1101,8 +1123,9 @@ export function createClaudeDeltaTranslator(
     const resultCanClaimPendingInput =
       message.origin === undefined || message.origin.kind === "human";
     if (
-      !state.mirror.turnOpen &&
-      (state.mirror.pendingInputs === 0 || !resultCanClaimPendingInput)
+      (!state.mirror.turnOpen && state.mirror.pendingInputs === 0) ||
+      (!resultCanClaimPendingInput &&
+        (!state.mirror.turnOpen || state.awaitingProviderOutput))
     ) {
       return [];
     }
@@ -1378,9 +1401,19 @@ export function createClaudeDeltaTranslator(
   function acceptInput(
     threadId: string,
     clientRequestId: ClientTurnRequestId,
+    options?: { openTurn?: boolean },
   ): ThreadDelta[] {
     const state = stateFor({ threadId });
     state.suppressUnacceptedTurnStart = false;
+    if (options?.openTurn === true && !state.mirror.turnOpen) {
+      const deltas = withMirror(state, [
+        { kind: "turn.open" },
+        { kind: "input.accepted", clientRequestId },
+      ]);
+      state.awaitingProviderOutput = true;
+      return deltas;
+    }
+    if (state.mirror.turnOpen) state.followUpQueued = true;
     return withMirror(state, [{ kind: "input.accepted", clientRequestId }]);
   }
 
@@ -1408,6 +1441,8 @@ export function createClaudeDeltaTranslator(
   ): ThreadDelta[] {
     const state = stateFor({ threadId });
     const deltas: ThreadDelta[] = [];
+    // Claude ended or was stopped: a follow-up it held never runs.
+    state.followUpQueued = false;
     if (
       state.mirror.turnOpen ||
       (includeUnopenedTurn && state.mirror.pendingInputs > 0)

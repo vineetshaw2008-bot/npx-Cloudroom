@@ -949,6 +949,7 @@ export const threadListQuerySchema = z.object({
   originKind: threadOriginKindSchema.optional(),
   originPluginId: z.string().min(1).optional(),
   includeHidden: z.enum(["true", "false"]).optional(),
+  includeMentionableHidden: z.enum(["true", "false"]).optional(),
   limit: z.string().regex(/^\d+$/).optional(),
   offset: z.string().regex(/^\d+$/).optional(),
 });
@@ -989,6 +990,8 @@ export const threadCountQuerySchema = z.object({
   archivedOnly: z.enum(["true", "false"]).optional(),
   /** Count hidden threads too; omitted/false counts visible threads only. */
   includeHidden: z.enum(["true", "false"]).optional(),
+  /** Also count mentionable hidden root threads (Director) alongside visible ones. */
+  includeMentionableHidden: z.enum(["true", "false"]).optional(),
 });
 export type ThreadCountQuery = z.infer<typeof threadCountQuerySchema>;
 
@@ -1010,6 +1013,26 @@ export const threadCountResponseSchema = z.object({
     .optional(),
 });
 export type ThreadCountResponse = z.infer<typeof threadCountResponseSchema>;
+
+/** A spawn's request ID, looked up without spawning, so a caller whose spawn answer was lost can tell (#3556). */
+export const threadRequestLookupQuerySchema = z.object({
+  projectId: z.string().min(1),
+  requestId: z.string().regex(/^[a-zA-Z0-9_-]{1,64}$/),
+});
+export type ThreadRequestLookupQuery = z.infer<
+  typeof threadRequestLookupQuerySchema
+>;
+
+/**
+ * `created`: the request made `thread` in this project. `creating`: a create with it still runs; `threadId` once its
+ * row exists. `deleted`: it made `threadId`, since deleted; a spawn with it is refused. `none`: no thread in this
+ * project has it and no create with it runs.
+ */
+export type ThreadRequestLookupResponse = {
+  state: "created" | "creating" | "deleted" | "none";
+  threadId: string | null;
+  thread: ThreadResponse | null;
+};
 
 /**
  * One thread currently occupying capacity — canonical status `starting` or
@@ -1262,6 +1285,7 @@ export const threadConversationOutlineResponseSchema = z
   .object({
     items: z.array(threadConversationOutlineItemSchema),
     maxSeq: z.number().int().nonnegative(),
+    senderTitles: z.record(z.string(), z.string()).optional(),
   })
   .strict();
 export type ThreadConversationOutlineResponse = z.infer<

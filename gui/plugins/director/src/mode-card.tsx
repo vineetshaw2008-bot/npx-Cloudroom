@@ -1,7 +1,7 @@
 import { useState } from "react";
 import type { PluginMessageDirectiveProps } from "@cloudroom/plugin-sdk/app";
 import { Icon } from "@cloudroom/shared-ui/icon";
-import { DEFAULT_GOAL } from "./learn.js";
+import { DEFAULT_GOAL, isAutonomous } from "./learn.js";
 import { Glyph, message, useDirector } from "./parts.js";
 
 const DEFAULT_TINT = "#a78bfa";
@@ -35,11 +35,10 @@ export function DirectorModeCard({ attributes }: PluginMessageDirectiveProps) {
 
   const learned = view.learned;
   const goal = learned?.goal ?? DEFAULT_GOAL;
-  const done = Math.min(learned?.reviewed ?? 0, goal);
+  const done = learned?.reviewed ?? 0;
   const lessonCount = learned?.lessons.filter((l) => !l.disabled).length ?? 0;
-  const maxThreads = view.config.maxThreads;
-  const alreadyAutonomous =
-    !view.config.learning || view.config.autonomous || (learned !== null && learned.reviewed >= goal);
+  const alreadyAutonomous = isAutonomous(view.config, learned);
+  const progressText = done < goal ? `${done} / ${goal}` : `${lessonCount} learning${lessonCount === 1 ? "" : "s"}`;
   const dismissed = localDismissed || view.modeDismissed.includes(cardKey);
 
   const onGraduate = () => {
@@ -71,7 +70,7 @@ export function DirectorModeCard({ attributes }: PluginMessageDirectiveProps) {
         <span>
           Staying in ask-first mode (
           <strong className="font-medium tabular-nums text-foreground">
-            {done} / {goal}
+            {progressText}
           </strong>
           ). Ask anytime if you want me to act on my own early.
         </span>
@@ -82,7 +81,7 @@ export function DirectorModeCard({ attributes }: PluginMessageDirectiveProps) {
   const rows = [
     {
       title: "Act on its own",
-      detail: `Checks up to ${maxThreads} stopped ${maxThreads === 1 ? "thread" : "threads"} per ping and sends messages without asking first.`,
+      detail: "Checks one stopped thread per ping and sends messages without asking first.",
     },
     {
       title: lessonCount > 0 ? `Keep all ${lessonCount} ${lessonCount === 1 ? "lesson" : "lessons"}` : "Keep learning from you",
@@ -145,7 +144,7 @@ export function DirectorModeCard({ attributes }: PluginMessageDirectiveProps) {
             <span>
               Graduating early at{" "}
               <strong className="font-medium tabular-nums text-foreground">
-                {done} / {goal}
+                {progressText}
               </strong>{" "}
               · Switch back anytime in settings
             </span>

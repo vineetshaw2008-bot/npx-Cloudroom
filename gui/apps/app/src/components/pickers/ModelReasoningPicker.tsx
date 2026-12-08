@@ -1,4 +1,5 @@
 import {
+  Fragment,
   useCallback,
   useEffect,
   useId,
@@ -75,6 +76,11 @@ import {
 } from "@cloudroom/shared-ui/option-display";
 import { type PickerOption } from "./OptionPicker";
 import { ModelPickerHarnessStrip, useEdgeFade } from "./ModelPickerHarnessStrip";
+import {
+  UncensoredGateDialog,
+  checkUncensoredGate,
+  type UncensoredGateState,
+} from "./UncensoredGateDialog";
 import { PickerLoadingRows } from "./PickerLoadingRows";
 import {
   MissingModelsNote,
@@ -82,6 +88,7 @@ import {
   restartProviderModels,
   useRoutedHostId,
 } from "./ModelUnavailable";
+import { isLocalCapableProvider, LocalModelInstaller } from "./LocalModelInstaller";
 import { useProviderLogin } from "@/components/settings/ProviderLoginButton";
 import type { ModelPickerOption } from "./model-picker-option";
 import { searchPickerOptions } from "./picker-search";
@@ -181,23 +188,23 @@ export function buildModelNavRows({
   isSearching: boolean;
   showMoreModels: boolean;
 }): ModelNavRow[] {
-  const rows: ModelNavRow[] = modelOptions.map((option): ModelNavRow => ({
+  const toRow = (option: ModelPickerOption): ModelNavRow => ({
     kind: "model",
     option,
-  }));
-  if (moreModelOptions.length === 0) return rows;
-
-  if (isSearching) {
-    for (const option of moreModelOptions) rows.push({ kind: "model", option });
-    return rows;
-  }
+  });
+  // Local models come first: among hundreds of models they are otherwise hard to find.
+  const isLocal = (option: ModelPickerOption) => option.localOnly === true;
+  const rows = [
+    ...modelOptions.filter(isLocal),
+    ...moreModelOptions.filter(isLocal),
+    ...modelOptions.filter((option) => !isLocal(option)),
+  ].map(toRow);
+  const more = moreModelOptions.filter((option) => !isLocal(option));
+  if (isSearching) return [...rows, ...more.map(toRow)];
+  if (more.length === 0) return rows;
 
   rows.push({ kind: "more-toggle" });
-  if (showMoreModels) {
-    for (const option of moreModelOptions) {
-      rows.push({ kind: "model", option });
-    }
-  }
+  if (showMoreModels) rows.push(...more.map(toRow));
   return rows;
 }
 
@@ -239,6 +246,8 @@ interface ModelReasoningPickerProps {
   modal?: boolean;
   align?: "start" | "center" | "end";
   disabled?: boolean;
+  /** True while the thread is switching to another harness or starting a new Cloud session. */
+  switching?: boolean;
   lockModelSelection?: boolean;
   /**
    * An existing thread's picker: every model pick, on any provider tab, reports the provider too.
@@ -289,6 +298,7 @@ export function ModelReasoningPicker({
   modal = true,
   align = "start",
   disabled,
+  switching = false,
   lockModelSelection = false,
   onSelectModel,
   extraChoice,
@@ -439,13 +449,20 @@ export function ModelReasoningPicker({
   const { base: triggerModelBase, tag: triggerModelTag } =
     splitModelLabelTag(triggerModelLabel);
 
+  const effectiveDisabled = Boolean(disabled || switching);
   const selectedReasoningOption = reasoningOptions.find(
     (r) => r.value === reasoningValue,
   );
   const reasoningLabel = selectedReasoningOption?.label ?? "Effort";
   const showEffortControl =
-    hasSelectedModel && !modelIsLoading && reasoningOptions.length > 0;
-  if (effortOpen && (!showEffortControl || disabled)) {
+    !switching &&
+    hasSelectedModel &&
+    !modelIsLoading &&
+    reasoningOptions.length > 1;
+  if (open && effectiveDisabled) {
+    setOpen(false);
+  }
+  if (effortOpen && (!showEffortControl || effectiveDisabled)) {
     setEffortOpen(false);
   }
 
@@ -629,9 +646,11 @@ export function ModelReasoningPicker({
       ? speedTiers.find((tier) => tier.id === activeTier)
       : undefined;
 
+  const [showLocalInstaller, setShowLocalInstaller] = useState(false);
   const resetBrowseState = useCallback(() => {
     setPreviewProviderId(null);
     setShowMoreModels(false);
+    setShowLocalInstaller(false);
     setSearchQuery("");
     setActiveIndex(-1);
   }, []);
@@ -684,16 +703,40 @@ export function ModelReasoningPicker({
     ],
   );
 
-  const handleProviderSelect = useCallback(
-    (providerId: string) => {
+  const [uncensoredGate, setUncensoredGate] = useState<UncensoredGateState | null>(null);
+  const uncensoredReqRef = useRef(0);
+  const uncensoredReadyRef = useRef(false);
+  const applyProviderSelect = useCallback(
+    (providerId: string, forcePreview = false) => {
       onSelectedProviderChange?.(providerId);
       const nextPreviewProviderId =
-        open && providerId !== selectedProviderId ? providerId : null;
+        (open || forcePreview) && providerId !== selectedProviderId ? providerId : null;
       setPreviewProviderId(nextPreviewProviderId);
+      setShowLocalInstaller(false);
       setSearchQuery("");
       setActiveIndex(-1);
     },
     [onSelectedProviderChange, open, selectedProviderId],
+  );
+  const handleProviderSelect = useCallback(
+    (providerId: string) => {
+      const reqId = ++uncensoredReqRef.current;
+      if (providerId !== "uncensored") {
+        applyProviderSelect(providerId);
+        return;
+      }
+      void checkUncensoredGate().then((result) => {
+        if (uncensoredReqRef.current !== reqId) return;
+        if (result === "ready") {
+          uncensoredReadyRef.current = true;
+          applyProviderSelect(providerId);
+        } else {
+          setOpen(false);
+          setUncensoredGate(result);
+        }
+      });
+    },
+    [applyProviderSelect],
   );
 
   const handleReasoningSelect = useCallback(
@@ -719,7 +762,7 @@ export function ModelReasoningPicker({
         triggerRef.current?.closest("[data-split-pane-id]") ?? null;
       const caretPane = caretComposer?.closest("[data-split-pane-id]") ?? null;
       return {
-        disabled: disabled ?? false,
+        disabled: effectiveDisabled,
         isFocusedPane,
         isSplitPane,
         isPrimaryComposer:
@@ -736,12 +779,12 @@ export function ModelReasoningPicker({
           caretComposer === null && isEditableKeyboardTarget(target),
       };
     },
-    [disabled, isFocusedPane, isSplitPane],
+    [effectiveDisabled, isFocusedPane, isSplitPane],
   );
   const anyMenuOpen = open || effortOpen;
   useAppCommandContext(
     "modelPickerOpen",
-    commandShortcutsEnabled && anyMenuOpen && !disabled,
+    commandShortcutsEnabled && anyMenuOpen && !effectiveDisabled,
   );
   const ownsCycleChord = (target: EventTarget | null): boolean =>
     commandShortcutsEnabled &&
@@ -786,10 +829,14 @@ export function ModelReasoningPicker({
     (index, { target }) => {
       if (lockModelSelection || !ownsCycleChord(target)) return false;
       if (canSwitchProviders && onSelectedProviderChange !== undefined) {
+        const cycleOptions =
+          uncensoredReadyRef.current || selectedProviderId === "uncensored"
+            ? providerOptions
+            : providerOptions.filter((option) => option.value !== "uncensored");
         const next =
           index === 0
-            ? nextCycleValue(providerOptions, selectedProviderId)
-            : previousCycleValue(providerOptions, selectedProviderId);
+            ? nextCycleValue(cycleOptions, selectedProviderId)
+            : previousCycleValue(cycleOptions, selectedProviderId);
         if (next !== null) {
           handleProviderSelect(next);
         }
@@ -835,7 +882,7 @@ export function ModelReasoningPicker({
       event.ctrlKey ||
       event.metaKey ||
       event.shiftKey ||
-      disabled ||
+      effectiveDisabled ||
       !showEffortControl ||
       isPreviewing ||
       (event.key !== "ArrowLeft" && event.key !== "ArrowRight")
@@ -913,10 +960,12 @@ export function ModelReasoningPicker({
     : selectedModelLoadFailed
       ? selectedModelLoadErrorText
       : triggerModelLabel;
-  const triggerTitle = [
-    `${selectedProviderLabel}: ${triggerTitleModelLabel}`,
-    selectedSpeedTier ? ` (${selectedSpeedTier.label} mode)` : "",
-  ].join("");
+  const triggerTitle = switching
+    ? `Switching to ${selectedProviderLabel}: ${triggerTitleModelLabel}…`
+    : [
+        `${selectedProviderLabel}: ${triggerTitleModelLabel}`,
+        selectedSpeedTier ? ` (${selectedSpeedTier.label} mode)` : "",
+      ].join("");
   const halfClassName = cn(
     OPTION_BASE_CLASS_NAME,
     OPTION_INTERACTIVE_CLASS_NAME,
@@ -924,19 +973,19 @@ export function ModelReasoningPicker({
     "h-full rounded-none px-2 first:rounded-l-lg last:rounded-r-lg",
     muted && OPTION_MUTED_CLASS_NAME,
     muted && "font-normal",
-    disabled && "cursor-default disabled:opacity-100",
+    effectiveDisabled && "cursor-default disabled:opacity-100",
   );
   const chevronColorClassName = muted
     ? "text-subtle-foreground/75"
     : "text-muted-foreground";
-  const chevron = disabled ? null : (
+  const chevron = effectiveDisabled ? null : (
     <Icon
       name="ChevronDown"
       className={cn("size-3.5 shrink-0", chevronColorClassName)}
     />
   );
   const showReasoningStepper =
-    !disabled && !isPreviewing && reasoningOptions.length > 1;
+    !effectiveDisabled && !isPreviewing && reasoningOptions.length > 1;
   // Every level shares one grid cell so the label keeps the widest level's
   // width and the step buttons stay put between clicks.
   const reasoningLabels = showReasoningStepper
@@ -949,17 +998,36 @@ export function ModelReasoningPicker({
       variant="ghost"
       size="sm"
       aria-label={
-        toggleShortcut
-          ? `Provider and model (${toggleShortcut.label})`
-          : "Provider and model"
+        switching
+          ? hasSelectedModel
+            ? `Switching to ${triggerModelBase}`
+            : "Switching agent"
+          : toggleShortcut
+            ? `Provider and model (${toggleShortcut.label})`
+            : "Provider and model"
       }
+      aria-busy={switching || undefined}
+      data-switching={switching ? "true" : undefined}
       aria-keyshortcuts={toggleShortcut?.ariaKeyshortcuts}
-      disabled={disabled}
+      disabled={effectiveDisabled}
       onKeyDown={handleReasoningArrowKeyDown}
       className={cn(halfClassName, "min-w-0 shrink")}
     >
       <span className={OPTION_TRIGGER_CONTENT_CLASS_NAME} title={triggerTitle}>
-        {modelIsLoading ? (
+        {switching ? (
+          <>
+            <Icon
+              name="Spinner"
+              className="size-3.5 shrink-0 animate-spin text-muted-foreground"
+              aria-hidden
+            />
+            <span className="min-w-0 truncate animate-shine text-subtle-foreground">
+              {hasSelectedModel
+                ? `Switching to ${triggerModelBase}…`
+                : "Switching agent…"}
+            </span>
+          </>
+        ) : modelIsLoading ? (
           <>
             {TriggerIcon ? (
               <TriggerIcon className="size-4 shrink-0" />
@@ -990,7 +1058,7 @@ export function ModelReasoningPicker({
         ) : TriggerIcon ? (
           <TriggerIcon className="size-4 shrink-0" />
         ) : null}
-        {modelIsLoading ? null : (
+        {switching || modelIsLoading ? null : (
           <>
             <span
               className={cn(
@@ -1010,7 +1078,7 @@ export function ModelReasoningPicker({
       </span>
       {showEffortControl ? null : chevron}
       <AppCommandShortcutHint
-        shortcut={disabled ? null : toggleShortcut}
+        shortcut={effectiveDisabled ? null : toggleShortcut}
         className="ml-1"
       />
     </Button>
@@ -1023,7 +1091,7 @@ export function ModelReasoningPicker({
       size="sm"
       aria-label={`Reasoning effort: ${reasoningLabel}`}
       aria-keyshortcuts={reasoningShortcut?.ariaKeyshortcuts}
-      disabled={disabled}
+      disabled={effectiveDisabled}
       onKeyDown={handleReasoningArrowKeyDown}
       className={cn(halfClassName, "min-w-0 shrink-[0.001] rounded-r-lg")}
     >
@@ -1056,10 +1124,22 @@ export function ModelReasoningPicker({
     >
       {modelPart}
       {providerLogin.drawer}
+      <UncensoredGateDialog
+        gate={uncensoredGate}
+        inRouter={inRouter}
+        onClose={() => setUncensoredGate(null)}
+        onGateChange={setUncensoredGate}
+        onConfirmed={() => {
+          uncensoredReadyRef.current = true;
+          setUncensoredGate(null);
+          setOpen(true);
+          applyProviderSelect("uncensored", true);
+        }}
+      />
       {showEffortControl ? (
         <>
           <span aria-hidden className="h-4 w-px shrink-0 bg-foreground/10" />
-          {disabled ? (
+          {effectiveDisabled ? (
             effortTrigger
           ) : (
             <ReasoningEffortMenu
@@ -1090,7 +1170,7 @@ export function ModelReasoningPicker({
     </div>
   );
 
-  if (disabled) {
+  if (effectiveDisabled) {
     return renderSplit(trigger);
   }
 
@@ -1218,6 +1298,36 @@ export function ModelReasoningPicker({
                         label="Loading models"
                         rowDataAttribute="data-model-loading-row"
                       />
+                    ) : showLocalInstaller ||
+                      (activeProviderId === "acp-hermes-agent" &&
+                        !isSearching &&
+                        activeModelOptions.length === 1 &&
+                        activeMoreModelOptions.length === 0 &&
+                        activeModelOptions[0]?.value === "acp-default" &&
+                        activeModelOptions[0]?.label === "Agent default") ? (
+                      <LocalModelInstaller
+                        providerId={activeProviderId}
+                        providerLabel={activeProviderLabel}
+                        {...(providerRouting ? { routing: providerRouting } : {})}
+                        onDownloaded={(modelId) => {
+                          setShowLocalInstaller(false);
+                          handleModelSelect(modelId);
+                        }}
+                        {...(showLocalInstaller
+                          ? { onBack: () => setShowLocalInstaller(false) }
+                          : activeProvider?.signInCommand
+                            ? {
+                                onSignIn: () => {
+                                  setOpen(false);
+                                  loginProviderId.current = activeProviderId;
+                                  providerLogin.start(
+                                    activeProvider.signInCommand!,
+                                    activeProviderLabel,
+                                  );
+                                },
+                              }
+                            : {})}
+                      />
                     ) : hasActiveModelOptions ? (
                       <>
                         {navRows.map((row, index) => {
@@ -1237,23 +1347,36 @@ export function ModelReasoningPicker({
                             );
                           }
                           const option = row.option;
+                          const next = navRows[index + 1];
+                          const endsLocalModels =
+                            option.localOnly === true &&
+                            next !== undefined &&
+                            !(next.kind === "model" && next.option.localOnly);
                           return (
-                            <MenuRowButton
-                              key={option.value}
-                              id={domId}
-                              role={showSearchInput ? "option" : undefined}
-                              isActive={active}
-                              label={stripModelBrandPrefix(
-                                option.label,
-                                activeBrandPrefix,
-                              )}
-                              qualifier={option.routeProviderId}
-                              selected={
-                                !isPreviewing && option.value === modelValue
-                              }
-                              disabled={previewSelectionBlocked}
-                              onClick={() => handleModelSelect(option.value)}
-                            />
+                            <Fragment key={option.value}>
+                              <MenuRowButton
+                                id={domId}
+                                role={showSearchInput ? "option" : undefined}
+                                isActive={active}
+                                label={stripModelBrandPrefix(
+                                  option.label,
+                                  activeBrandPrefix,
+                                )}
+                                qualifier={option.routeProviderId}
+                                local={option.localOnly === true}
+                                selected={
+                                  !isPreviewing && option.value === modelValue
+                                }
+                                disabled={previewSelectionBlocked}
+                                onClick={() => handleModelSelect(option.value)}
+                              />
+                              {endsLocalModels ? (
+                                <div
+                                  aria-hidden
+                                  className="mx-2 my-1 h-px shrink-0 bg-foreground/[0.08]"
+                                />
+                              ) : null}
+                            </Fragment>
                           );
                         })}
                         {isSearching && navRows.length === 0 ? (
@@ -1303,10 +1426,33 @@ export function ModelReasoningPicker({
                         {...(activeProvider?.signInHint === undefined
                           ? {}
                           : { signInHint: activeProvider.signInHint })}
+                        onDownloaded={(modelId) => handleModelSelect(modelId)}
                       />
                     )}
                   </div>
                 )}
+
+                {!lockModelSelection &&
+                !activeModelIsLoading &&
+                hasActiveModelOptions &&
+                !showLocalInstaller &&
+                isLocalCapableProvider(activeProviderId) &&
+                !(
+                  activeProviderId === "acp-hermes-agent" &&
+                  activeModelOptions.length === 1 &&
+                  activeMoreModelOptions.length === 0 &&
+                  activeModelOptions[0]?.value === "acp-default" &&
+                  activeModelOptions[0]?.label === "Agent default"
+                ) ? (
+                  <button
+                    type="button"
+                    onClick={() => setShowLocalInstaller(true)}
+                    className="flex shrink-0 items-center gap-1.5 border-t border-foreground/[0.07] px-3 py-2 text-left text-xs text-muted-foreground transition-colors hover:bg-state-hover hover:text-foreground"
+                  >
+                    <Icon name="Download" className="size-3.5 shrink-0" aria-hidden />
+                    <span>Download local model…</span>
+                  </button>
+                ) : null}
 
                 {lockModelSelection || activeModelIsLoading ? null : (
                   <MissingModelsNote
@@ -1433,9 +1579,12 @@ function MenuRowButton({
   isActive,
   id,
   role,
+  local = false,
 }: {
   label: string;
   qualifier?: string;
+  /** A model on this computer: marked green so it stands out. */
+  local?: boolean;
   selected: boolean;
   disabled?: boolean;
   onClick: () => void;
@@ -1470,11 +1619,19 @@ function MenuRowButton({
         className="truncate"
         title={qualifier ? `${label} · ${qualifier}` : label}
       >
+        {local ? (
+          <span
+            aria-hidden
+            className="mr-2 inline-block size-1.5 rounded-full bg-success align-middle"
+          />
+        ) : null}
         {base}
         {tag ? (
           <span className="ml-1.5 text-subtle-foreground">{tag}</span>
         ) : null}
-        {qualifier ? (
+        {local ? (
+          <span className="ml-1.5 text-diff-added">Local</span>
+        ) : qualifier ? (
           <span className="ml-1.5 text-subtle-foreground">{qualifier}</span>
         ) : null}
       </span>

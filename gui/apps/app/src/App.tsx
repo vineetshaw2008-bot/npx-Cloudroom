@@ -11,6 +11,7 @@ import { AppLayout } from "./components/layout/AppLayout";
 import { CloudroomAccountPanels } from "./components/CloudroomAccountPanels";
 import { Onboarding } from "./components/Onboarding";
 import { StarPrompt } from "./components/StarPrompt";
+import { StrikeWarning } from "./components/StrikeWarning";
 import { PlanLoops } from "./components/PlanLoops";
 import { Wrapped } from "./components/Wrapped";
 import { MoveToApplicationsPrompt } from "./components/MoveToApplicationsPrompt";
@@ -36,6 +37,7 @@ import { usePluginFrontendBoot } from "./hooks/usePluginFrontendBoot";
 import { markRouteContentPainted } from "./lib/route-content-paint";
 import { useRememberPluginNavPanelChrome } from "@/lib/plugin-nav-panel-chrome";
 import { useWebSocket } from "./hooks/useWebSocket";
+import { useGlobalVoiceRecordingRecovery } from "./hooks/useVoiceInput";
 import {
   AUTH_CALLBACK_ROUTE_PATH,
   CLOUD_CREDITS_SETTINGS_PATH,
@@ -422,6 +424,7 @@ function PluginsRoute() {
 
 export function App() {
   useWebSocket();
+  useGlobalVoiceRecordingRecovery();
   useDesktopThemeSync();
   useEffect(watchMacosDesktopZoom, []);
   useAppTheme();
@@ -453,6 +456,7 @@ export function App() {
               <CreditsExplainer />
               <PlanLoops />
               <StarPrompt />
+              <StrikeWarning />
               <Wrapped />
               <PartnerCard />
               <CallTicket />

@@ -67,6 +67,8 @@ import {
   type ThreadPluginMetadataResponse,
   type ThreadQueuedMessageListResponse,
   type ThreadResponse,
+  type ThreadRequestLookupQuery,
+  type ThreadRequestLookupResponse,
   type ThreadRunningResponse,
   type ThreadSearchQuery,
   type ThreadSearchResponse,
@@ -149,6 +151,7 @@ export interface ThreadListArgs {
   sectionId?: string;
   hasParent?: boolean;
   includeHidden?: boolean;
+  includeMentionableHidden?: boolean;
   limit?: number;
   offset?: number;
   originKind?: ThreadListQuery["originKind"];
@@ -170,6 +173,7 @@ export interface ThreadCountArgs {
   archivedOnly?: boolean;
   groupBy?: ThreadCountGroupBy;
   hostId?: string;
+  includeMentionableHidden?: boolean;
   parentThreadId?: string;
   projectId?: string;
   providerId?: string;
@@ -188,6 +192,9 @@ export interface ThreadGetArgs {
 export type ThreadGetResult = ThreadResponse | ThreadWithIncludesResponse;
 export type ThreadCountResult = ThreadCountResponse;
 export type ThreadRunningResult = ThreadRunningResponse;
+export interface ThreadRequestLookupArgs extends ThreadRequestLookupQuery {
+  signal?: AbortSignal;
+}
 export type ThreadListResult = ThreadListResponse;
 export type ThreadSearchResult = ThreadSearchResponse;
 export type ThreadResolveMentionsResult = ResolveThreadMentionsResponse;
@@ -518,6 +525,10 @@ export interface ThreadsArea {
   messageForkPoint(args: ThreadStatusArgs & { sequence: number }): Promise<{ exact: boolean; sequence: number | null }>;
   defaultExecutionOptions(args: ThreadStatusArgs): Promise<ThreadDefaultExecutionOptionsResult>;
   delete(args: ThreadDeleteArgs): Promise<ThreadDeleteResult>;
+  /** What a spawn's request ID made in a project, without spawning (#3556). */
+  experimental_findByRequestId(
+    args: ThreadRequestLookupArgs,
+  ): Promise<ThreadRequestLookupResponse>;
   editMessage(args: ThreadEditMessageArgs): Promise<ThreadEditMessageResult>;
   events: ThreadEventsArea;
   fork(args: ThreadForkArgs): Promise<ThreadForkResult>;
@@ -761,10 +772,18 @@ export function createThreadsArea({ transport }: CreateSdkAreaArgs): ThreadsArea
         ...(input?.parentThreadId !== undefined ? { parentThreadId: input.parentThreadId } : {}),
         ...(input?.groupBy !== undefined ? { groupBy: input.groupBy } : {}),
         ...(input?.archivedOnly ? { archivedOnly: "true" } : {}),
+        ...(input?.includeMentionableHidden ? { includeMentionableHidden: "true" } : {}),
       };
       return transport.readJson(th().count.$get({ query }, ...withSignal(input?.signal)));
     },
     listRunning: async (input) => transport.readJson(th().running.$get({}, ...withSignal(input?.signal))),
+    experimental_findByRequestId: async ({ projectId, requestId, signal }) =>
+      transport.readJson(
+        th()["by-request-id"].$get(
+          { query: { projectId, requestId } },
+          ...withSignal(signal),
+        ),
+      ),
     messageForkPoint: async ({ threadId, sequence, signal }) =>
       transport.readJson(
         th()[":id"]["fork-point"][":sequence"].$get({ param: { id: threadId, sequence: String(sequence) } }, ...withSignal(signal)),
@@ -811,6 +830,7 @@ export function createThreadsArea({ transport }: CreateSdkAreaArgs): ThreadsArea
       const archived = boolStr(input?.archived);
       const unsectioned = boolStr(input?.unsectioned);
       const includeHidden = boolStr(input?.includeHidden);
+      const includeMentionableHidden = boolStr(input?.includeMentionableHidden);
       const hasParent = boolStr(input?.hasParent);
       const query: ThreadListQuery = {
         ...(input?.status ? { status: input.status } : {}),
@@ -828,6 +848,7 @@ export function createThreadsArea({ transport }: CreateSdkAreaArgs): ThreadsArea
         ...(archived !== undefined ? { archived } : {}),
         ...(unsectioned !== undefined ? { unsectioned } : {}),
         ...(includeHidden !== undefined ? { includeHidden } : {}),
+        ...(includeMentionableHidden !== undefined ? { includeMentionableHidden } : {}),
         ...(input?.limit !== undefined ? { limit: String(input.limit) } : {}),
         ...(input?.offset !== undefined ? { offset: String(input.offset) } : {}),
         ...(hasParent !== undefined ? { hasParent } : {}),

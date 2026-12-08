@@ -14,6 +14,7 @@ import { Dialog, DialogContent, DialogTitle } from "@cloudroom/shared-ui/dialog"
 import { Icon } from "@cloudroom/shared-ui/icon";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
 import { COARSE_POINTER_TEXT_SM_CLASS } from "@cloudroom/shared-ui/coarse-pointer-sizing";
+import { recordFeatureUse } from "@/lib/feature-usage";
 import { LAUNCHER_ACTION_ROW_BASE_CLASS } from "@/components/right-panel/tabs/tab-primitives";
 import {
   useAppCommandHandler,
@@ -44,8 +45,12 @@ import {
   getRootComposeRoutePath,
   getThreadRoutePath,
 } from "@/lib/route-paths";
-import { useSetRootComposeProjectId } from "@/lib/root-compose-selection";
+import {
+  useSetRootComposeIntent,
+  useSetRootComposeProjectId,
+} from "@/lib/root-compose-selection";
 import { requestSidebarProjectRevealAtom } from "@/components/sidebar/sidebarCollapsedAtoms";
+import { flashSidebarSearchResult } from "@/components/sidebar/sidebarThreadShortcuts";
 import { pluginListQueryOptions } from "@/hooks/queries/plugin-settings-queries";
 import {
   buildPluginSettingsEntries,
@@ -113,6 +118,7 @@ export interface CommandPaletteProps {
 export function CommandPalette({ threadId, projectId }: CommandPaletteProps) {
   const navigate = useNavigate();
   const setRootComposeProjectId = useSetRootComposeProjectId();
+  const setRootComposeIntent = useSetRootComposeIntent();
   const requestSidebarProjectReveal = useSetAtom(
     requestSidebarProjectRevealAtom,
   );
@@ -268,6 +274,7 @@ export function CommandPalette({ threadId, projectId }: CommandPaletteProps) {
       pickedThreadIdRef.current = null;
       stopDeep();
       setOpen(true);
+      recordFeatureUse("cmd_k", "app");
       loadInstalledPlugins();
     },
     [buildActions, loadInstalledPlugins, stopDeep],
@@ -350,10 +357,10 @@ export function CommandPalette({ threadId, projectId }: CommandPaletteProps) {
           // Open the composer directly. The legacy /projects/:id route
           // redirects and flashes a loading frame first.
           setRootComposeProjectId(item.projectId);
+          setRootComposeIntent();
           requestSidebarProjectReveal(item.projectId);
-          void navigate(getRootComposeRoutePath(), {
-            state: { focusPrompt: true },
-          });
+          void navigate(getRootComposeRoutePath());
+          flashSidebarSearchResult({ projectId: item.projectId });
           return;
         }
         void navigate(
@@ -370,10 +377,16 @@ export function CommandPalette({ threadId, projectId }: CommandPaletteProps) {
                 },
               },
         );
+        flashSidebarSearchResult({ threadId: item.threadId });
       };
       setOpen(false);
     },
-    [navigate, requestSidebarProjectReveal, setRootComposeProjectId],
+    [
+      navigate,
+      requestSidebarProjectReveal,
+      setRootComposeIntent,
+      setRootComposeProjectId,
+    ],
   );
 
   const handleAfterCloseAutoFocus = useCallback(() => {

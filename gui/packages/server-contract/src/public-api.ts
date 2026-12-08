@@ -8,6 +8,8 @@ import {
   systemUsageAnalyticsQuerySchema,
   type SystemUsageAnalyticsQuery,
   type SystemUsageAnalyticsResponse,
+  systemWorktreeStorageQuerySchema,
+  type SystemWorktreeStorageQuery,
   type SystemWorktreeStorageResponse,
 } from "./api/system.js";
 import {
@@ -238,6 +240,8 @@ import type {
   ThreadHostFileContentQuery,
   ThreadCountQuery,
   ThreadCountResponse,
+  ThreadRequestLookupQuery,
+  ThreadRequestLookupResponse,
   ThreadListQuery,
   ThreadListResponse,
   ThreadConversationOutlineResponse,
@@ -379,6 +383,7 @@ import {
   threadGetQuerySchema,
   threadHostFileContentQuerySchema,
   threadCountQuerySchema,
+  threadRequestLookupQuerySchema,
   threadListQuerySchema,
   threadOpenRequestSchema,
   threadGoalSetRequestSchema,
@@ -1188,6 +1193,15 @@ export const publicApiRoutes = {
       request: noRequest(),
       response: jsonResponse<ThreadRunningResponse>(),
     }),
+    /** Read-only: what a spawn's request ID made, so a lost spawn answer can be checked without spawning (#3556). */
+    byRequestId: defineRoute({
+      path: "/threads/by-request-id",
+      method: "get",
+      request: queryRequest<EmptyInput, ThreadRequestLookupQuery>(
+        threadRequestLookupQuerySchema,
+      ),
+      response: jsonResponse<ThreadRequestLookupResponse>(),
+    }),
     search: defineRoute({
       path: "/threads/search",
       method: "get",
@@ -1819,7 +1833,9 @@ export const publicApiRoutes = {
     worktreeStorage: defineRoute({
       path: "/system/worktree-storage",
       method: "get",
-      request: noRequest(),
+      request: optionalQueryRequest<EmptyInput, SystemWorktreeStorageQuery>(
+        systemWorktreeStorageQuerySchema,
+      ),
       response: jsonResponse<SystemWorktreeStorageResponse>(),
     }),
     executionOptions: defineRoute({

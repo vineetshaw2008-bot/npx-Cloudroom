@@ -31,6 +31,7 @@ import {
 import { sdk } from "@/lib/sdk";
 import { useUrlAnchorClickHandler } from "@/lib/url-open-routing";
 import { formatModelLoadErrorText } from "./model-load-error-message";
+import { isLocalCapableProvider, LocalModelInstaller } from "./LocalModelInstaller";
 
 function shortReason(error: SystemExecutionOptionsModelLoadError | null) {
   if (error?.code === "missing_executable") return "Not installed";
@@ -94,7 +95,10 @@ export function useProviderCliFix(
   return {
     // A CLI found on disk that can't run is broken, not missing.
     broken: issue.status.executablePath !== null,
-    installing: runningJobKey === jobKey || queuedJobKeys.has(jobKey),
+    installing:
+      runningJobKey === jobKey ||
+      queuedJobKeys.has(jobKey) ||
+      issue.status.autoUpdateState === "updating",
     install: () => startInstall({ hostId, issue }),
   };
 }
@@ -140,6 +144,7 @@ export function ModelUnavailable({
   signInCommand,
   signInHint,
   onSignIn,
+  onDownloaded,
 }: {
   providerId: string;
   providerLabel: string;
@@ -152,6 +157,8 @@ export function ModelUnavailable({
   signInHint?: string;
   /** Runs `signInCommand` on the machine this route checks models on. */
   onSignIn?: () => void;
+  /** Called with the new model ID right after a local starter model finishes downloading. */
+  onDownloaded?: (modelId: string) => void;
 }) {
   const queryClient = useQueryClient();
   const identity = {
@@ -242,6 +249,24 @@ export function ModelUnavailable({
     onSignIn?.();
   };
 
+  if (
+    isLocalCapableProvider(providerId) &&
+    !signInOpened &&
+    error?.code !== "missing_executable" &&
+    !cliFix &&
+    (needsSignIn || (!failed && !error))
+  ) {
+    return (
+      <LocalModelInstaller
+        providerId={providerId}
+        providerLabel={providerLabel}
+        {...(routing ? { routing } : {})}
+        {...(onDownloaded ? { onDownloaded } : {})}
+        {...(onSignIn ? { onSignIn: startSignIn } : {})}
+      />
+    );
+  }
+
   if (needsSignIn) {
     // A CLI that reports auth_required only needs its own login; an empty
     // catalog (Pi) needs the provider's extra steps, e.g. "type /login".
@@ -276,6 +301,10 @@ export function ModelUnavailable({
       : failed
         ? `Could not load ${providerLabel} models.`
         : `${providerLabel} has no models.`;
+  // A timeout's detail is the agent's own text, e.g. Hermes's `hermes gateway install` (#3605); a failure's is a raw
+  // error and stays in the tooltip.
+  const hint =
+    error?.updateHint ?? (error?.code === "timeout" ? error.detail : undefined);
 
   return (
     <div
@@ -310,10 +339,8 @@ export function ModelUnavailable({
       ) : (
         <span>{label}</span>
       )}
-      {error?.updateHint ? (
-        <span className="max-w-72 text-center">
-          {withInlineCode(error.updateHint)}
-        </span>
+      {hint ? (
+        <span className="max-w-72 text-center">{withInlineCode(hint)}</span>
       ) : null}
       <span className="sr-only" role={retry.isError ? "alert" : undefined}>
         {detail}

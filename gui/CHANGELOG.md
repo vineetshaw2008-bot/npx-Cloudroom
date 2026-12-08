@@ -2,6 +2,81 @@
 
 Also on [cloudroom.dev/changelog](https://www.cloudroom.dev/changelog).
 
+## 193
+
+Kimi and Ergo join Uncensored (2026-12-07)
+
+### Changes
+
+- Uncensored adds Kimi K3.1 Pro and Amazon Ergo abliterated models, and new models now appear without an app update.
+- Hermes lists each local model once, and its picker drops a Standard/Fast switch that did nothing.
+- LM Studio models that keep part of their weights in a second file now load, and adapter files no longer show up as models.
+- Local Ollama models get their full context window, and the built-in engine starts on its own and restarts cleanly.
+- The thread list no longer freezes on big accounts, and a damaged Cloud sync file no longer crashes the app.
+- Security fixes.
+
+## 192
+
+The Director shows you around (2026-12-06)
+
+### Changes
+
+- Turning on the Director starts a short tour, and it can offer to take over the thread you have open.
+- Cmd+K highlights the sidebar row of the thread it opens, and search covers Local threads on all your computers.
+- Dragging or clicking the chat scrollbar no longer snaps back to the bottom.
+- Cloud threads show the reasoning effort picker for every agent again.
+- Local models switch to the built-in engine when LM Studio cannot run them, and Gemma 4 is now one click away.
+- Chat separators are a calm gray, plugin search puts the best match first, and Antigravity's /swarm shows in the / menu.
+
+## 191
+
+Watch model downloads live (2026-12-06)
+
+### Changes
+
+- Local model downloads show speed and time left, and you can queue several at once.
+- Close the model picker mid-download and follow its progress in the top bar.
+- Downloaded local models sit first in the model picker, marked green, with clean names.
+- If LM Studio cannot run a downloaded model, the app switches to its built-in engine.
+- Switching between threads is faster, and Teleport to Local no longer fails with a false disk-space error.
+
+## 190
+
+Lag-free sidebar and chats (2026-12-06)
+
+### Changes
+
+- Fixed the lag that built up over long sessions, and the app quietly refreshes itself while you are away.
+- Jumping through and scrolling long pinned lists in the sidebar no longer shows blank rows.
+- Uncensored now runs in Cloud threads, with a clearer upgrade screen.
+- One-click local models now include 4 uncensored Qwen models, and failed downloads show the error up top.
+- Background commands show their name and a pulsing icon in the sidebar.
+- Security fixes.
+
+## 189
+
+Pi and Hermes run local models (2026-12-05)
+
+### Changes
+
+- Pi and Hermes can run models on your own computer, with one-click downloads, and Pi now comes built in.
+- A new Uncensored agent joins the agent picker.
+- New thread opens almost instantly, and switching agents in a Cloud thread no longer times out.
+- The Director keeps its Learning or Autonomous mode when you change its model or ping timer.
+- Security fixes.
+
+## 188
+
+Clear Cloud chats in place (2026-12-05)
+
+### Changes
+
+- Type /clear in a Cloud thread to start a fresh session in place, with any agent.
+- Clicking a Cloud thread starts waking it right away, with live restore progress if it takes a moment.
+- Switching agents mid-thread is faster, shows a loader, and no longer makes the sidebar or chat jump.
+- Loop templates get colored category chips, and Encryption watch and Post-quantum audit now lead the list.
+- Security fixes.
+
 ## 187
 
 Sign back in from the chat (2026-12-04)
@@ -16,7 +91,7 @@ Sign back in from the chat (2026-12-04)
 
 ## 186
 
-Clear Antigravity error cards (2026-12-04)
+Smarter Antigravity, sortable agents (2026-12-04)
 
 ### Changes
 

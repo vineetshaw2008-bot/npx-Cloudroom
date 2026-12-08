@@ -31,6 +31,7 @@ import {
   usePluginComposerHost,
   usePluginComposerViewModel,
 } from "@/components/plugin/plugin-composer-host";
+import { recordFeatureUse } from "@/lib/feature-usage";
 import { flushPromptDraftNotifies } from "@/hooks/usePromptDraftStorage";
 import type { ComposerTextEffectSource } from "@/lib/composer-text-effects";
 import { useComposerInputLock } from "@/lib/plugin-sdk-hooks";
@@ -54,6 +55,7 @@ import {
   PromptAttachmentFailures,
   PromptCollapseButton,
   PromptDropOverlay,
+  PromptVoiceRecoveryBar,
   usePromptFileDrop,
   usePromptHeightAnimation,
   usePromptVoiceAction,
@@ -168,6 +170,7 @@ export function PromptBoxInternal({
   voice,
   promptBoxRef,
   focusEndKey,
+  telemetryExecution = "local",
 }: PromptBoxProps) {
   const {
     isSubmitting = false,
@@ -313,7 +316,10 @@ export function PromptBoxInternal({
       decorations,
       decorationScopeKey: composerScopeKey,
       onPasteFiles: onAttachFiles
-        ? (files) => trackUpload(files, onAttachFiles(files))
+        ? (files) => {
+            if (files.length > 0) recordFeatureUse("attachment", telemetryExecution);
+            trackUpload(files, onAttachFiles(files));
+          }
         : undefined,
       onFocus: typeahead.onEditorFocus,
       onBlur: typeahead.closeOnBlur,
@@ -360,10 +366,11 @@ export function PromptBoxInternal({
   const attachFiles = useCallback(
     (files: File[]) => {
       if (!onAttachFiles || files.length === 0) return;
+      recordFeatureUse("attachment", telemetryExecution);
       trackUpload(files, onAttachFiles(files));
       focusEnd();
     },
-    [focusEnd, onAttachFiles, trackUpload],
+    [focusEnd, onAttachFiles, telemetryExecution, trackUpload],
   );
   const fileDrop = usePromptFileDrop(onAttachFiles ? attachFiles : undefined);
 
@@ -540,6 +547,7 @@ export function PromptBoxInternal({
           direction={fileDrop.direction}
           isCompact={isCompact}
         />
+        {!isVoiceActive ? <PromptVoiceRecoveryBar /> : null}
         {modeHeader ? (
           <div inert={coveredByVoice} className="px-3 pt-1.5">
             {modeHeader}
@@ -641,6 +649,7 @@ export function PromptBoxInternal({
               fastMode={fastMode}
               modelShortcuts={modelShortcuts}
               locationCommands={locationCommands}
+              telemetryExecution={telemetryExecution}
             />
 
             {isCompact ? null : (

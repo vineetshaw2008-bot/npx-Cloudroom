@@ -1,5 +1,9 @@
 # APIs To Audit
 
+## Local inference detection (`@cloudroom/plugin-sdk/provider-bridge`)
+
+`experimental_detectLocalInference`, `experimental_isLocalProviderId`, and `experimental_syncHermesLocalProvidersConfig` let provider bridges (such as Pi and ACP/Hermes) probe localhost inference servers (Ollama, LM Studio, llama.cpp, vLLM, MLX) and expose local models without mutating user cloud configs. Audit engine timeouts, custom base URL configuration, and cross-plugin contract before stabilizing.
+
 ## Target for custom instructions
 
 `bb.agents.contributeInstructions` can receive `ctx.experimental_execution` with the resolved `providerId` and `model` for a user message. It is absent for callers without a resolved target.
@@ -2809,6 +2813,19 @@ unchanged. Hosts without it ignore both and return full rows (#3254).
 
 1. Confirm the body list stays complete when an item kind gains a large field.
 2. Decide whether `diffStats` belongs on stored file changes or only here.
+
+## `bb.sdk.threads.experimental_findByRequestId`
+
+**What it does.** `GET /threads/by-request-id?projectId&requestId` says what a
+spawn's request ID made in a project, without spawning: `created` (with the
+thread), `creating` (a create with it still runs), `deleted` (`threadId` only),
+or `none`. It reads a Local spawn's derived thread ID and a Cloud start's saved
+request ID. Backs `room-cli thread show --request-id` (#3556).
+
+**Audit before stabilizing.**
+
+1. A Cloud thread switched to another agent before it started gets a new start
+   ID, so its first request ID answers `none`; decide whether to keep it.
 
 ## `TimelineOutputPreview.experimental_fullOutputAvailability` (`@get-bb/plugin-sdk`)
 

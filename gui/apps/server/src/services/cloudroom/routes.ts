@@ -2,6 +2,7 @@ import { COMPUTER } from "@cloudroom/domain";
 import type { Hono, MiddlewareHandler } from "hono";
 import type { AppDeps } from "../../types.js";
 import type { PluginService } from "../plugins/plugin-service.js";
+import type { PluginCatalogService } from "../plugin-catalog/plugin-catalog-service.js";
 import { ApiError } from "../../errors.js";
 import { assertHumanClick, isHumanClick } from "../../human-click.js";
 import { HUMAN_CLICK_REQUIRED_CODE } from "@cloudroom/config/human-click";
@@ -12,6 +13,7 @@ import { cloudGitThreadId } from "@cloudroom/domain";
 import { cloudGitResponse } from "./git.js";
 import { cloudroom, isCloudThread } from "./commands.js";
 import { cloudroomAccount } from "./account.js";
+import { packPlugin } from "./plugin-publish.js";
 import { checkPreviewsNow, macAccess, macAccessLevels, setMacAccess } from "./previews.js";
 import { cloudSkills, copyLogins, markLogin, setCloudSkills, setCopyLogins, skillInCloud, withCloudSkillChange } from "./sync.js";
 import { secondsSinceFirstLaunch } from "./setup-telemetry.js";
@@ -57,11 +59,13 @@ import { acceptThreadSendRequest } from "../threads/thread-send-request.js";
 import { reportBug } from "./bug-reports.js";
 import { threadCredits } from "./thread-credits.js";
 import { continueShare, setShareAutoUpdate, shareClicked, shareThread, stopSharing, threadShare } from "./shares.js";
+import { downloadsFor as localModelDownloads, getLocalModelsSnapshot, removeLocalModelDownloads, startLocalModelDownload, useDetectedLocalModel } from "./local-models.js";
+import { applySetupBundle, exportSetupBundle, setupApplyBodySchema, shareSetupBundle, summarizeSetupBundle } from "./setup-bundle.js";
 import { connectAccount, registerConnect } from "./connect-relay.js";
 import { getGateAuthKind } from "../../request-context.js";
 import { noteActiveMinute, timeInApp } from "./time-in-app.js";
 import { starPrompt, starRepo } from "./star-prompt.js";
-import { callTicket, cardsLeft, popupState, recordChecklistHide, recordCorner, recordPlanLoops, recordPopup } from "./popups.js";
+import { callTicket, cardsLeft, confirmStrike, popupState, recordChecklistHide, recordCorner, recordPlanLoops, recordPopup } from "./popups.js";
 import { activation, noteSkillDone } from "./activation.js";
 import { copyMacGithub, disconnectGithub, githubAccount, githubAuth } from "./github-login.js";
 import { addGitlabRepo, addGithubRepo, projectBranches, macRepoSuggestions, repoSuggestions } from "./repo-suggestions.js";
@@ -71,7 +75,7 @@ import { skillSuggestion, skillSuggestionEvent } from "../threads/skill-suggesti
 import { readUiPreferences } from "../system/ui-preferences.js";
 import { readWrapped } from "../system/wrapped.js";
 import { forgetCloudAccountSwitch, noteCloudAccountSwitch } from "./account-switches.js";
-import { ACTIVATION_STEPS, CLOUD_CHOICE_ACTIONS, CLOUD_CHOICE_REASONS, CORNER_ANSWERS, CORNER_CARDS, POPUP_DETAILS, POPUPS, SETUP_ACTIONS, SETUP_AGENTS, SETUP_DETAILS, SETUP_STEPS, SHARE_CLICKS, UPGRADE_PROMPTS, WRAPPED_ACTIONS } from "../system/telemetry.js";
+import { ACTIVATION_STEPS, CLOUD_CHOICE_ACTIONS, CLOUD_CHOICE_REASONS, CORNER_ANSWERS, CORNER_CARDS, FEATURE_USAGE_EXECUTIONS, FEATURE_USAGE_KEYS, POPUP_DETAILS, POPUPS, SETUP_ACTIONS, SETUP_AGENTS, SETUP_DETAILS, SETUP_STEPS, SHARE_CLICKS, UPGRADE_PROMPTS, WRAPPED_ACTIONS } from "../system/telemetry.js";
 
 const SAFE_SETTINGS_SEARCH = /^(?=.{2,40}$)\p{L}+(?: \p{L}+){0,3}$/u;
 // A Cloud loop run's request (auto_<loop>_<due>), the website's name for the run that starts its thread.
@@ -83,7 +87,7 @@ function gitlabRouteError(error: unknown): never {
   throw new ApiError(status as ConstructorParameters<typeof ApiError>[0], error.code ?? "gitlab_request", error.message);
 }
 
-export function installCloudroomRoutes(app: Hono, deps: AppDeps, plugins: PluginService): void {
+export function installCloudroomRoutes(app: Hono, deps: AppDeps, plugins: PluginService, catalog?: PluginCatalogService): void {
   cloudroom(deps).teleportRecovery = () => teleports(deps).recover();
   cloudroom(deps).archiveRequest = (threadId, liveThreadIds, websiteHasIt) => {
     const thread = getThread(deps.db, threadId);
@@ -244,6 +248,21 @@ export function installCloudroomRoutes(app: Hono, deps: AppDeps, plugins: Plugin
     }).strict().parse(await context.req.json());
     return context.json(await exportChats(deps, input));
   });
+  app.get("/api/v1/cloudroom/setup/export", async (context) => {
+    return context.json(await exportSetupBundle(deps, plugins, catalog));
+  });
+  app.post("/api/v1/cloudroom/setup/share", async (context) => {
+    const input = z.object({ action: z.enum(["save", "get", "stop"]), rotate: z.boolean().optional() }).strict().parse(await context.req.json());
+    return context.json({ share: await shareSetupBundle(deps, plugins, catalog, input.action, { rotate: input.rotate }) });
+  });
+  app.post("/api/v1/cloudroom/setup/preview", async (context) => {
+    const parsed = setupApplyBodySchema.parse(await context.req.json());
+    return context.json(summarizeSetupBundle(parsed.bundle, { author: parsed.author, source: parsed.source }));
+  });
+  app.post("/api/v1/cloudroom/setup/apply", async (context) => {
+    assertHumanClick(context);
+    return context.json(await applySetupBundle(deps, plugins, catalog, await context.req.json()));
+  });
   app.post("/api/v1/cloudroom/account/project", async (context) => {
     const input = z.object({ projectId: z.string().min(1) }).strict().parse(await context.req.json());
     await cloudroom(deps).selectOnboardingProject(input.projectId);
@@ -293,10 +312,13 @@ export function installCloudroomRoutes(app: Hono, deps: AppDeps, plugins: Plugin
     const input = z.object({ month: wrappedMonth, image: z.string().min(100).max(2_100_000), ref: z.string().max(256).nullable().optional() }).strict().parse(await context.req.json());
     return context.json({ url: await cloudroom(deps).sandboxes.wrappedShare(input) });
   });
+  // `?fresh=1` reads the website again (at most every 30 s): a strike is saved seconds after the turn that caused it.
   app.get("/api/v1/cloudroom/popups", async (context) => {
-    const state = await popupState(deps);
+    const state = await popupState(deps, context.req.query("fresh") === "1");
     return context.json(state && { ...state, cardsLeft: cardsLeft(state) });
   });
+  // "I understand" on the first-strike banner (docs/scopes/uncensored.md).
+  app.post("/api/v1/cloudroom/strike", async (context) => context.json({ ok: await confirmStrike(deps).catch(() => false) }));
   app.post("/api/v1/cloudroom/popups", async (context) => {
     const input = z.object({ popup: z.enum(POPUPS), event: z.enum(["shown", "closed"]), detail: z.enum(POPUP_DETAILS).optional() }).strict().parse(await context.req.json());
     return context.json({ ok: await recordPopup(deps, input.popup, input.event, input.detail) });
@@ -391,6 +413,16 @@ export function installCloudroomRoutes(app: Hono, deps: AppDeps, plugins: Plugin
       sentCloudChoices.add(key);
       deps.telemetry.capture({ name: "cloud_choice", properties: parsed.data });
     }
+    return context.json({ ok: true });
+  });
+  const featureUsageSchema = z.object({
+    execution: z.enum(FEATURE_USAGE_EXECUTIONS),
+    counts: z.partialRecord(z.enum(FEATURE_USAGE_KEYS), z.number().int().min(1).max(10_000)),
+  }).strict();
+  app.post("/api/v1/cloudroom/feature-usage", async (context) => {
+    const parsed = featureUsageSchema.safeParse(await context.req.json().catch(() => null));
+    if (!parsed.success) throw new ApiError(400, "invalid_feature_usage", "Invalid feature usage.");
+    deps.telemetry.recordFeatureUsage(parsed.data.execution, parsed.data.counts);
     return context.json({ ok: true });
   });
   app.post("/api/v1/cloudroom/bug-reports", async (context) => {
@@ -553,6 +585,23 @@ export function installCloudroomRoutes(app: Hono, deps: AppDeps, plugins: Plugin
       throw new ApiError(status === 403 || status === 404 || status === 409 ? status : status ? 400 : 503, "cloud_org", error instanceof Error ? error.message : String(error));
     }) as Record<string, unknown>);
   });
+  // Publishing a plugin for everyone (docs/scopes/plugins.md): the folder is packed here, and the website stores it as this account.
+  app.post("/api/v1/cloudroom/account/plugins", async (context) => {
+    if (getGateAuthKind(context) !== null) return context.json({ message: `Publish plugins from the ${COMPUTER}, not remotely.` }, 403);
+    const body = z.union([z.object({ action: z.literal("publish"), path: z.string().min(1) }), z.object({ action: z.literal("hide"), id: z.string().min(1).max(100) })]).parse(await context.req.json());
+    const sandboxes = cloudroom(deps).sandboxes;
+    if (!(await sandboxes.account())) throw new ApiError(401, "cloud_plugins", "Sign in to Cloudroom to publish plugins.");
+    let request: Record<string, unknown> = body;
+    if (body.action === "publish") {
+      const tarball = await packPlugin(body.path);
+      if (tarball.length > 3 * 1024 * 1024) throw new ApiError(400, "cloud_plugins", "A published plugin must be under 3 MB packed. Keep node_modules and other large files out of it with .gitignore.");
+      request = { action: "publish", tarball: tarball.toString("base64") };
+    }
+    return context.json(await sandboxes.plugins(request).catch((error: unknown) => {
+      const status = error instanceof CloudroomError ? error.status : null;
+      throw new ApiError(status === 403 || status === 404 || status === 409 ? status : status ? 400 : 503, "cloud_plugins", error instanceof Error ? error.message : String(error));
+    }) as Record<string, unknown>);
+  });
   // Shared projects (docs/scopes/shared-projects.md): the Shared projects plugin's requests, passed to the website as this account.
   app.post("/api/v1/cloudroom/account/project-shares", async (context) => {
     const body = z.object({ action: z.string().min(1).max(40) }).passthrough().parse(await context.req.json());
@@ -564,7 +613,7 @@ export function installCloudroomRoutes(app: Hono, deps: AppDeps, plugins: Plugin
   // The Director's lessons, settings, and Cloud state (docs/scopes/director.md): passed to the website as this account.
   app.post("/api/v1/cloudroom/account/director", async (context) => {
     if (getGateAuthKind(context) !== null) return context.json({ message: "Use the Director plugin on this device." }, 403);
-    const body = z.object({ action: z.enum(["read", "teach", "sync", "claim_ping", "save_scan"]) }).passthrough().parse(await context.req.json());
+    const body = z.object({ action: z.enum(["read", "teach", "sync", "claim_ping", "save_scan", "match"]) }).passthrough().parse(await context.req.json());
     return context.json(await cloudroom(deps).sandboxes.director(body).catch((error: unknown) => {
       const status = error instanceof CloudroomError ? error.status : null;
       throw new ApiError(status === 401 || status === 403 ? status : status ? 400 : 503, "cloud_director", error instanceof Error ? error.message : String(error));
@@ -590,6 +639,15 @@ export function installCloudroomRoutes(app: Hono, deps: AppDeps, plugins: Plugin
     return context.json(await cloudroom(deps).sandboxes.inference().catch((error: unknown) => {
       const status = error instanceof CloudroomError ? error.status : null;
       throw new ApiError(status === 401 || status === 403 ? status : 503, "cloud_inference", error instanceof Error ? error.message : String(error));
+    }) as Record<string, unknown>);
+  });
+  // Uncensored harness (docs/scopes/uncensored.md): eligibility, one-time acceptance, and scoped token.
+  app.post("/api/v1/cloudroom/account/uncensored", async (context) => {
+    const parsed = z.object({ action: z.enum(["status", "accept", "refresh"]).optional() }).strict().safeParse(await context.req.json().catch(() => ({})));
+    const action = parsed.success ? (parsed.data.action ?? "status") : "status";
+    return context.json(await cloudroom(deps).sandboxes.uncensored(action).catch((error: unknown) => {
+      const status = error instanceof CloudroomError ? error.status : null;
+      throw new ApiError(status === 401 || status === 403 ? status : 503, "cloud_uncensored", error instanceof Error ? error.message : String(error));
     }) as Record<string, unknown>);
   });
   // Import from this Mac: the list shows names only, and values go straight to the website.
@@ -861,6 +919,19 @@ export function installCloudroomRoutes(app: Hono, deps: AppDeps, plugins: Plugin
     const [agents, warnings] = await Promise.all([macSignedInAgents(), macAgentWarnings()]);
     return context.json({ agents, installed: macInstalledAgents(), warnings });
   });
+  app.get("/api/v1/cloudroom/local-models", async context => context.json(await getLocalModelsSnapshot(deps)));
+  app.get("/api/v1/cloudroom/local-models/downloads", context => context.json(localModelDownloads(deps)));
+  app.post("/api/v1/cloudroom/local-models/download", async context => {
+    const body = z.union([
+      z.object({ action: z.literal("download"), modelId: z.string().min(1), engine: z.enum(["ollama", "lmstudio", "llamacpp"]).optional() }).strict(),
+      z.object({ action: z.literal("cancel"), modelId: z.string().min(1).optional() }).strict(),
+      z.object({ action: z.literal("ack"), modelId: z.string().min(1).optional() }).strict(),
+      z.object({ action: z.literal("use"), modelId: z.string().min(1), detectedModelId: z.string().min(1), engine: z.enum(["ollama", "lmstudio", "llamacpp", "vllm", "mlx"]) }).strict(),
+    ]).parse(await context.req.json());
+    if (body.action === "cancel" || body.action === "ack") return context.json(removeLocalModelDownloads(deps, body.modelId));
+    if (body.action === "use") return context.json(await useDetectedLocalModel(deps, { modelId: body.modelId, detectedModelId: body.detectedModelId, engine: body.engine }));
+    return context.json(await startLocalModelDownload(deps, { modelId: body.modelId, ...(body.engine ? { engine: body.engine } : {}) }), 202);
+  });
   app.post("/api/v1/cloudroom/mac/logins", async context => { await cloudroom(deps).copyLoginsNow(); return context.json({ ok: true }); });
   app.post("/api/v1/cloudroom/mac/hermes-login", async context => {
     const problem = browserRequestProblem(context, deps, { requireJsonForMutation: true });
@@ -905,7 +976,7 @@ export function installCloudroomRoutes(app: Hono, deps: AppDeps, plugins: Plugin
   });
   app.post("/api/v1/cloudroom/account/prompt-suggestion", async context => {
     const { threadId } = z.object({ threadId: z.string().min(1).max(200) }).strict().parse(await context.req.json());
-    return context.json({ suggestion: await promptSuggestion(deps, threadId) });
+    return context.json({ suggestion: await promptSuggestion(deps, threadId, context.req.raw.signal) });
   });
   app.post("/api/v1/cloudroom/account/prompt-suggestion/event", async context => {
     const input = z.object({ threadId: z.string().min(1).max(200), action: z.enum(["shown", "accepted"]) }).strict().parse(await context.req.json());
@@ -1026,7 +1097,7 @@ export function installCloudroomRoutes(app: Hono, deps: AppDeps, plugins: Plugin
   });
   app.post("/api/v1/cloudroom/threads/:id/wake", async (context) => {
     const { reason } = await context.req.json<{ reason?: unknown }>().catch(() => ({ reason: undefined }));
-    void cloudroom(deps).wakeAhead(context.req.param("id"), reason === "view" ? "thread_view" : "thread_typing").catch(() => {});
+    void cloudroom(deps).wakeAhead(context.req.param("id"), reason === "typing" ? "thread_typing" : "thread_view", reason !== "hover").catch(() => {});
     return context.json({ ok: true }, 202);
   });
   app.post("/api/v1/cloudroom/preload", async (context) => {
@@ -1081,7 +1152,7 @@ export function installCloudroomRoutes(app: Hono, deps: AppDeps, plugins: Plugin
     if (["/tabs", "/read", "/unread", "/pin", "/unpin", "/pin-order"].includes(path)) return next();
     if (context.req.method === "POST" && ["/archive-all", "/unarchive"].includes(path)) return next();
     if (context.req.method === "DELETE" && path === "") return next();
-    if (context.req.method === "POST" && ["/send", "/queued-messages", "/stop", "/compact", "/edit-message", "/move", "/host-files/exist"].includes(path)) return next();
+    if (context.req.method === "POST" && ["/send", "/queued-messages", "/stop", "/compact", "/context/clear", "/edit-message", "/move", "/host-files/exist"].includes(path)) return next();
     if (context.req.method === "PATCH" && /^\/queued-messages\/[^/]+(\/order)?$/.test(path)) return next();
     if (context.req.method === "DELETE" && /^\/queued-messages\/[^/]+$/.test(path)) return next();
     if (context.req.method === "POST" && /^\/interactions\/[^/]+\/(respond|cancel)$/.test(path)) return next();

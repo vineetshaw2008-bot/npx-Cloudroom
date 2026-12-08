@@ -14,6 +14,8 @@ export interface BundledPluginDefinition {
   refuseMachineRpcsExcept?: readonly string[];
   relayRefusedRpcs?: Readonly<Record<string, "machine" | "all">>;
   relayRefusedSettings?: Readonly<Record<string, "machine" | "all">>;
+  /** Windows hid this plugin once and marked installed copies removed; on Windows, start restores them. */
+  restoreOnWindows?: boolean;
 }
 
 export interface BundledPluginRegistration extends BundledPluginDefinition {
@@ -44,7 +46,7 @@ export const RENAMED_BUILTIN_PLUGINS = [
   },
 ];
 
-// Windows now ships computer-use for background browser control (desktop Cua stays off on win32).
+// Windows ships computer-use (browser control and desktop Cua); `restoreOnWindows` brings back copies it hid.
 export const WINDOWS_HIDDEN_PLUGIN_NAMES: readonly string[] = [];
 
 const builtinDefinitions: Omit<BundledPluginDefinition, "autoInstall">[] = [
@@ -169,6 +171,12 @@ const builtinDefinitions: Omit<BundledPluginDefinition, "autoInstall">[] = [
     pluginId: "provider-cloudroom-agent",
     defaultEnabled: false,
   },
+  // On by default (David, 2026-12-05, docs/scopes/uncensored.md); gated by paid/$10+ credits and one-time confirmation.
+  {
+    name: "provider-uncensored",
+    pluginId: "provider-uncensored",
+    defaultEnabled: true,
+  },
   {
     name: "provider-usage",
     pluginId: "provider-usage",
@@ -207,6 +215,8 @@ const builtinDefinitions: Omit<BundledPluginDefinition, "autoInstall">[] = [
     pluginId: "computer-use",
     defaultEnabled: true,
     alwaysEnabled: true,
+    // Windows once hid it and marked installed copies removed (fd20d972d, #1453); upgraded installs kept that.
+    restoreOnWindows: true,
   },
   {
     name: "gpu",

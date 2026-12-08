@@ -33,7 +33,7 @@ import {
   runEnvironmentHook,
   ENVIRONMENT_HOOK_TIMEOUT_MS,
 } from "./environment-hooks.js";
-import { eq, and, isNull, or, sql } from "drizzle-orm";
+import { eq, and, inArray, isNull, or, sql } from "drizzle-orm";
 import { z } from "zod";
 import {
   releaseFinishedEnvironmentPreparationOwners,
@@ -413,6 +413,32 @@ async function worktreeInUse(
   return (await listProcessesWithCwdUnder({ directory: row.path })).length > 0;
 }
 
+/**
+ * A thread starts, runs or stops a turn in the folder: removing it would cut
+ * the turn off (#3623). A pending thread never ran, and an archived one stays
+ * "starting" when archived during setup, so only open ones count as starting.
+ * Processes left after a turn don't count: they would keep the park from ever
+ * finishing.
+ */
+function turnRunsIn(deps: Pick<Deps, "db">, environmentId: string): boolean {
+  return (
+    deps.db
+      .select({ id: threads.id })
+      .from(threads)
+      .where(
+        and(
+          eq(threads.environmentId, environmentId),
+          isNull(threads.deletedAt),
+          or(
+            inArray(threads.status, ["active", "stopping"]),
+            and(eq(threads.status, "starting"), isNull(threads.archivedAt)),
+          ),
+        ),
+      )
+      .get() !== undefined
+  );
+}
+
 async function invokeCreate(
   record: PluginEnvironmentProviderRecord,
   context: Parameters<PluginEnvironmentProviderRecord["provider"]["create"]>[0],
@@ -678,6 +704,25 @@ export async function cancelProviderEnvironmentCreation(
 ): Promise<void> {
   const row = getPreparingEnvironment(deps.db, threadId);
   if (row === null) return;
+  // A reused checkout other threads still need: hand it back, as an attach would, and never remove it (#3496).
+  if (
+    row.teardownStatus === null &&
+    (environmentHasLiveThreads(deps.db, row.id) ||
+      environmentHasRestorableThreads(deps.db, row.id))
+  ) {
+    deps.db
+      .update(environments)
+      .set({ ownerThreadId: null, claimPath: null, retireAt: null })
+      .where(
+        and(
+          eq(environments.id, row.id),
+          eq(environments.ownerThreadId, threadId),
+          eq(environments.attempt, row.attempt),
+        ),
+      )
+      .run();
+    return;
+  }
   if (row.teardownStatus === "removed") {
     if (row.status !== "destroyed")
       writeEnvironment(deps, row.id, { status: "destroyed" });
@@ -787,8 +832,9 @@ async function runRemove(
   // teardown hook, right before the folder is deleted. While an archived Local
   // thread can still come back, the environment is parked instead of
   // destroyed: the row stays and the folder is rebuilt on demand. Unarchive
-  // waits for teardown to end and stays refused if it failed; the live-thread
-  // check is a last guard. A quiet worktree is parked under its open threads.
+  // waits for teardown to end and stays refused if it failed, unless only the
+  // empty folder is left (`parkEmptiedWorktree`); the live-thread check is a
+  // last guard. A quiet worktree is parked under its open threads.
   const local = isLocalWorktree(deps, row);
   const automatic =
     (quiet !== undefined || !explicitRemovals.has(environmentId)) && local;
@@ -816,7 +862,9 @@ async function runRemove(
     const live =
       quiet === undefined
         ? environmentHasLiveThreads(deps.db, environmentId)
-        : quiet !== "finish" && (await worktreeInUse(deps, row, quiet));
+        : quiet === "finish"
+          ? turnRunsIn(deps, environmentId)
+          : await worktreeInUse(deps, row, quiet);
     const other =
       live || !row.providerOwnsPath || row.path === null
         ? null
@@ -829,6 +877,16 @@ async function runRemove(
     if (reason === null) return false;
     deps.logger.warn({ environmentId, reason }, "Environment removal refused");
     explicitRemovals.delete(environmentId);
+    // Part of the folder may be gone, so it isn't handed back: the sweep
+    // finishes the park once the turn ends (#3623).
+    if (live && quiet === "finish") {
+      writeEnvironment(deps, environmentId, {
+        teardownStatus: "failed",
+        teardownMessage: reason,
+        retireAt: Date.now() + REMOVE_RETRY_MS,
+      });
+      return true;
+    }
     const recheckAt = live ? null : Date.now() + WORK_RECHECK_MS;
     if (recheckAt !== null) deferredRemovals.set(environmentId, recheckAt);
     // Before `keep` hands the folder back, so nothing runs in it meanwhile.
@@ -866,7 +924,7 @@ async function runRemove(
       const resumed =
         automatic &&
         (await savedBeforeRemoval(row.path!, removing, notesDir));
-      let saved = false;
+      let saved: string | null = null;
       // A removal that a handle on the folder cut off (Windows) leaves it
       // empty: nothing is left to save, so it is removed below (#3333).
       const empty =
@@ -886,14 +944,22 @@ async function runRemove(
               { environmentId, deletedFiles },
               "Worktree kept: its changes delete too many tracked files to save automatically",
             ),
-          quiet !== undefined,
+          // A thread that can come back keeps its folder rather than lose its
+          // own ignored files; a deleted thread's go with it (#3706).
+          park
+            ? () =>
+                deps.logger.warn(
+                  { environmentId },
+                  "Worktree kept: its own ignored files are over 200 MB, too big to save automatically",
+                )
+            : undefined,
         );
         if (branchName === null) {
           // Open threads clear a recheck time, so a quiet park sets none.
           keep(quiet === undefined ? Date.now() + WORK_RECHECK_MS : null);
           return;
         }
-        saved = true;
+        saved = branchName;
         // Recorded before the folder goes. A retry after a cut-off removal
         // reuses it above; the mass-deletion check keeps other half-deleted folders.
         writeEnvironment(deps, environmentId, { branchName });
@@ -901,7 +967,9 @@ async function runRemove(
       // The folder stays, so its work is uncommitted again, as it was.
       if (
         await refused(
-          saved ? () => undoWorktreeSave(row.path!, notesDir) : undefined,
+          saved === null
+            ? undefined
+            : () => undoWorktreeSave(row.path!, notesDir, saved),
         )
       )
         return;
@@ -1028,6 +1096,21 @@ function isLocalWorktree(
   );
 }
 
+/** A Local worktree whose threads were all deleted: none can bring it back. */
+function threadsGone(
+  deps: { config: Deps["config"]; db: DbConnection | DbTransaction },
+  row: EnvironmentRow,
+): boolean {
+  return (
+    isLocalWorktree(deps, row) &&
+    deps.db
+      .select({ id: threads.id })
+      .from(threads)
+      .where(eq(threads.environmentId, row.id))
+      .get() === undefined
+  );
+}
+
 async function sweepProviderEnvironmentInSlot(
   deps: Deps,
   environmentId: string,
@@ -1042,7 +1125,11 @@ async function sweepProviderEnvironmentInSlot(
     return;
   const cancelled = row.ownerThreadId !== null && row.teardownStatus !== null;
   const shared = environmentHasLiveThreads(deps.db, environmentId);
-  if (cancelled && shared) {
+  // A cancelled hold on a reused checkout that archived chats still use is handed back, never removed (#3496).
+  if (
+    cancelled &&
+    (shared || environmentHasRestorableThreads(deps.db, environmentId))
+  ) {
     writeEnvironment(deps, environmentId, {
       ownerThreadId: null,
       claimPath: null,
@@ -1077,6 +1164,7 @@ async function sweepProviderEnvironmentInSlot(
       await undoWorktreeSave(
         row.path,
         worktreeNotesDir(deps, environmentId),
+        row.branchName,
       ).catch(() => undefined);
       writeEnvironment(deps, environmentId, {
         status: "ready",
@@ -1119,14 +1207,7 @@ async function sweepProviderEnvironmentInSlot(
     writeEnvironment(deps, environmentId, { retireAt });
     row = { ...row, retireAt };
   }
-  const local = row.teardownStatus === null && isLocalWorktree(deps, row);
-  const deleted =
-    local &&
-    deps.db
-      .select({ id: threads.id })
-      .from(threads)
-      .where(eq(threads.environmentId, environmentId))
-      .get() === undefined;
+  const deleted = row.teardownStatus === null && threadsGone(deps, row);
   if (
     row.retireAt !== null &&
     row.retireAt > now &&
@@ -1201,11 +1282,20 @@ export async function parkQuietWorktree(
 
 export async function sweepProviderLifecycles(deps: Deps): Promise<void> {
   const pending: Promise<void>[] = [];
+  const now = Date.now();
   for (const record of listEnvironmentProviders()) {
     for (const row of listProviderLifecycleEnvironments(
       deps.db,
       record.provider.id,
     )) {
+      // Waiting for its time, like a kept worktree's hourly recheck, it costs
+      // no reads until then. Unarchive, attach and delete move that time (#3706).
+      if (
+        row.teardownStatus === null &&
+        row.retireAt !== null &&
+        row.retireAt > now
+      )
+        continue;
       pending.push(
         sweepProviderEnvironment(deps, row.id).catch((error) => {
           deps.logger.warn(
@@ -1231,6 +1321,7 @@ export function providerEnvironmentHasPendingWork(
 
 export function refreshProviderRetirement(
   deps: {
+    config: Deps["config"];
     db: DbConnection | DbTransaction;
     hub: Pick<Deps["hub"], "notifyEnvironment">;
   },
@@ -1246,11 +1337,16 @@ export function refreshProviderRetirement(
   const provider = getEnvironmentProvider(row.environmentProviderId);
   if (provider === undefined) return;
   const grace = provider.provider.policy.retireGraceMs;
-  // The sweep times worktree removal: only it knows if the worktree is local.
+  // The sweep times worktree removal, but one whose threads were all deleted
+  // is due now: the sweep skips it until its time (#3706).
   const retireAt = environmentHasLiveThreads(deps.db, environmentId)
     ? null
     : provider.provider.id === DEFAULT_ENVIRONMENT_PROVIDER_ID.gitWorktree
-      ? row.retireAt
+      ? row.retireAt !== null &&
+        row.retireAt > Date.now() &&
+        threadsGone(deps, row)
+        ? Date.now()
+        : row.retireAt
       : grace === null
         ? null
         : (row.retireAt ?? Date.now() + grace);
@@ -1348,6 +1444,46 @@ async function quietParkUnsettled(
   const deadline = Date.now() + SETTLE_WAIT_MS;
   while (unsettled() && Date.now() < deadline) await delay(250);
   return unsettled();
+}
+
+/**
+ * Parks a Local worktree whose automatic removal failed with its folder
+ * already empty: nothing is left to save. Windows can hold an empty folder
+ * (EBUSY) for as long as Explorer or an indexer has it open, so its thread
+ * comes back now and the rebuild checks out into the folder (#3483).
+ * Takes the row the caller just read; true when it parked.
+ */
+export async function parkEmptiedWorktree(
+  deps: Pick<Deps, "config" | "db" | "hub">,
+  row: EnvironmentRow,
+): Promise<boolean> {
+  const environmentId = row.id;
+  const failed = (row: EnvironmentRow | null): row is EnvironmentRow =>
+    row?.teardownStatus === "failed" &&
+    isLocalWorktree(deps, row) &&
+    !explicitRemovals.has(environmentId);
+  if (
+    !failed(row) ||
+    !(await readdir(row.path!).then(
+      (names) => names.length === 0,
+      () => false,
+    ))
+  )
+    return false;
+  // As a finished park does: the saved HEAD would make the next removal skip saving.
+  await rm(`${worktreeNotesDir(deps, environmentId)}.removing`, {
+    force: true,
+  }).catch(() => {});
+  // A retry may have started meanwhile.
+  if (!failed(getEnvironment(deps.db, environmentId))) return false;
+  writeEnvironment(deps, environmentId, {
+    status: "ready",
+    teardownStatus: null,
+    teardownMessage: null,
+    retireAt: null,
+    parkedAt: Date.now(),
+  });
+  return true;
 }
 
 /** Rebuilds a parked worktree for this thread at its old path, on the branch that holds its saved work. Does nothing if it isn't parked. */
@@ -1502,6 +1638,7 @@ interface EnvironmentProvisionWriteDeps extends EnvironmentProvisionReadDeps {
 }
 
 interface EnvironmentProvisionTransactionDeps extends EnvironmentProvisionWriteDeps {
+  config: AppDeps["config"];
   db: DbTransaction;
   logger: AppDeps["logger"];
   pendingInteractions: AppDeps["pendingInteractions"];
@@ -2018,7 +2155,7 @@ export function settleEnvironmentProvisionCancelCommandResult(
 function interruptUnrecoverableEnvironmentProvisioning(
   deps: Pick<
     CommandResultSideEffectsDeps,
-    "db" | "hub" | "logger" | "pendingInteractions"
+    "config" | "db" | "hub" | "logger" | "pendingInteractions"
   >,
   args: InterruptUnrecoverableEnvironmentProvisioningArgs,
 ): void {
@@ -2057,7 +2194,7 @@ function interruptUnrecoverableEnvironmentProvisioning(
 export function interruptEnvironmentProvisioningForHost(
   deps: Pick<
     CommandResultSideEffectsDeps,
-    "db" | "hub" | "logger" | "pendingInteractions"
+    "config" | "db" | "hub" | "logger" | "pendingInteractions"
   >,
   args: InterruptEnvironmentProvisioningForHostArgs,
 ): void {

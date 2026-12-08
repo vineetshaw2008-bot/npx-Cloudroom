@@ -12,7 +12,7 @@ import { modelName } from "./usage-analytics.js";
 
 export const TELEMETRY_ID_FILE_NAME = "telemetry-id";
 /** Events wait in memory and reach our own server through the website in batches (ADR 20261102-201050). */
-const BATCH_SIZE = 100, MAX_QUEUED = 1_000, FIRST_FLUSH_MS = 10_000, FLUSH_MS = 60_000;
+const BATCH_SIZE = 100, MAX_QUEUED = 1_000, FIRST_FLUSH_MS = 10_000, FLUSH_MS = 60_000, FEATURE_FLUSH_MS = 60 * 60_000;
 
 const telemetryAppSurfaceStorage = new AsyncLocalStorage<RequestAppSurface>();
 
@@ -78,6 +78,11 @@ export type TelemetryEvent =
         is_child_thread: boolean;
         message_source: "queued_message" | "thread_create" | "thread_send";
         provider: string;
+        model?: string | null;
+        reasoning_level?: string | null;
+        service_tier?: string | null;
+        permission_mode?: string | null;
+        started_by?: "person" | "script" | "agent" | "system";
         /** A message the user typed in the first agent's thread (services/system/first-agent.ts). */
         first_agent?: true;
       };
@@ -204,6 +209,8 @@ export type TelemetryEvent =
   /** The "save as skill" card on a thread that repeats a job (docs/scopes/skill-suggestions.md). */
   | { name: "skill_suggestion"; properties: { action: "shown" | "accepted" | "dismissed" } }
   | { name: "cloud_choice"; properties: { action: (typeof CLOUD_CHOICE_ACTIONS)[number]; reason: (typeof CLOUD_CHOICE_REASONS)[number] | null } }
+  /** Hourly counts of composer & IDE feature use per execution target; numbers only, never text or names. */
+  | { name: "feature_usage"; properties: { execution: FeatureUsageExecution } & Partial<Record<FeatureUsageKey, number>> }
   /** A Local message the queue failed or dropped (services/threads/queue-drain-failure.ts). */
   | { name: "queue_delivery"; properties: { outcome: "failed" | "dropped"; message: string; waiting_on: string | null; thread_status: string | null; error: string | null; detail: string | null } };
 
@@ -214,7 +221,7 @@ export type ShareAction = (typeof SHARE_CLICKS)[number] | "created" | "updated" 
 export const WRAPPED_ACTIONS = ["viewed", "opened", "closed", "saved", "copied", "shared"] as const;
 export const CLOUD_CHOICE_ACTIONS = ["picked_local", "cloud_blocked", "forced_local", "switched_agent"] as const;
 export const CLOUD_CHOICE_REASONS = ["signed_out", "agent_unsupported", "agent_not_in_cloud", "claude_not_connected", "queue", "region"] as const;
-export const UPGRADE_PROMPTS = ["limit_notice", "queue", "queue_badge", "capacity_card", "capacity_badge", "limit_link", "plan_card", "free_tip", "auto_delete", "try_cloud", "new_thread_cloud", "limit_notice_pack", "mac_battery", "mac_cpu", "mac_memory", "mac_heat", "mac_disk", "mac_network", "moment_slept", "moment_quit", "moment_crowded", "one_click_scan"] as const;
+export const UPGRADE_PROMPTS = ["limit_notice", "queue", "queue_badge", "capacity_card", "capacity_badge", "limit_link", "plan_card", "free_tip", "auto_delete", "try_cloud", "new_thread_cloud", "limit_notice_pack", "mac_battery", "mac_cpu", "mac_memory", "mac_heat", "mac_disk", "mac_network", "moment_slept", "moment_quit", "moment_crowded", "one_click_scan", "account_menu", "account_menu_buy", "settings_account", "analytics_credits", "uncensored_gate"] as const;
 export const ACTIVATION_STEPS = ["cloud", "skill", "loop", "subagents", "phone"] as const;
 export type ActivationStep = (typeof ACTIVATION_STEPS)[number];
 export const POPUPS = ["credits", "star", "install", "star_card", "cloud_card"] as const;
@@ -228,6 +235,15 @@ export const CORNER_CARDS = ["invite", "call", "checklist", "wrapped", "scan", "
 export type CornerCard = (typeof CORNER_CARDS)[number];
 export const CORNER_ANSWERS = ["opened", "closed"] as const;
 export type CornerAnswer = (typeof CORNER_ANSWERS)[number];
+export const FEATURE_USAGE_KEYS = [
+  "slash_skill", "slash_fast", "slash_reasoning", "slash_model", "slash_location",
+  "mention_file", "mention_thread", "mention_plugin", "snippet", "voice", "attachment",
+  "cmd_k", "panel_diff", "panel_files", "panel_terminal", "panel_preview",
+  "thread_fork", "thread_rewind", "thread_stop", "permission_switch",
+] as const;
+export type FeatureUsageKey = (typeof FEATURE_USAGE_KEYS)[number];
+export const FEATURE_USAGE_EXECUTIONS = ["local", "cloud_sandbox", "cloud_vm", "app"] as const;
+export type FeatureUsageExecution = (typeof FEATURE_USAGE_EXECUTIONS)[number];
 const PLANS = ["free", "pro", "super", "ultra"];
 
 export type PluginTelemetryProperties = Record<string, TelemetryValue>;
@@ -254,13 +270,16 @@ const PUBLIC_MODEL_VENDORS = new Set([
   "kilo", "kilo-auto", "cline", "openclaw", "agent-zero", "stepfun", "bytedance", "bytedance-seed",
   "xiaomi", "ai21", "nousresearch", "nous", "allenai", "inflection", "inception", "arcee-ai",
   "featherless", "chutes", "nebius", "novita", "deepinfra", "baseten", "replicate", "cloudflare",
-  "synthetic", "venice",
+  "synthetic", "venice", "uncensored",
 ]);
 const PUBLIC_MODEL_SENTINELS = new Set(["auto", "default", "best", "unknown", "opusplan"]);
-/** Cloudroom Agent's one model (plugins/provider-cloudroom-agent/server.ts), raw and as `modelName` shows it in `token_usage`. */
+/** Built-in models that don't match PUBLIC_MODEL_FAMILY, raw and as `modelName` shows them in `token_usage`. */
 const BUILTIN_MODELS = new Set([
   "cloudroom/cloudroom-agent",
   "Cloudroom Agent",
+  "uncensored/e2ee-deepseek-v4-1-flash-1017-abliterated",
+  "e2ee-deepseek-v4-1-flash-1017-abliterated",
+  "DeepSeek V4.1 Flash Abliterated",
 ]);
 const KILO_AUTO_MODES = new Set(["free", "frontier", "balanced", "efficient"]);
 const PUBLIC_MODEL_SUFFIX = /:(?:free|thinking|beta|exacto|nitro|floor|online|extended|high|medium|low|max|fast)$/i;
@@ -360,7 +379,11 @@ function sanitizeTelemetryProperties(
 export interface TelemetryService {
   capture(event: TelemetryEvent): void;
   capturePlugin(pluginId: string, name: string, properties: PluginTelemetryProperties): void;
+  recordFeatureUsage(execution: FeatureUsageExecution, counts: Partial<Record<FeatureUsageKey, number>>): void;
+  flushFeatureUsage(): void;
   flush(): Promise<void>;
+  isEnabled(): boolean;
+  pendingCount(): number;
   setEnabled(enabled: boolean): void;
   setPlanSource(source: () => string | null): void;
   setPrivacyFilter(filter: TelemetryPrivacyFilter): void;
@@ -381,7 +404,11 @@ interface CreateTelemetryServiceArgs {
 const noopTelemetryService: TelemetryService = {
   capture: () => {},
   capturePlugin: () => {},
+  recordFeatureUsage: () => {},
+  flushFeatureUsage: () => {},
   flush: () => Promise.resolve(),
+  isEnabled: () => false,
+  pendingCount: () => 0,
   setEnabled: () => {},
   setPlanSource: () => {},
   setPrivacyFilter: () => {},
@@ -425,6 +452,7 @@ export async function createTelemetryService(
   let privacyFilter: TelemetryPrivacyFilter | null = null;
   let targetSource: (() => Promise<TelemetryTarget>) | null = null;
   const queue: { id: string; name: string; at: string; properties: object }[] = [];
+  const featureCounts = new Map<FeatureUsageExecution, Partial<Record<FeatureUsageKey, number>>>();
   let flushing: Promise<void> | null = null;
   let optOuts = 0;
   const sendBatches = async (): Promise<void> => {
@@ -477,13 +505,36 @@ export async function createTelemetryService(
     queue.push({ id: randomUUID(), name, at: timestamp, properties });
     if (queue.length >= BATCH_SIZE) void flush();
   };
+  const flushFeatureUsage = (): void => {
+    if (featureCounts.size === 0) return;
+    const pending = [...featureCounts.entries()];
+    featureCounts.clear();
+    for (const [execution, counts] of pending) send("feature_usage", { execution, ...counts });
+  };
+  setInterval(flushFeatureUsage, FEATURE_FLUSH_MS).unref();
   return {
     flush,
+    flushFeatureUsage,
+    recordFeatureUsage(execution, counts): void {
+      if (!telemetryEnabled) return;
+      const bucket = featureCounts.get(execution) ?? {};
+      let added = false;
+      for (const [key, value] of Object.entries(counts) as [FeatureUsageKey, number | undefined][]) {
+        if (typeof value === "number" && Number.isInteger(value) && value > 0) {
+          bucket[key] = (bucket[key] ?? 0) + Math.min(value, 10_000);
+          added = true;
+        }
+      }
+      if (added) featureCounts.set(execution, bucket);
+    },
+    isEnabled: () => telemetryEnabled,
+    pendingCount: () => queue.length,
     setEnabled(enabled: boolean): void {
       telemetryEnabled = enabled;
       if (!enabled) {
         optOuts += 1;
         queue.length = 0;
+        featureCounts.clear();
       }
     },
     setPlanSource(source): void {

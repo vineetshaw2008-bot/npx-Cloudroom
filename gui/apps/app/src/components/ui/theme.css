@@ -6,6 +6,9 @@
    Without this, utility classes used only by moved components — row-height,
    overlay, icon sizing — get purged from the app's CSS. */
 @source "../../../../../packages/shared-ui/src";
+@source not "../../../../../packages/shared-ui/src/lib/clsx.ts";
+@source not "../../../../../packages/shared-ui/src/lib/tailwind-merge.ts";
+@source not "../../../../../packages/shared-ui/src/lib/tooltip-primitive.tsx";
 
 @custom-variant dark (&:is(.dark *));
 
@@ -25,6 +28,8 @@
   --color-card-foreground: var(--card-foreground);
   --color-popover: var(--popover);
   --color-popover-foreground: var(--popover-foreground);
+  --color-menu-surface: var(--menu-surface);
+  --color-menu-border: var(--menu-border);
   --color-composer: var(--composer);
   --color-primary: var(--primary);
   --color-primary-text: var(--primary-text);
@@ -102,6 +107,7 @@
   --shadow-2xl: var(--shadow-2xl);
   --shadow-lift: var(--shadow-lift);
   --shadow-message: var(--shadow-message);
+  --shadow-menu: var(--shadow-menu);
 }
 
 /*
@@ -270,6 +276,52 @@
       var(--sidebar-accent),
       var(--sidebar-accent)
     );
+  }
+
+  /* Cmd+K search result: a short blue left bar and sweep on the sidebar row it
+     opened, then gone (2026-12-06, design C). Visual only; see
+     flashSidebarSearchResult. */
+  [data-sidebar-search-flash] {
+    --search-flash-color: oklch(0.66 0.17 252);
+    background-image:
+      linear-gradient(
+        100deg,
+        transparent calc(var(--search-flash-x) - 22%),
+        color-mix(in oklab, var(--search-flash-color) calc(var(--search-flash-alpha) * 32%), transparent) var(--search-flash-x),
+        transparent calc(var(--search-flash-x) + 22%)
+      ),
+      linear-gradient(
+        90deg,
+        color-mix(in oklab, var(--search-flash-color) calc(var(--search-flash-alpha) * 20%), transparent),
+        transparent 85%
+      ) !important;
+    box-shadow: inset 3px 0 0
+      color-mix(in oklab, var(--search-flash-color) calc(var(--search-flash-alpha) * 100%), transparent) !important;
+    animation: sidebar-search-flash 2s ease-out;
+  }
+
+  /* A project's sticky label is opaque; let the sweep show through it. */
+  [data-sidebar-search-flash] [data-sidebar="group-label"] {
+    background-color: transparent !important;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    [data-sidebar-search-flash] {
+      animation-name: sidebar-search-flash-still;
+    }
+  }
+
+  @keyframes sidebar-search-flash {
+    0% { --search-flash-alpha: 0; --search-flash-x: -30%; }
+    8% { --search-flash-alpha: 1; }
+    50% { --search-flash-x: 130%; }
+    60% { --search-flash-alpha: 1; }
+    100% { --search-flash-alpha: 0; --search-flash-x: 130%; }
+  }
+
+  @keyframes sidebar-search-flash-still {
+    0%, 60% { --search-flash-alpha: 1; }
+    100% { --search-flash-alpha: 0; }
   }
 
   /* Ambient sky-blue glow for a thread actively using computer use (David, 2026-11-19, design 1C). */
@@ -570,6 +622,14 @@
   --card-foreground: var(--ink);
   --popover: var(--canvas);
   --popover-foreground: var(--ink);
+  /* Dropdown and right-click menus are the exception: a lifted sheet, one step
+   * lighter than what they float over, with a neutral (never lime) hairline. */
+  --menu-surface: color-mix(in oklab, white 55%, var(--canvas));
+  --menu-border: color-mix(in oklab, var(--ink) 10%, transparent);
+  --shadow-menu:
+    inset 0px 1px 0px 0px hsl(0 0% 100% / 0.7),
+    0px 14px 34px -10px hsl(0 0% 20% / 0.25),
+    0px 3px 8px -2px hsl(0 0% 20% / 0.12);
   /* The chat input is the one surface lifted off the light-gray page. */
   --composer: oklch(1 0 0);
   --primary: #bfff00;
@@ -660,6 +720,8 @@
    * so it composites over card and page alike. */
   --surface-attention: color-mix(in oklab, var(--attention) 14%, transparent);
   --surface-selected: color-mix(in oklab, var(--primary) 16%, transparent);
+  /* Chat input text selection: system blue, not lime (lime muddies to olive). */
+  --text-selection: rgb(0 122 255 / 0.22);
   --surface-selected-border: color-mix(
     in oklab,
     var(--primary) 35%,
@@ -678,6 +740,7 @@
   --pill-shadow: none;
   /* Skill mentions: electric lime is unreadable on white, so light uses olive-lime. */
   --skill-mention-foreground: #4d7c0f;
+  --harness-command-foreground: #0f766e;
   --pill-surface-selected: linear-gradient(
     to bottom,
     color-mix(in oklch, var(--ink) 11.8%, var(--canvas)),
@@ -824,6 +887,13 @@
   --card-foreground: var(--ink);
   --popover: var(--canvas);
   --popover-foreground: var(--ink);
+  /* Menus lift above the sidebar they open over (see the light block). */
+  --menu-surface: color-mix(in oklab, var(--ink) 8.5%, var(--canvas));
+  --menu-border: color-mix(in oklab, var(--ink) 7%, transparent);
+  --shadow-menu:
+    inset 0px 1px 0px 0px hsl(0 0% 100% / 0.06),
+    0px 14px 34px -10px hsl(0 0% 0% / 0.7),
+    0px 3px 8px -2px hsl(0 0% 0% / 0.45);
   /* The chat input lifts to a lighter gray than the page. */
   --composer: color-mix(in oklch, var(--ink) 12%, var(--canvas));
   --primary: #bfff00;
@@ -896,6 +966,7 @@
   );
   --surface-attention: color-mix(in oklab, var(--attention) 12%, transparent);
   --surface-selected: color-mix(in oklab, var(--primary) 12%, transparent);
+  --text-selection: rgb(10 132 255 / 0.42);
   --surface-selected-border: color-mix(
     in oklab,
     var(--primary) 35%,
@@ -912,6 +983,7 @@
   --pill-icon: var(--ink);
   --pill-shadow: inset 0 1px 0 color-mix(in oklab, white 5%, transparent);
   --skill-mention-foreground: #ccff00;
+  --harness-command-foreground: #2dd4bf;
   --pill-surface-selected: linear-gradient(
     to bottom,
     color-mix(in oklch, var(--ink) 20.7%, var(--canvas)),
@@ -1044,6 +1116,18 @@
   }
 }
 
+@property --search-flash-alpha {
+  syntax: "<number>";
+  inherits: false;
+  initial-value: 0;
+}
+
+@property --search-flash-x {
+  syntax: "<percentage>";
+  inherits: false;
+  initial-value: -30%;
+}
+
 /*
  * Non-inherited on purpose. The sidebar resize drag rewrites this length on
  * every animation frame; an inherited custom property change makes the
@@ -1138,13 +1222,9 @@
   }
 
   /*
-   * Working indicator: a 3x3 pixel grid beside "Working..." and "Thinking…". A
-   * wave crosses it from a new direction each pass (diagonal, sideways, up,
-   * down), then ripples out of the center and back in. Every pass is the same
-   * pulse keyframe: a cell runs it six times, each with its own delay, and
-   * `animation-composition: add` sums them onto the resting pixel. Additive
-   * animations run on the main thread, so the grid gets its own layer for the
-   * same reason `.animate-shine` does.
+   * Working indicator: a 3x3 pixel grid beside "Working..." and "Thinking…".
+   * Runs one non-additive opacity+transform wave per cell so Chromium keeps it
+   * on the GPU compositor instead of ticking style recalc on the main thread.
    */
   .working-grid {
     display: inline-grid;
@@ -1180,16 +1260,8 @@
   .working-grid i::after {
     background: var(--primary);
     opacity: 0;
-    animation: working-grid-pulse 8s ease-in-out infinite;
-    animation-name:
-      working-grid-pulse, working-grid-pulse, working-grid-pulse,
-      working-grid-pulse, working-grid-pulse, working-grid-pulse;
-    animation-composition: add;
-    animation-delay:
-      calc((var(--r) + var(--c)) * 150ms), calc(1350ms + var(--c) * 230ms),
-      calc(2650ms + (2 - var(--r) + var(--c)) * 150ms),
-      calc(4000ms + var(--r) * 230ms), calc(5300ms + var(--k) * 230ms),
-      calc(6500ms + (1.7 - var(--k)) * 230ms);
+    animation: working-grid-pulse 1.6s ease-in-out infinite;
+    animation-delay: calc((var(--r) + var(--c)) * 150ms);
   }
 
   /* Per-harness "Working..." icon: a strip of 28px frames, shown at 14px and stepped frame by frame. */
@@ -1240,14 +1312,12 @@
     animation: harness-fusion-grid var(--fusion-duration) ease-in-out infinite;
   }
 
-  /* Two passes, timed as fractions of the cycle: diagonal, then sideways. */
+  /* Two GPU-composited pulses baked into one keyframe cycle (no additive main-thread ticks). */
   .harness-fusion .working-grid i::after {
     animation: harness-fusion-pulse var(--fusion-duration) ease-in-out infinite;
-    animation-name: harness-fusion-pulse, harness-fusion-pulse;
-    animation-composition: add;
-    animation-delay:
-      calc(var(--fusion-duration) * (0.4733 + (var(--r) + var(--c)) * 0.025)),
-      calc(var(--fusion-duration) * (0.6983 + var(--c) * 0.0383));
+    animation-delay: calc(
+      var(--fusion-duration) * (0.4733 + (var(--r) + var(--c)) * 0.025)
+    );
   }
 
   /*
@@ -1619,18 +1689,22 @@
   }
 }
 
-/* working-grid-pulse, as fractions of a 6s cycle: 180ms in, 40ms hold, 560ms out. */
+/* Two pulses baked into one 6s cycle, non-additive so Chromium composites on GPU. */
 @keyframes harness-fusion-pulse {
   0%,
   13%,
+  22.5%,
+  35.5%,
   100% {
     opacity: 0;
-    transform: scale(1);
+    transform: scale(0.8);
   }
   3%,
-  3.667% {
+  3.667%,
+  25.5%,
+  26.167% {
     opacity: 1;
-    transform: scale(1.475);
+    transform: scale(1.18);
   }
 }
 
@@ -1648,18 +1722,18 @@
   }
 }
 
-/* Added on top of the resting scale(0.8): 180ms in, 40ms hold, 560ms out, then idle. */
+/* Non-additive 1.6s pulse (180ms in, 40ms hold, 560ms out) so Chromium composites on GPU. */
 @keyframes working-grid-pulse {
   0%,
-  9.75%,
+  49%,
   100% {
     opacity: 0;
-    transform: scale(1);
+    transform: scale(0.8);
   }
-  2.25%,
-  2.75% {
+  11.25%,
+  13.75% {
     opacity: 1;
-    transform: scale(1.475);
+    transform: scale(1.18);
   }
 }
 

@@ -30,6 +30,7 @@ import { z } from "zod";
 import { hostContract, type AppIdentity, type HostStatus } from "./contract.js";
 import { inspectBrowserControl, openBrowserInspectPage } from "./browser-control.js";
 import { DRIVER, SESSION_TOOLS, assetFor, withoutFilteredSince } from "./driver.js";
+import { createWindowsHostEntry } from "./host-windows.js";
 
 const run = promisify(execFile);
 const IDLE_STOP_MS = 2 * 60_000;
@@ -353,11 +354,13 @@ function prelaunchErrorDetail(error: unknown, signal?: AbortSignal) {
     : "launcher failed";
 }
 
-// An app the driver cold-starts inherits the driver's private HOME (#942), so the host starts
-// it first the driver's way, but with the user's own HOME; the driver's launch_app then finds
-// it running. If prelaunch fails or cannot confirm the app is running, return an error instead
-// of letting the driver cold-start it with its private HOME (#2745). Inspector ports, new
-// instances and extra arguments need the driver's own launch, so those keep the private HOME.
+// The host starts a closed app first the driver's way, but with the user's own HOME, and
+// confirms it is running; the driver's launch_app then attaches (#942). If prelaunch fails or
+// cannot confirm the app is running, return an error instead of an unconfirmed driver launch
+// (#2745). Inspector ports, new instances and extra arguments need the driver's own launch.
+// Before Cua 0.73.1 that launch gave apps the driver's private HOME; since 0.73.1 it builds
+// their environment from the user's account record (HOME, USER, SHELL), a fixed system PATH,
+// and macOS's per-user TMPDIR, never the driver's own environment.
 // Never pass process.env: it has ELECTRON_RUN_AS_NODE, which breaks Electron apps.
 async function openWithUserHome(
   args: Record<string, unknown>,
@@ -388,20 +391,20 @@ async function openWithUserHome(
   } catch (error) {
     return {
       ok: false,
-      message: `Could not confirm "${app}" started with your home folder (${prelaunchErrorDetail(error, signal)}). Refused to fall back to Cua Driver's private profile.`,
+      message: `Could not confirm "${app}" started with your home folder (${prelaunchErrorDetail(error, signal)}).`,
     };
   }
   if (outcome === "running" || outcome === "launched") return { ok: true };
   if (outcome === "timeout") {
     return {
       ok: false,
-      message: `Timed out waiting for "${app}" to start with your home folder. Refused to fall back to Cua Driver's private profile.`,
+      message: `Timed out waiting for "${app}" to start with your home folder.`,
     };
   }
   if (outcome === "exited") {
     return {
       ok: false,
-      message: `"${app}" exited before startup could be confirmed with your home folder. Refused to fall back to Cua Driver's private profile.`,
+      message: `"${app}" exited before startup could be confirmed with your home folder.`,
     };
   }
   if (outcome === "protected") {
@@ -413,12 +416,12 @@ async function openWithUserHome(
   if (outcome === "not_found" || outcome === "skip") {
     return {
       ok: false,
-      message: `Could not locate "${app}" to start it with your home folder. Refused to fall back to Cua Driver's private profile.`,
+      message: `Could not locate "${app}" to start it with your home folder.`,
     };
   }
   return {
     ok: false,
-    message: `Could not confirm "${app}" started with your home folder (unexpected prelaunch result: ${JSON.stringify(outcome)}). Refused to fall back to Cua Driver's private profile.`,
+    message: `Could not confirm "${app}" started with your home folder (unexpected prelaunch result: ${JSON.stringify(outcome)}).`,
   };
 }
 
@@ -442,7 +445,7 @@ function parseDriverJson(stdout: string): unknown {
   );
 }
 
-async function saveImages(stdout: string, shotsDir: string) {
+export async function saveImages(stdout: string, shotsDir: string) {
   if (!stdout.includes("_b64")) return stdout;
   let parsed: unknown;
   try {
@@ -458,8 +461,12 @@ async function saveImages(stdout: string, shotsDir: string) {
     for (const [key, entry] of Object.entries(value)) {
       const match = /^(.*)_(png|jpeg|jpg)_b64$/.exec(key);
       if (match && typeof entry === "string") {
-        const file = join(shotsDir, `${match[1]}-${randomUUID().slice(0, 8)}.${match[2] === "png" ? "png" : "jpg"}`);
-        writes.push({ file, data: Buffer.from(entry, "base64") });
+        const data = Buffer.from(entry, "base64");
+        // The bytes decide the extension: Cua 0.73 sends JPEG browser screenshots under `screenshot_png_b64`.
+        const jpeg = data[0] === 0xff && data[1] === 0xd8 && data[2] === 0xff;
+        const ext = jpeg ? "jpg" : match[2] === "png" ? "png" : "jpg";
+        const file = join(shotsDir, `${match[1]}-${randomUUID().slice(0, 8)}.${ext}`);
+        writes.push({ file, data });
         out[`${match[1]}_file`] = file;
       } else out[key] = visit(entry);
     }
@@ -1259,4 +1266,6 @@ export function createHostEntry() {
   });
 }
 
-export default createHostEntry();
+export default process.platform === "win32"
+  ? createWindowsHostEntry({ saveImages, pruneOldVersions })
+  : createHostEntry();

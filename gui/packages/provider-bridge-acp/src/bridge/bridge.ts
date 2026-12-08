@@ -4,6 +4,10 @@ import {
   reasoningEffortsForLevels,
 } from "@cloudroom/domain";
 import type { AvailableModel, PromptInput, ReasoningLevel } from "@cloudroom/domain";
+import {
+  detectLocalInference,
+  syncHermesLocalProvidersConfig,
+} from "@cloudroom/process-utils/local-models";
 import { acpLaunchSpecSchema, type AcpLaunchSpec } from "../launch-spec.js";
 import {
   BRIDGE_INBOUND_REQUEST_METHODS,
@@ -652,9 +656,18 @@ const DEFAULT_MODEL_NAME_TIMEOUT_MS = 5_000;
 async function readAgentDefaultModelName(
   agent: AcpAgentCommandParam,
   dialect: AcpDialect,
+  deadline: number,
 ): Promise<string | undefined> {
   const args = dialect.defaultModelArgs?.(agent.args);
-  if (args === undefined || dialect.defaultModelName === undefined) {
+  const timeoutMs = Math.min(
+    DEFAULT_MODEL_NAME_TIMEOUT_MS,
+    deadline - Date.now(),
+  );
+  if (
+    args === undefined ||
+    dialect.defaultModelName === undefined ||
+    timeoutMs <= 0
+  ) {
     return undefined;
   }
   try {
@@ -664,7 +677,7 @@ async function readAgentDefaultModelName(
         ...withoutBridgeRuntimeEnv(process.env),
         ...(agent.envVars ?? {}),
       },
-      timeoutMs: DEFAULT_MODEL_NAME_TIMEOUT_MS,
+      timeoutMs,
       maxBuffer: 64 * 1024,
     });
     return dialect.defaultModelName(stdout);
@@ -675,12 +688,27 @@ async function readAgentDefaultModelName(
 }
 
 const MODEL_LIST_TIMEOUT_MS = 30_000;
+// The server waits 30 s for provider.list_models (COMMAND_TIMEOUT_MS). ACP-native discovery, its reasoning probe and
+// the default-model lookup share it, less 0.5 s for this bridge's start and reply (~0.1 s measured) (#3605).
+const ACP_NATIVE_MODEL_LIST_BUDGET_MS = 29_500;
 const ACP_NATIVE_REASONING_DISCOVERY_TIMEOUT_MS = 5_000;
 const AUTH_REQUIRED_MODEL_LIST_ERROR_MESSAGE =
   "ACP agent is not authenticated.";
 // `grok models` exits 0 and still lists models when signed out or expired; its
 // ACP side then advertises only the interactive `grok.com` login.
 const SIGNED_OUT_MODEL_LIST_LINE = "You are not authenticated.";
+
+// The server's own code: the picker shows "Timed out" with Retry, not a made-up "Agent default" (#3605). The server
+// keeps the message as the error's detail, and the picker shows it, e.g. Hermes's hint to keep its gateway running.
+function acpModelListTimeoutError(dialect: AcpDialect | undefined): Error {
+  return Object.assign(
+    new Error(
+      dialect?.modelListTimeoutError ??
+        `The agent did not list its models within ${ACP_NATIVE_MODEL_LIST_BUDGET_MS / 1000} s.`,
+    ),
+    { code: "command_timeout" },
+  );
+}
 
 function reasoningSupportFromCli(
   reasoningCli:
@@ -1039,12 +1067,15 @@ async function loadSessionDiscoveredModels(
   agent: AcpAgentCommandParam,
   reasoningProbePriorityModelIds: readonly string[],
   parameterizedModelPicker: boolean,
-  deleteSessionArgs: AcpDialect["deleteSessionArgs"],
+  dialect: AcpDialect | undefined,
+  probeReasoning: boolean,
+  deadline: number,
 ): Promise<{ models: AvailableModel[] | null; currentModelId?: string }> {
   const key = JSON.stringify({
     agent,
     reasoningProbePriorityModelIds,
     parameterizedModelPicker,
+    probeReasoning,
   });
   if (
     cachedSessionDiscoveredModels?.key === key &&
@@ -1073,15 +1104,12 @@ async function loadSessionDiscoveredModels(
 
   let timeout: ReturnType<typeof setTimeout> | undefined;
   let probeSessionId: string | undefined;
+  const timedOut = acpModelListTimeoutError(dialect);
   const timeoutReached = new Promise<never>((_, reject) => {
     timeout = setTimeout(() => {
-      connection.kill();
-      reject(
-        new Error(
-          `ACP-native model discovery timed out after ${MODEL_LIST_TIMEOUT_MS}ms`,
-        ),
-      );
-    }, MODEL_LIST_TIMEOUT_MS);
+      void connection.kill({ descendants: true });
+      reject(timedOut);
+    }, deadline - Date.now());
   });
 
   try {
@@ -1130,12 +1158,30 @@ async function loadSessionDiscoveredModels(
       return { models: sessionModels };
     }
 
-    const reasoningByModel = await discoverAcpNativeReasoningByModel({
-      connection,
-      sessionId: newSession.sessionId,
-      modelOption,
-      reasoningProbePriorityModelIds,
-    });
+    // Static levels (Hermes) mean one reasoning select for every model: read it from session/new instead of
+    // switching to each model; without one, the static levels apply (#3605).
+    const reasoningOption = findAcpThoughtLevelConfigOption(
+      newSession.configOptions,
+    );
+    const reasoningByModel = probeReasoning
+      ? await discoverAcpNativeReasoningByModel({
+          connection,
+          sessionId: newSession.sessionId,
+          modelOption,
+          reasoningProbePriorityModelIds,
+          timeoutMs: Math.min(
+            ACP_NATIVE_REASONING_DISCOVERY_TIMEOUT_MS,
+            deadline - Date.now(),
+          ),
+        })
+      : reasoningOption === undefined
+        ? null
+        : new Map(
+            configOptionModels.map((model) => [
+              model.id,
+              buildAcpNativeReasoningSupport(reasoningOption),
+            ]),
+          );
     const models =
       reasoningByModel === null
         ? configOptionModels
@@ -1147,6 +1193,9 @@ async function loadSessionDiscoveredModels(
     };
     return { models };
   } catch (error) {
+    if (error === timedOut) {
+      throw error;
+    }
     // A signed-out agent (agy answers session/new with -32000) must show Sign in, not a fake "Agent default" model.
     if (error instanceof AcpAuthRequiredError || isAcpAuthRequiredResponse(error)) {
       throw new AcpModelListAuthRequiredError();
@@ -1165,11 +1214,12 @@ async function loadSessionDiscoveredModels(
     if (timeout !== undefined) {
       clearTimeout(timeout);
     }
-    const exited = connection.kill();
+    // Also what the agent started: agy leaves the user's MCP servers running when it exits (#3564).
+    const exited = connection.kill({ descendants: true });
     const deleteArgs =
       probeSessionId === undefined
         ? undefined
-        : deleteSessionArgs?.(agent.args, probeSessionId);
+        : dialect?.deleteSessionArgs?.(agent.args, probeSessionId);
     if (deleteArgs !== undefined) {
       // Best effort, in the background once the agent is gone: a delete never fails or slows the list.
       void exited
@@ -1191,6 +1241,7 @@ async function discoverAcpNativeReasoningByModel(args: {
   sessionId: string;
   modelOption: AcpConfigOption | undefined;
   reasoningProbePriorityModelIds: readonly string[];
+  timeoutMs: number;
 }): Promise<ReadonlyMap<string, AcpNativeReasoningSupport> | null> {
   const modelOptions = args.modelOption?.options ?? [];
   if (!args.modelOption || modelOptions.length === 0) {
@@ -1223,7 +1274,7 @@ async function discoverAcpNativeReasoningByModel(args: {
     timeout = setTimeout(() => {
       args.connection.kill();
       resolve(supportByModel);
-    }, ACP_NATIVE_REASONING_DISCOVERY_TIMEOUT_MS);
+    }, args.timeoutMs);
   });
 
   try {
@@ -1643,13 +1694,17 @@ function buildPromptContentBlocks(
   const blocks: AcpContentBlock[] = [];
 
   const instructions = session.pendingInstructions;
-  if (instructions) {
-    session.pendingInstructions = undefined;
-    blocks.push({
-      type: "text",
-      text: `<system_instructions>\n${instructions}\n</system_instructions>`,
-    });
-  }
+  session.pendingInstructions = undefined;
+  const instructionBlock: AcpContentBlock | null = instructions
+    ? {
+        type: "text",
+        text: `<system_instructions>\n${instructions}\n</system_instructions>`,
+      }
+    : null;
+  // An agent runs a slash command (agy's `/swarm`) only when the prompt starts with it, so the rules go after it.
+  const startsWithCommand =
+    input[0]?.type === "text" && input[0].text.startsWith("/");
+  if (instructionBlock && !startsWithCommand) blocks.push(instructionBlock);
 
   for (const item of input) {
     switch (item.type) {
@@ -1692,6 +1747,7 @@ function buildPromptContentBlocks(
     }
   }
 
+  if (instructionBlock && startsWithCommand) blocks.push(instructionBlock);
   return blocks;
 }
 
@@ -2141,9 +2197,15 @@ async function startAgentSession(
       void releaseCursorMcpApproval(session);
       const reportExit = (): void => {
         session.exitReportPending = false;
-        if (session.stopping || session.promptErrorEmitted) {
-          return;
+        if (session.stopping) return;
+        const backgroundDeltas = session.translator.closeBackgroundCommands(
+          session.bbThreadId,
+          "failed",
+        );
+        if (backgroundDeltas.length > 0) {
+          sendThreadDeltas(session.bbThreadId, backgroundDeltas);
         }
+        if (session.promptErrorEmitted) return;
         emitSessionError(
           session,
           `ACP agent "${agentLabel}" exited unexpectedly` +
@@ -3381,13 +3443,28 @@ async function handleModelList(
           ...(dialectId === undefined ? {} : { dialectId }),
           command: params.agent.command,
         });
+  // Hermes' local-model sync below spends the same budget as discovery (#3605).
+  const deadline = Date.now() + ACP_NATIVE_MODEL_LIST_BUDGET_MS;
+  if (
+    agentDialect?.id === "hermes" &&
+    !process.env.VITEST &&
+    process.env.ROOM_DISABLE_LOCAL_MODELS !== "1"
+  ) {
+    const local = await detectLocalInference({ autoStartManaged: true }).catch(() => null);
+    if (local) {
+      const changed = await syncHermesLocalProvidersConfig(local).catch(() => false);
+      if (changed) cachedSessionDiscoveredModels = null;
+    }
+  }
   const discovery =
     params.listCommand === undefined && params.agent
       ? await loadSessionDiscoveredModels(
           params.agent,
           params.reasoningProbePriorityModelIds,
           params.parameterizedModelPicker,
-          agentDialect?.deleteSessionArgs,
+          agentDialect,
+          params.nativeReasoning === undefined,
+          deadline,
         )
       : { models: null };
   if (discovery.models) {
@@ -3406,8 +3483,12 @@ async function handleModelList(
   const defaultModelName =
     discovery.currentModelId ??
     (params.listCommand === undefined && params.agent && agentDialect
-      ? await readAgentDefaultModelName(params.agent, agentDialect)
+      ? await readAgentDefaultModelName(params.agent, agentDialect, deadline)
       : undefined);
+  // Past the budget the server has given up, and a placeholder would stand as the list for 10 min (#3605).
+  if (Date.now() >= deadline) {
+    throw acpModelListTimeoutError(agentDialect);
+  }
   sendResult(id, {
     models: [
       applyConfiguredReasoningToModel(acpDefaultModel(defaultModelName), {

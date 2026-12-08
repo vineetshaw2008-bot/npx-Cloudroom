@@ -160,6 +160,7 @@ import {
 } from "./timeline-row-containment.js";
 import { NESTED_TIMELINE_GROUP_LINE_CLASS_NAME } from "./timeline-nested-group-line.js";
 import { getThreadRoutePath } from "@/lib/route-paths";
+import { recordThreadScrollEvent } from "@/lib/perf";
 import {
   fetchThreadConversationOutline,
   useThreadTimelineTurnSummaryDetails,
@@ -169,20 +170,12 @@ import {
   type ThreadTimelineTurnSummaryDetailsQueryIdentity,
 } from "@/hooks/queries/query-keys";
 import {
-  useSenderThreadMetadataById,
-  type SenderThreadMetadata,
-} from "@/hooks/useSenderThreadMetadataById";
-import {
   EMPTY_PLUGIN_SLOT_SNAPSHOT,
   getPluginSlotSnapshot,
   subscribePluginSlots,
   type PluginMessageActionSlot,
 } from "@/lib/plugin-slots.js";
 import { runPluginMessageAction } from "@/lib/plugin-message-actions.js";
-import {
-  isPluginSideChatSenderThread,
-  senderPluginId,
-} from "@/lib/side-chat-plugin.js";
 import {
   buildMessageDirectiveRegistry,
   MessageDirectiveRegistryProvider,
@@ -288,6 +281,7 @@ interface TimelineRowsListProps {
 
 interface TimelineUnreadDividerProps {
   autoScroll: boolean;
+  claimAutoScroll: () => boolean;
 }
 
 interface TimelineRowViewProps {
@@ -407,10 +401,6 @@ interface ConversationRowContentProps extends ConversationRowProps {
 
 const TimelineRendererStaticContext =
   createContext<TimelineRendererStaticContextValue | null>(null);
-const SenderThreadMetadataContext = createContext<ReadonlyMap<
-  string,
-  SenderThreadMetadata
-> | null>(null);
 const TimelineTurnStateContext =
   createContext<TimelineTurnStateContextValue | null>(null);
 const LatestActionableAssistantMessageIdContext = createContext<string | null>(
@@ -506,17 +496,6 @@ function useTimelineRendererStaticContext(): TimelineRendererStaticContextValue 
   const context = useContext(TimelineRendererStaticContext);
   if (!context) {
     throw new Error("Thread timeline renderer context is missing");
-  }
-  return context;
-}
-
-function useSenderThreadMetadataContext(): ReadonlyMap<
-  string,
-  SenderThreadMetadata
-> {
-  const context = useContext(SenderThreadMetadataContext);
-  if (!context) {
-    throw new Error("Thread timeline sender metadata context is missing");
   }
   return context;
 }
@@ -1052,7 +1031,6 @@ const ConversationRowContent = memo(function ConversationRowContent({
     threadId,
     workspaceRootPath,
   } = useTimelineRendererStaticContext();
-  const senderThreadMetadataById = useSenderThreadMetadataContext();
   if (
     row.role === "user" &&
     inlineMessageEditor !== undefined &&
@@ -1090,10 +1068,6 @@ const ConversationRowContent = memo(function ConversationRowContent({
     return <LoopRunMarker run={loop} createdAt={row.createdAt} />;
   }
   if (row.role === "user") {
-    const senderThreadMetadata =
-      row.senderThreadId === null
-        ? null
-        : (senderThreadMetadataById.get(row.senderThreadId) ?? null);
     const originKind = isForkSeedAnchorRow(row) ? threadOriginKind : null;
     const canEditMessage =
       onEditMessage !== undefined &&
@@ -1148,12 +1122,10 @@ const ConversationRowContent = memo(function ConversationRowContent({
         resolveSegmentLinkHref={resolveSegmentLinkHref}
         onTitleAction={onTitleAction}
         senderThreadId={row.senderThreadId}
-        senderThreadProjectId={senderThreadMetadata?.projectId}
-        senderThreadTitle={senderThreadMetadata?.title ?? null}
-        senderIsPluginSideChat={isPluginSideChatSenderThread(
-          senderThreadMetadata,
-        )}
-        senderPluginId={senderPluginId(senderThreadMetadata)}
+        senderThreadProjectId={row.sender?.projectId}
+        senderThreadTitle={row.sender?.title ?? null}
+        senderIsPluginSideChat={row.sender?.isSideChat ?? false}
+        senderPluginId={row.sender?.pluginId ?? null}
         systemMessageKind={row.systemMessageKind}
         systemMessageSubject={row.systemMessageSubject}
         pluginActions={rowPluginActions}
@@ -1215,30 +1187,42 @@ const ConversationRowContent = memo(function ConversationRowContent({
   );
 });
 
-function TimelineUnreadDivider({ autoScroll }: TimelineUnreadDividerProps) {
+function TimelineUnreadDivider({
+  autoScroll,
+  claimAutoScroll,
+}: TimelineUnreadDividerProps) {
+  const { threadId } = useTimelineRendererStaticContext();
   const bottomAnchor = useBottomAnchoredScroll();
   const dividerRef = useRef<HTMLDivElement>(null);
-  const hasScrolledRef = useRef(false);
 
   useEffect(() => {
-    if (!autoScroll || !bottomAnchor || hasScrolledRef.current) {
+    if (!autoScroll || !bottomAnchor) {
       return;
     }
 
     const timeoutId = window.setTimeout(() => {
       const divider = dividerRef.current;
-      if (!divider) {
+      if (!divider || !claimAutoScroll()) {
         return;
       }
 
-      hasScrolledRef.current = true;
+      const scrollEl = bottomAnchor.getScrollElement();
+      const fromTop = scrollEl ? Math.round(scrollEl.scrollTop) : -1;
+      const maxBefore = scrollEl
+        ? Math.round(Math.max(0, scrollEl.scrollHeight - scrollEl.clientHeight))
+        : -1;
       bottomAnchor.scrollElementIntoViewClampedToMaxScroll({
         element: divider,
+      });
+      const toTop = scrollEl ? Math.round(scrollEl.scrollTop) : -1;
+      recordThreadScrollEvent({
+        threadId,
+        detail: `unread_divider from=${fromTop} to=${toTop} max=${maxBefore}`,
       });
     }, 0);
 
     return () => window.clearTimeout(timeoutId);
-  }, [autoScroll, bottomAnchor]);
+  }, [autoScroll, bottomAnchor, claimAutoScroll, threadId]);
 
   return (
     <div
@@ -2251,6 +2235,21 @@ function TimelineRowsList({
   );
   const [standaloneMeasurements] = useState(() => new Map<string, number>());
   const measurements = inheritedMeasurements ?? standaloneMeasurements;
+  const scrolledUnreadDividerKeyRef = useRef<string | null>(null);
+  const unreadDividerKey =
+    unreadDividerPlacement === null
+      ? null
+      : `${threadId ?? ""}:${unreadDividerPlacement.kind === "before-first" ? "before-first" : unreadDividerPlacement.cutoffAt}`;
+  const claimUnreadDividerAutoScroll = useCallback(() => {
+    if (
+      unreadDividerKey === null ||
+      scrolledUnreadDividerKeyRef.current === unreadDividerKey
+    ) {
+      return false;
+    }
+    scrolledUnreadDividerKeyRef.current = unreadDividerKey;
+    return true;
+  }, [unreadDividerKey]);
   const searchExpandedRowIds = useTimelineSearchExpansionRowIds(rows);
   const stableSearchExpandedRowIds = useStableReadonlySet(searchExpandedRowIds);
   useScrollToSearchedMessage(rows, threadId, {
@@ -2347,7 +2346,8 @@ function TimelineRowsList({
             getScrollElement={getWindowingScrollElement}
             itemKeys={itemKeys}
             measurements={measurements}
-            minItemCount={spacing === "top-level" ? 25 : 20}
+            minItemCount={spacing === "top-level" ? 10 : 20}
+            scrollLogThreadId={spacing === "top-level" ? threadId : undefined}
             renderItem={(index, windowedState) => {
               const item = items[index];
               if (item === undefined) {
@@ -2364,6 +2364,7 @@ function TimelineRowsList({
                   >
                     <TimelineUnreadDivider
                       autoScroll={unreadDividerAutoScroll}
+                      claimAutoScroll={claimUnreadDividerAutoScroll}
                     />
                   </div>
                 );
@@ -2500,7 +2501,6 @@ function ThreadTimelineRowsForTimelineView(props: ThreadTimelineRowsProps) {
     props.initialExpanded ?? EMPTY_ROW_ID_SET,
   );
   const projectId = props.projectId;
-  const senderThreadMetadataById = useSenderThreadMetadataById();
   const messageDirectiveSlots = useSyncExternalStore(
     subscribePluginSlots,
     () => getPluginSlotSnapshot().messageDirectives,
@@ -2711,8 +2711,7 @@ function ThreadTimelineRowsForTimelineView(props: ThreadTimelineRowsProps) {
   return (
     <MessageDirectiveRegistryProvider registry={messageDirectiveRegistry}>
       <TimelineRendererStaticContext.Provider value={staticContextValue}>
-        <SenderThreadMetadataContext.Provider value={senderThreadMetadataById}>
-          <LatestActionableAssistantMessageIdContext.Provider
+        <LatestActionableAssistantMessageIdContext.Provider
             value={latestActionableAssistantMessageId}
           >
             <LatestActionableUserMessageIdContext.Provider
@@ -2788,7 +2787,6 @@ function ThreadTimelineRowsForTimelineView(props: ThreadTimelineRowsProps) {
               </StreamingAssistantMessageIdContext.Provider>
             </LatestActionableUserMessageIdContext.Provider>
           </LatestActionableAssistantMessageIdContext.Provider>
-        </SenderThreadMetadataContext.Provider>
       </TimelineRendererStaticContext.Provider>
     </MessageDirectiveRegistryProvider>
   );

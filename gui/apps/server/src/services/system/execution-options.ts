@@ -16,7 +16,10 @@ import {
 import { getAppSettings, getProjectSourceByHost } from "@cloudroom/db";
 import type { LoggedWorkSessionDeps } from "../../types.js";
 import { ApiError } from "../../errors.js";
-import { callHostRetryableOnlineRpc } from "../hosts/online-rpc.js";
+import {
+  callHostRetryableOnlineRpc,
+  hostUnavailableReason,
+} from "../hosts/online-rpc.js";
 import { getHostPermissionCeiling } from "../hosts/permission-ceiling.js";
 import {
   requireConnectedHostSession,
@@ -252,6 +255,41 @@ export async function listSystemProviderInfosForHost(
     .list()
     .filter((registration) => visibleIds.has(registration.info.id))
     .map((registration) => registration.info);
+}
+
+/** Validation for one named provider only needs its host and registry info, not every installed plugin's health probe. */
+function resolveSingleProviderValidationPlan(
+  deps: LoggedWorkSessionDeps,
+  query: ListSystemProviderInfosRequest,
+): ResolveSystemProviderInfosPlanResult {
+  try {
+    const hostId = resolveSystemLookupHostId(deps, query);
+    requireConnectedHostSession(deps, hostId);
+    return {
+      hostId,
+      hostLookupError: null,
+      providersPromise: Promise.resolve(
+        includeRequestedRegisteredProvider(deps, [], query.providerId),
+      ),
+    };
+  } catch (error) {
+    if (!canOmitProviderDiscoveryForError(error)) {
+      throw error;
+    }
+    if (!isSuspendedHostUnavailableError(error)) {
+      deps.logger.warn(
+        expectedFallbackErrorLogFields(error),
+        "Failed to resolve host for provider discovery",
+      );
+    }
+    return {
+      hostId: null,
+      hostLookupError: error,
+      providersPromise: Promise.resolve(
+        includeRequestedRegisteredProvider(deps, [], query.providerId),
+      ),
+    };
+  }
 }
 
 function resolveSystemProviderInfosPlan(
@@ -496,8 +534,12 @@ async function resolveExecutionOptions(
     query.environmentId === undefined
       ? undefined
       : (requireEnvironment(deps.db, query.environmentId).path ?? undefined);
+  const skipInstalledProviderProbes =
+    access.kind === "validation" && query.providerId !== undefined;
   const { hostId, hostLookupError, providersPromise } =
-    resolveSystemProviderInfosPlan(deps, query);
+    skipInstalledProviderProbes
+      ? resolveSingleProviderValidationPlan(deps, query)
+      : resolveSystemProviderInfosPlan(deps, query);
   // A project's new thread lists where thread create checks its model (#1236).
   const cwd =
     environmentCwd ??
@@ -674,12 +716,17 @@ async function loadSystemProviderModels(
       providerId: args.provider.id,
       code: result.code,
       ...((result.code === "timeout" || result.code === "failed") &&
+      result.hostUnavailable === undefined &&
       deps.providerRegistry.get(args.provider.id)?.modelDiscoveryRestart
         ? { canRestart: true }
         : {}),
       ...(result.updateHint === undefined
         ? {}
         : { updateHint: result.updateHint }),
+      ...(result.detail === undefined ? {} : { detail: result.detail }),
+      ...(result.hostUnavailable === undefined
+        ? {}
+        : { hostUnavailable: result.hostUnavailable }),
     },
   };
 }
@@ -738,8 +785,11 @@ function buildModelLoadError({
   error,
   provider,
 }: BuildModelLoadErrorArgs): SystemExecutionOptionsModelLoadError {
+  // An offline or suspended machine says so, not that its CLI failed (#3519).
+  const hostUnavailable = hostUnavailableReason(error);
   return {
     providerId: provider.id,
     code: toProviderModelCatalogFailureCode(error),
+    ...(hostUnavailable === null ? {} : { hostUnavailable }),
   };
 }

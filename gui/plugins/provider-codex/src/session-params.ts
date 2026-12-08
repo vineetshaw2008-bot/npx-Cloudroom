@@ -804,6 +804,22 @@ export function shareThreadIdentityWithMcpServers(
   return result;
 }
 
+/**
+ * The Codex app's bundled browser and computer-use plugins (`node_repl`,
+ * `cua_repl`). They need that app's browser access host, so in Cloudroom they
+ * fail with "The browser access host is unavailable" (#3770). Codex 0.151+
+ * honors these per thread; older ones ignore them. `features.browser_use` and
+ * the like gate only the Codex app, not these tools.
+ */
+const CODEX_APP_HOST_PLUGINS = [
+  "browser",
+  "chrome",
+  "chrome-dev",
+  "chrome-internal",
+  "computer-use",
+  "unified-computer-use",
+] as const;
+
 export function buildCodexConfig(
   args: BuildCodexConfigArgs,
 ): { [key in string]?: JsonValue } | undefined {
@@ -830,10 +846,15 @@ export function buildCodexConfig(
     config["features.multi_agent"] = false;
     config["features.multi_agent_v2.max_concurrent_threads_per_session"] = 1;
   }
-  Object.assign(config, buildPrivateDataDenyConfig(args.options?.envVars));
+  for (const plugin of CODEX_APP_HOST_PLUGINS) {
+    config[`plugins.${plugin}@openai-bundled.enabled`] = false;
+  }
   config["memories.use_memories"] = args.options?.memoryEnabled ?? true;
   config["memories.generate_memories"] = args.options?.memoryEnabled ?? true;
   if (args.options?.permissionScope === "workspace") {
+    // Workspace only: Full access runs commands unsandboxed, and with the
+    // profile on, Codex still runs bwrap to read AGENTS.md (#3622).
+    Object.assign(config, buildPrivateDataDenyConfig(args.options.envVars));
     const writableRoots = combineWorkspaceWriteRoots(
       args.gitWritableRoots,
       args.additionalWorkspaceWriteRoots,

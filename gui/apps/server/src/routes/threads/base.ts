@@ -8,7 +8,6 @@ import {
   getThread,
   getThreadSectionById,
   listLatestEventTimesByThreadIds,
-  listLatestTurnExecutionsByThreadIds,
   listThreadMentionRowsByIds,
   listThreadsWithPendingInteractionState,
   searchThreadsWithPendingInteractionState,
@@ -28,6 +27,7 @@ import {
   type ThreadIncludeOption,
   type ThreadChildSummaryResponse,
   type ThreadCountResponse,
+  type ThreadRequestLookupResponse,
   type ThreadRunningResponse,
   type ThreadSearchResponse,
   type ThreadWithIncludesResponse,
@@ -51,7 +51,10 @@ import { listRunningThreadsWithIntendedHosts } from "../../services/threads/disp
 import { dispatchThreadRenameCommand } from "../../services/threads/thread-commands.js";
 import { deleteThreadOnMac } from "../../services/threads/thread-lifecycle.js";
 import { listThreadWithDescendants } from "../../services/threads/thread-archive.js";
-import { createThreadOnce } from "../../services/threads/thread-create.js";
+import {
+  createThreadOnce,
+  findThreadByRequestId,
+} from "../../services/threads/thread-create.js";
 import { cancelThreadTitleRetry } from "../../services/threads/thread-metadata-inference.js";
 import { cancelTitleRecheck } from "../../services/threads/title-recheck.js";
 import { createThreadForkFromRequest } from "../../services/threads/thread-fork.js";
@@ -70,6 +73,11 @@ import {
   switchThreadHarness,
   type HarnessSwitchResend,
 } from "../../services/threads/thread-harness-switch.js";
+import {
+  assertMachineThreadAllowed,
+  assertMachineThreadCreateAllowed,
+  assertMachineThreadForkAllowed,
+} from "../../machine-access-guard.js";
 
 function parseThreadIncludes(query: ThreadGetQuery): Set<ThreadIncludeOption> {
   const includes = new Set<ThreadIncludeOption>();
@@ -252,6 +260,7 @@ export function registerThreadBaseRoutes(app: Hono, deps: AppDeps): void {
       includeArchived: query.includeArchived === "true",
       archivedOnly: query.archivedOnly === "true",
       includeHidden: query.includeHidden === "true",
+      includeMentionableHidden: query.includeMentionableHidden === "true",
     });
     const response: ThreadCountResponse = {
       total: result.total,
@@ -264,6 +273,24 @@ export function registerThreadBaseRoutes(app: Hono, deps: AppDeps): void {
     return context.json(
       listRunningThreadsWithIntendedHosts(deps) satisfies ThreadRunningResponse,
     );
+  });
+
+  get(routes.byRequestId, (context, query) => {
+    requirePublicProject(deps.db, query.projectId);
+    const { state, thread } = findThreadByRequestId(
+      deps,
+      query.projectId,
+      query.requestId,
+    );
+    return context.json({
+      state,
+      threadId: thread?.id ?? null,
+      // A deleted thread is named, never shown, like GET /threads/:id.
+      thread:
+        thread && thread.deletedAt === null
+          ? toThreadResponseFromThread(deps, { thread })
+          : null,
+    } satisfies ThreadRequestLookupResponse);
   });
 
   get(routes.list, (context, query) => {
@@ -301,6 +328,7 @@ export function registerThreadBaseRoutes(app: Hono, deps: AppDeps): void {
       ...(query.originKind ? { originKind: query.originKind } : {}),
       ...(query.originPluginId ? { originPluginId: query.originPluginId } : {}),
       includeHidden: query.includeHidden === "true",
+      includeMentionableHidden: query.includeMentionableHidden === "true",
       archived:
         query.archived === undefined ? undefined : query.archived === "true",
       hasParent:
@@ -308,23 +336,29 @@ export function registerThreadBaseRoutes(app: Hono, deps: AppDeps): void {
       ...(limit !== undefined ? { limit } : {}),
       ...(offset !== undefined ? { offset } : {}),
     });
-    const idsOn = (cloud: boolean) =>
+    // Cloud threads carry model/effort on their session and omit lastActivityAt (#3294).
+    const cloudRuns = cloudExecutions(
+      deps.db,
       threads.flatMap((thread) =>
-        (thread.executionTarget === "cloud") === cloud ? [thread.id] : [],
-      );
-    // Local threads only: a Cloud replay can append a long backlog of older events (#3294).
-    const lastActivityAt = listLatestEventTimesByThreadIds(deps.db, idsOn(false));
-    // Model and effort: a Local thread's pick, else its last turn's; a Cloud thread's come from its session.
-    const lastTurns = listLatestTurnExecutionsByThreadIds(deps.db, idsOn(false));
-    const cloudRuns = cloudExecutions(deps.db, idsOn(true));
+        thread.executionTarget === "cloud" ? [thread.id] : [],
+      ),
+    );
     return context.json(
-      toThreadListEntryResponses(deps, { threads }).map((entry, index) => ({
-        ...entry,
-        lastActivityAt: lastActivityAt.get(entry.id) ?? null,
-        model: threads[index]?.modelOverride ?? lastTurns.get(entry.id)?.model ?? null,
-        reasoningLevel: threads[index]?.reasoningLevelOverride ?? lastTurns.get(entry.id)?.reasoningLevel ?? null,
-        ...cloudRuns.get(entry.id),
-      })) satisfies ThreadListEntry[],
+      toThreadListEntryResponses(deps, { threads }).map((entry, index) => {
+        const thread = threads[index];
+        const isCloud = thread?.executionTarget === "cloud";
+        return {
+          ...entry,
+          lastActivityAt: isCloud ? null : (thread?.lastActivityAt ?? null),
+          model:
+            thread?.modelOverride ??
+            (isCloud ? null : (thread?.lastTurnModel ?? null)),
+          reasoningLevel:
+            thread?.reasoningLevelOverride ??
+            (isCloud ? null : (thread?.lastTurnReasoningLevel ?? null)),
+          ...cloudRuns.get(entry.id),
+        };
+      }) satisfies ThreadListEntry[],
     );
   });
 
@@ -378,6 +412,7 @@ export function registerThreadBaseRoutes(app: Hono, deps: AppDeps): void {
   });
 
   post(routes.create, async (context, payload) => {
+    assertMachineThreadCreateAllowed(deps, context, payload);
     if (payload.sectionId) {
       requireThreadSection(deps, payload.sectionId);
     }
@@ -399,6 +434,7 @@ export function registerThreadBaseRoutes(app: Hono, deps: AppDeps): void {
   });
 
   post(routes.fork, async (context, payload) => {
+    assertMachineThreadForkAllowed(deps, context, payload);
     const thread = await createThreadForkFromRequest(deps, payload);
     return context.json(toThreadResponseFromThread(deps, { thread }), 201);
   });
@@ -417,9 +453,11 @@ export function registerThreadBaseRoutes(app: Hono, deps: AppDeps): void {
       lastActivityAt:
         thread.executionTarget === "cloud"
           ? null
-          : (listLatestEventTimesByThreadIds(deps.db, [thread.id]).get(
+          : (thread.lastActivityAt ??
+            listLatestEventTimesByThreadIds(deps.db, [thread.id]).get(
               thread.id,
-            ) ?? null),
+            ) ??
+            null),
     });
   });
 
@@ -449,6 +487,7 @@ export function registerThreadBaseRoutes(app: Hono, deps: AppDeps): void {
       payload.parentThreadId &&
       payload.parentThreadId !== thread.parentThreadId
     ) {
+      assertMachineThreadAllowed(deps, context, payload.parentThreadId);
       assertValidParentThread(deps, {
         childThreadId: thread.id,
         parentThreadId: payload.parentThreadId,

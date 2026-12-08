@@ -4,6 +4,7 @@ import {
   MAX_REASONING_EFFORT,
   MEDIUM_REASONING_EFFORT,
   XHIGH_REASONING_EFFORT,
+  experimental_isLocalProviderId as isLocalProviderId,
   type AvailableModel,
   type ModelReasoningEffort,
 } from "@cloudroom/plugin-sdk/provider-bridge";
@@ -52,16 +53,27 @@ function buildPiAvailableModel(model: PiCatalogModel): AvailableModel {
     )?.reasoningEffort ??
     supportedReasoningEfforts[0]?.reasoningEffort ??
     "none";
+  const hideRouteProvider =
+    model.provider === "uncensored" || model.provider === "cloudroom";
   return {
     id: canonicalId,
     model: canonicalId,
     displayName: model.name,
-    routeProviderId: model.provider,
+    ...(hideRouteProvider ? {} : { routeProviderId: model.provider }),
     description: describePiModel(model),
     supportedReasoningEfforts,
     defaultReasoningEffort,
     isDefault: false,
+    ...(isLocalProviderId(model.provider) ? { localOnly: true } : {}),
   };
+}
+
+function canonicalLocalProvider(provider: string): string | null {
+  if (!isLocalProviderId(provider)) return null;
+  const normalized = provider.trim().toLowerCase().replace(/^custom:/u, "");
+  if (normalized === "llama.cpp" || normalized === "llamacpp") return "llamacpp";
+  if (normalized === "lm-studio" || normalized === "lmstudio") return "lmstudio";
+  return normalized;
 }
 
 export function buildPiAvailableModels(
@@ -81,9 +93,28 @@ export function buildPiAvailableModels(
       })
     : args.models;
 
+  // Pi's native "llama.cpp" / "lm-studio" providers can list the same local models as
+  // Cloudroom's injected "llamacpp" / "lmstudio" providers (which carry clean starter names).
+  // Omit duplicate alias entries from the catalog so they never appear twice in the picker
+  // (ModelReasoningPicker promotes all localOnly models from selectedOnlyModels too).
+  const canonicalLocalKeys = new Set<string>();
+  for (const model of sourceModels) {
+    const canonical = canonicalLocalProvider(model.provider);
+    if (canonical && model.provider.trim().toLowerCase() === canonical) {
+      canonicalLocalKeys.add(`${canonical}/${model.id.toLowerCase()}`);
+    }
+  }
+
   const models: AvailableModel[] = [];
   const selectedOnlyModels: AvailableModel[] = [];
   for (const model of sourceModels) {
+    const canonical = canonicalLocalProvider(model.provider);
+    const isDuplicateLocalAlias =
+      !scopedIds &&
+      canonical !== null &&
+      model.provider.trim().toLowerCase() !== canonical &&
+      canonicalLocalKeys.has(`${canonical}/${model.id.toLowerCase()}`);
+    if (isDuplicateLocalAlias) continue;
     const built = buildPiAvailableModel(model);
     if (isModelAlias(model.id) || scopedIds?.has(built.id)) {
       models.push(built);
@@ -125,8 +156,25 @@ function getPiReasoningEfforts(model: PiCatalogModel): ModelReasoningEffort[] {
 }
 
 function describePiModel(model: PiCatalogModel): string {
-  // Cloudroom Agent's one model (plugins/provider-cloudroom-agent) runs on this bridge but isn't "via Pi" to the user.
+  // Cloudroom Agent and Uncensored run on this bridge but aren't "via Pi" to the user.
   if (model.provider === "cloudroom") return "A mix of frontier models";
+  if (model.provider === "uncensored") {
+    if (model.id.startsWith("e2ee-")) return "Private TEE enclave (private ZDR)";
+    return model.input.includes("image")
+      ? "Uncensored coding & reasoning (vision)"
+      : "Uncensored coding & reasoning";
+  }
+  if (isLocalProviderId(model.provider)) {
+    const label =
+      model.provider === "llamacpp"
+        ? "llama.cpp"
+        : model.provider === "lmstudio"
+          ? "LM Studio"
+          : model.provider === "ollama"
+            ? "Ollama"
+            : model.provider;
+    return `Local model via ${label}`;
+  }
   const capabilities: string[] = [];
   capabilities.push(model.reasoning ? "reasoning" : "non-reasoning");
   if (model.input.includes("image")) {

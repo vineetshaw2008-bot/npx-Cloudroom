@@ -98,7 +98,11 @@ describe("@cloudroom/templates", () => {
       "`/var/lib/cloudroom-setup/status` says `running`? Wait up to 10 minutes",
     );
     expect(local).not.toContain("cloudroom-setup");
-    expect(cloud).not.toMatch(/Local children share|ask before installing/u);
+    expect(cloud).not.toMatch(/Local children|ask before installing/u);
+    // #3427: a Git project's Local child gets a worktree; ROOM_ENVIRONMENT_ID shares the folder in the same project; Personal can't make worktrees.
+    expect(local).toContain(
+      "- Local children in a Git project usually get a fresh worktree from the default branch. To share this folder, pass `--environment` with your `ROOM_ENVIRONMENT_ID`. For your own worktree, pass `--new-environment worktree`. In the Personal project, children always share this folder. A child in another project can't share it.",
+    );
     // #1281: Cloud agents explain that a GH_TOKEN API key overrides the GitHub login.
     expect(cloud).toContain("a Cloud API key may be overriding the GitHub login.");
     expect(local).not.toContain("GH_TOKEN");
@@ -127,14 +131,14 @@ describe("@cloudroom/templates", () => {
     expect(cloud).not.toContain("awake for 2 hours, then stop");
   });
 
-  it("offers Mac access everywhere and Local computer use only off Windows", () => {
+  it("offers Mac access and Local computer use on every platform", () => {
     expect(systemPrompt("cloud")).toContain("room-cli mac pull");
     expect(systemPrompt("local")).toContain("read the `computer-use` skill");
     expect(systemPrompt("local") + systemPrompt("cloud")).not.toMatch(/\bMac\b(?! access)|laptop/u);
     // #958: Windows Cloud threads reach the user's computer through Git Bash, like a Mac.
     expect(systemPrompt("cloud", true)).toContain("room-cli mac pull");
     expect(systemPrompt("local", true) + systemPrompt("cloud", true)).not.toContain("run it on the user's computer");
-    expect(systemPrompt("local", true)).not.toContain("read the `computer-use` skill");
+    expect(systemPrompt("local", true)).toContain("read the `computer-use` skill");
     expect(systemPrompt("local", true) + systemPrompt("cloud", true)).not.toContain("Windows computer");
   });
 

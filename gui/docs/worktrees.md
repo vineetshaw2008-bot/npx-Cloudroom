@@ -174,7 +174,9 @@ worktree it made and removes the ones nothing is using:
   folder right away. First, uncommitted changes are committed to its branch
   (a new `cloudroom/saved-*` branch if HEAD is detached), and the ignored
   `private/` folder is set aside. If that save fails, the folder stays and is
-  checked again every hour.
+  checked again every hour. So does a worktree with more than 200 MB of its
+  own ignored files (below), rather than lose them; the server log says
+  "Worktree kept". Deleting the thread then removes it.
 - Unarchiving the thread or sending it a message rebuilds the worktree at the
   same path from that branch. Saved changes come back uncommitted, `private/`
   comes back, and `.worktreeinclude` files are copied again. Other ignored
@@ -185,7 +187,9 @@ worktree it made and removes the ones nothing is using:
   is told its folder was rebuilt.
   Unarchiving while the folder is still being removed waits for that
   (up to 20 s), then rebuilds it. If the removal failed, unarchive waits
-  for its retry a minute later.
+  for its retry a minute later, unless only the empty folder is left
+  (Windows can hold one open): then the thread comes back at once and the
+  rebuild checks out into that folder.
   Unarchive returns before the rebuild ends. The environment's lifecycle
   reads `restoring` until the folder is back and `active` once it is usable.
   A failed rebuild stays `parked` with its `restoreError`; the next message
@@ -200,7 +204,8 @@ worktree it made and removes the ones nothing is using:
   with a teardown script or with more than 200 MB of its own ignored files.
   Not on Windows, which can't see what runs in a folder. The thread shows
   "Parked"; its next message, a terminal, a fork or a Teleport brings the
-  folder back.
+  folder back. A park that failed partway is retried, but never while a turn
+  runs in the folder (#3623).
 - Deleting the last thread removes the worktree for good. The branch stays.
 - Worktrees on other machines ("Run threads here") are removed 3 days after
   their last thread is archived, without saving first.

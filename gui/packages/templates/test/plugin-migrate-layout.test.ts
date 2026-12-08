@@ -223,7 +223,9 @@ describe("migratePluginToPackageLayout", () => {
     expect(second).toEqual({
       changed: false,
       pin: null,
+      sdkField: "devDependencies",
       movedFromDependencies: false,
+      removedFromDevDependencies: [],
       enginesFloor: null,
       removedPathMaps: [],
       removedIncludes: [],
@@ -321,7 +323,10 @@ describe("migratePluginToPackageLayout", () => {
         name: "bb-plugin-runtime-pin",
         engines: { roomPluginSdk: `>=${SDK_VERSION}` },
         bb: { server: "./server.ts" },
-        dependencies: { "@cloudroom-dev/plugin-sdk": SDK_VERSION, zod: "^4.3.6" },
+        dependencies: {
+          "@cloudroom-dev/plugin-sdk": SDK_VERSION,
+          zod: "^4.3.6",
+        },
         devDependencies: { "@cloudroom-dev/plugin-sdk": "0.2.0" },
       },
       tsconfig: { compilerOptions: { strict: true }, include: ["server.ts"] },
@@ -585,7 +590,9 @@ describe("setPluginSdkPin", () => {
 
     expect(result).toEqual({
       pin: { from: "0.2.0", to: SDK_VERSION },
+      sdkField: "devDependencies",
       movedFromDependencies: false,
+      removedFromDevDependencies: [],
       shimmedTypePins: [],
     });
     const manifest = await readJson(join(rootDir, "package.json"));
@@ -654,7 +661,9 @@ describe("setPluginSdkPin", () => {
 
     expect(result).toEqual({
       pin: null,
+      sdkField: "devDependencies",
       movedFromDependencies: true,
+      removedFromDevDependencies: [],
       shimmedTypePins: [],
     });
     const manifest = await readJson(join(rootDir, "package.json"));
@@ -665,6 +674,73 @@ describe("setPluginSdkPin", () => {
     expect(
       await setPluginSdkPin({ rootDir, sdkVersion: SDK_VERSION, app: false }),
     ).toBeNull();
+  });
+
+  it("keeps the SDK in dependencies when host or server code bundles one of its subpaths", async () => {
+    await writeFile(
+      join(rootDir, "package.json"),
+      `${JSON.stringify({
+        name: "room-plugin-bridge",
+        room: { server: "./server.ts", host: "./host.ts" },
+        dependencies: { "@cloudroom-dev/plugin-sdk": "0.2.0" },
+        devDependencies: { "@cloudroom-dev/plugin-sdk": SDK_VERSION },
+      })}\n`,
+    );
+    await mkdir(join(rootDir, "src"));
+    await writeFile(
+      join(rootDir, "src", "bridge.ts"),
+      "import { x } from '@cloudroom-dev/plugin-sdk/provider-bridge';\n",
+    );
+
+    const result = await setPluginSdkPin({
+      rootDir,
+      sdkVersion: SDK_VERSION,
+      app: false,
+    });
+
+    expect(result).toEqual({
+      pin: { from: "0.2.0", to: SDK_VERSION },
+      sdkField: "dependencies",
+      movedFromDependencies: false,
+      removedFromDevDependencies: ["@cloudroom-dev/plugin-sdk"],
+      shimmedTypePins: [],
+    });
+    const manifest = await readJson(join(rootDir, "package.json"));
+    expect(manifest.dependencies).toEqual({
+      "@cloudroom-dev/plugin-sdk": SDK_VERSION,
+    });
+    expect(manifest.devDependencies).toBeUndefined();
+    expect(
+      await setPluginSdkPin({ rootDir, sdkVersion: SDK_VERSION, app: false }),
+    ).toBeNull();
+  });
+
+  it("still moves the SDK when only its /app and testing subpaths are imported", async () => {
+    await writeFile(
+      join(rootDir, "package.json"),
+      `${JSON.stringify({
+        name: "room-plugin-app",
+        room: { server: "./server.ts", app: "./app.tsx" },
+        dependencies: { "@cloudroom-dev/plugin-sdk": SDK_VERSION },
+      })}\n`,
+    );
+    await writeFile(
+      join(rootDir, "app.tsx"),
+      'import { useX } from "@cloudroom-dev/plugin-sdk/app";\n',
+    );
+    await writeFile(
+      join(rootDir, "server.test.ts"),
+      'import { t } from "@cloudroom-dev/plugin-sdk/provider-bridge/testing";\n',
+    );
+
+    const result = await setPluginSdkPin({
+      rootDir,
+      sdkVersion: SDK_VERSION,
+      app: false,
+    });
+
+    expect(result?.movedFromDependencies).toBe(true);
+    expect(result?.sdkField).toBe("devDependencies");
   });
 
   it("brings an app plugin's shimmed packages to the host's versions in devDependencies", async () => {
@@ -766,14 +842,22 @@ describe("setPluginSdkPin", () => {
     });
   });
 
-  it("still pins and checks host-emulated shims such as class-variance-authority", async () => {
+  it("still pins and checks host-emulated shims such as class-variance-authority, clsx, @radix-ui/react-alert-dialog, @radix-ui/react-tooltip, sonner, tailwind-merge, and vaul", async () => {
     await writeFile(
       join(rootDir, "package.json"),
       `${JSON.stringify(
         {
           name: "bb-plugin-cva-stale",
           bb: { server: "./server.ts", app: "./app.tsx" },
-          dependencies: { "class-variance-authority": "0.7.0" },
+          dependencies: {
+            "class-variance-authority": "0.7.0",
+            clsx: "2.0.0",
+            "@radix-ui/react-alert-dialog": "1.1.0",
+            "@radix-ui/react-tooltip": "1.2.0",
+            sonner: "1.5.0",
+            "tailwind-merge": "3.0.0",
+            vaul: "1.0.0",
+          },
           devDependencies: {
             "@cloudroom-dev/plugin-sdk": SDK_VERSION,
           },
@@ -795,6 +879,42 @@ describe("setPluginSdkPin", () => {
       to: "0.7.1",
       movedFromDependencies: true,
     });
+    expect(check?.shimmedTypePins).toContainEqual({
+      name: "clsx",
+      from: "2.0.0",
+      to: "2.1.1",
+      movedFromDependencies: true,
+    });
+    expect(check?.shimmedTypePins).toContainEqual({
+      name: "@radix-ui/react-alert-dialog",
+      from: "1.1.0",
+      to: "1.1.19",
+      movedFromDependencies: true,
+    });
+    expect(check?.shimmedTypePins).toContainEqual({
+      name: "@radix-ui/react-tooltip",
+      from: "1.2.0",
+      to: "1.2.12",
+      movedFromDependencies: true,
+    });
+    expect(check?.shimmedTypePins).toContainEqual({
+      name: "sonner",
+      from: "1.5.0",
+      to: "1.7.4",
+      movedFromDependencies: true,
+    });
+    expect(check?.shimmedTypePins).toContainEqual({
+      name: "tailwind-merge",
+      from: "3.0.0",
+      to: "3.4.0",
+      movedFromDependencies: true,
+    });
+    expect(check?.shimmedTypePins).toContainEqual({
+      name: "vaul",
+      from: "1.0.0",
+      to: "1.1.2",
+      movedFromDependencies: true,
+    });
 
     const applied = await setPluginSdkPin({
       rootDir,
@@ -807,6 +927,42 @@ describe("setPluginSdkPin", () => {
       to: "0.7.1",
       movedFromDependencies: true,
     });
+    expect(applied?.shimmedTypePins).toContainEqual({
+      name: "clsx",
+      from: "2.0.0",
+      to: "2.1.1",
+      movedFromDependencies: true,
+    });
+    expect(applied?.shimmedTypePins).toContainEqual({
+      name: "@radix-ui/react-alert-dialog",
+      from: "1.1.0",
+      to: "1.1.19",
+      movedFromDependencies: true,
+    });
+    expect(applied?.shimmedTypePins).toContainEqual({
+      name: "@radix-ui/react-tooltip",
+      from: "1.2.0",
+      to: "1.2.12",
+      movedFromDependencies: true,
+    });
+    expect(applied?.shimmedTypePins).toContainEqual({
+      name: "sonner",
+      from: "1.5.0",
+      to: "1.7.4",
+      movedFromDependencies: true,
+    });
+    expect(applied?.shimmedTypePins).toContainEqual({
+      name: "tailwind-merge",
+      from: "3.0.0",
+      to: "3.4.0",
+      movedFromDependencies: true,
+    });
+    expect(applied?.shimmedTypePins).toContainEqual({
+      name: "vaul",
+      from: "1.0.0",
+      to: "1.1.2",
+      movedFromDependencies: true,
+    });
     const manifest = await readJson(join(rootDir, "package.json"));
     expect(manifest.dependencies).toBeUndefined();
     expect(
@@ -814,5 +970,27 @@ describe("setPluginSdkPin", () => {
         "class-variance-authority"
       ],
     ).toBe("0.7.1");
+    expect((manifest.devDependencies as Record<string, string>).clsx).toBe(
+      "2.1.1",
+    );
+    expect(
+      (manifest.devDependencies as Record<string, string>)[
+        "@radix-ui/react-alert-dialog"
+      ],
+    ).toBe("1.1.19");
+    expect(
+      (manifest.devDependencies as Record<string, string>)[
+        "@radix-ui/react-tooltip"
+      ],
+    ).toBe("1.2.12");
+    expect((manifest.devDependencies as Record<string, string>).sonner).toBe(
+      "1.7.4",
+    );
+    expect(
+      (manifest.devDependencies as Record<string, string>)["tailwind-merge"],
+    ).toBe("3.4.0");
+    expect((manifest.devDependencies as Record<string, string>).vaul).toBe(
+      "1.1.2",
+    );
   });
 });

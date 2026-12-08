@@ -13,6 +13,14 @@ import {
 } from "./usage-schema.js";
 
 import {
+  buildTrajectory,
+  parseTrajectoryHistory,
+  recordMachinesTrajectory,
+  recordMeasurementTrajectory,
+  trajectoryResponseSchema,
+  type TrajectoryHistory,
+} from "./trajectory.js";
+import {
   usageListMethod,
   usageFetchMethod,
   usageMeasurementSchema,
@@ -25,6 +33,7 @@ import {
 } from "./usage-source-contract.js";
 
 const SAVED_MEASUREMENTS_KEY = "measurements:v1";
+const SAVED_TRAJECTORY_KEY = "trajectory:v1";
 const CLAUDE_PROVIDER_ID = "claude-code";
 const ANTIGRAVITY_PROVIDER_ID = "acp-antigravity";
 // Claude /api/oauth/usage throttles hard per token; poll on a randomized 15–45 min cadence.
@@ -95,6 +104,10 @@ export const providerUsageRpcContract = defineRpcContract({
   },
   // The Accounts plugin calls this after a switch or a usage read: the box can't hear its signal (#2261).
   accountsChanged: { input: z.strictObject({}), output: z.null() },
+  getTrajectory: {
+    input: z.strictObject({ force: z.optional(z.boolean()) }),
+    output: trajectoryResponseSchema,
+  },
 });
 
 type UsageRequest = z.infer<typeof providerUsageRpcContract.getUsage.input>;
@@ -239,7 +252,12 @@ function accountUsage(
     });
   }
   const credits = account.windows.length ? account.credits : (account.credits ?? native?.credits);
-  if (!windows.length && !credits) return native;
+  // An added account's failed read says why instead of "Usage not reported." (#3647).
+  if (!windows.length && !credits)
+    return (
+      native ??
+      (account.error ? { status: "error", message: account.error } : null)
+    );
   return {
     status: "ok",
     accountEmail: account.email ?? native?.accountEmail ?? null,
@@ -266,25 +284,22 @@ export default function providerUsagePlugin(room: RoomPluginApi): void {
   const fetchAccountProvider = async (
     pluginId: string,
     providerId: (typeof ACCOUNT_PROVIDERS)[number],
-    refreshClaude: boolean,
+    refresh: boolean,
     skipLocalClaude: boolean,
   ): Promise<AccountListEntry> => {
     try {
       const raw: unknown = await room.sdk.plugins.callRpc({
         pluginId,
         method: ACCOUNTS_LIST_METHOD,
-        input:
-          providerId === CLAUDE_PROVIDER_ID && refreshClaude
-            ? {
-                provider: providerId,
-                refresh: true,
-                ...(skipLocalClaude ? { skipLocal: true } : {}),
-              }
-            : { provider: providerId },
+        input: refresh
+          ? {
+              provider: providerId,
+              refresh: true,
+              ...(skipLocalClaude ? { skipLocal: true } : {}),
+            }
+          : { provider: providerId },
         outputSchema: accountViewsSchema,
-        signal: AbortSignal.timeout(
-          providerId === CLAUDE_PROVIDER_ID && refreshClaude ? 40_000 : 10_000,
-        ),
+        signal: AbortSignal.timeout(refresh ? 40_000 : 10_000),
       });
       const parsed = accountViewsSchema.safeParse(raw);
       if (!parsed.success) return { providerId, accounts: [], ok: false };
@@ -336,12 +351,20 @@ export default function providerUsagePlugin(room: RoomPluginApi): void {
   const hasActiveAddedClaude = (bySource: Map<string, AccountListEntry[]>) =>
     hasActiveAddedAccount(bySource, CLAUDE_PROVIDER_ID);
 
+  const newestCheckedAt = (
+    account: z.infer<typeof accountViewsSchema>[number],
+  ): number =>
+    account.windows.reduce(
+      (max, window) => Math.max(max, window.checkedAt ?? 0),
+      0,
+    );
+
   const applyAccounts = (
     machines: UsageMachine[],
     providers: Provider[],
     bySource: Map<string, AccountListEntry[]>,
     skipLocalClaude: boolean,
-    observedAtByProviderId: ReadonlyMap<string, number>,
+    observedAtByProviderId: Map<string, number>,
   ): void => {
     for (const entries of bySource.values())
       for (const { providerId, accounts } of entries) {
@@ -355,31 +378,32 @@ export default function providerUsagePlugin(room: RoomPluginApi): void {
             !mac.email ||
             !measuredEmail ||
             mac.email.trim().toLowerCase() === measuredEmail.trim().toLowerCase();
-          const macNewest = mac.windows.reduce(
-            (max, window) => Math.max(max, window.checkedAt ?? 0),
-            0,
-          );
+          const macNewest = newestCheckedAt(mac);
           const nativeObservedAt = observedAtByProviderId.get(entry.id) ?? 0;
           const preferNative =
             skipLocalClaude ||
             (entry.usage?.status === "ok" &&
               nativeObservedAt > 0 &&
               nativeObservedAt >= macNewest);
+          const mergeMac =
+            providerId === CLAUDE_PROVIDER_ID &&
+            Boolean(mac.email) &&
+            (mac.inUse || Boolean(mac.limitedUntil));
+          if (mergeMac && !preferNative && macNewest > 0) {
+            observedAtByProviderId.set(entry.id, macNewest);
+          }
           return {
             ...entry,
             // Main's label: this merge can show the local login's quota, so no service name here (#2029).
             accountLabel: (sameLogin ? mac.name : null) ?? (entry.id.startsWith("accounts:") ? entry.accountLabel : null),
-            usage:
-              providerId === CLAUDE_PROVIDER_ID &&
-              mac.email &&
-              (mac.inUse || mac.limitedUntil)
-                ? accountUsage(
-                    preferNative
-                      ? { ...mac, windows: [], credits: null }
-                      : mac,
-                    entry.usage,
-                  )
-                : entry.usage,
+            usage: mergeMac
+              ? accountUsage(
+                  preferNative
+                    ? { ...mac, windows: [], credits: null }
+                    : mac,
+                  entry.usage,
+                )
+              : entry.usage,
           };
         };
         if (!accounts.some((account) => account.id !== "local")) {
@@ -437,10 +461,13 @@ export default function providerUsagePlugin(room: RoomPluginApi): void {
                       }),
                     ]
                   : [];
+              const id = `accounts:${account.id}`;
+              const checkedAt = newestCheckedAt(account);
+              if (checkedAt > 0) observedAtByProviderId.set(id, checkedAt);
               return [
                 {
                   ...base,
-                  id: `accounts:${account.id}`,
+                  id,
                   accountLabel: account.name ?? account.email,
                   accountId: account.id,
                   inUse: account.inUse,
@@ -494,6 +521,15 @@ export default function providerUsagePlugin(room: RoomPluginApi): void {
   let hydrated: Promise<void> | null = null;
   let lastSavedJson = "";
   let persistChain: Promise<void> = Promise.resolve();
+  const trajectoryHistory: TrajectoryHistory = {};
+  const persistTrajectory = (): void => {
+    const kv = room.storage?.kv;
+    if (!kv || disposed) return;
+    const copy = structuredClone(trajectoryHistory);
+    persistChain = persistChain
+      .then(() => kv.set(SAVED_TRAJECTORY_KEY, copy))
+      .catch(() => {});
+  };
   const buildSavedSnapshot = (): Record<string, UsageMeasurement> => {
     const saved: Record<string, UsageMeasurement> = {};
     for (const [key, entry] of measurements) {
@@ -504,9 +540,13 @@ export default function providerUsagePlugin(room: RoomPluginApi): void {
   const hydrateMeasurements = (): Promise<void> => {
     if (hydrated !== null) return hydrated;
     hydrated = (async () => {
-      const raw: unknown = await room.storage?.kv
-        ?.get(SAVED_MEASUREMENTS_KEY)
-        .catch(() => undefined);
+      const [raw, rawTrajectory] = await Promise.all([
+        room.storage?.kv?.get(SAVED_MEASUREMENTS_KEY).catch(() => undefined),
+        room.storage?.kv?.get(SAVED_TRAJECTORY_KEY).catch(() => undefined),
+      ]);
+      for (const [key, trail] of Object.entries(parseTrajectoryHistory(rawTrajectory))) {
+        if (!(key in trajectoryHistory)) trajectoryHistory[key] = trail;
+      }
       if (typeof raw !== "object" || raw === null || Array.isArray(raw)) return;
       for (const [key, item] of Object.entries(raw)) {
         if (measurements.has(key)) continue;
@@ -561,9 +601,24 @@ export default function providerUsagePlugin(room: RoomPluginApi): void {
         const value = normalizeUsageMeasurement(raw);
         if (value.usage.status === "error")
           throw new Error("Usage could not be refreshed.");
+        const observedAt = value.observedAt ?? Date.now();
         measurements.set(key, { value, loadedAt: Date.now() });
         failures.delete(key);
         persistMeasurements();
+        const meta = resourceMeta.get(key);
+        if (
+          meta &&
+          value.usage.status === "ok" &&
+          (!meta.hostId || meta.hostId === primaryHostId) &&
+          recordMeasurementTrajectory(
+            trajectoryHistory,
+            meta.providerId,
+            value.usage.windows,
+            observedAt,
+          )
+        ) {
+          persistTrajectory();
+        }
         return value;
       })
       .finally(() => pending.delete(key));
@@ -787,20 +842,32 @@ export default function providerUsagePlugin(room: RoomPluginApi): void {
         (host) =>
           request.machineIds === null || request.machineIds.includes(host.id),
       );
+    const refreshAccounts = (providerId: (typeof ACCOUNT_PROVIDERS)[number]) =>
+      Promise.all(
+        initialAccounts.sources.map(async (source) => ({
+          pluginId: source.pluginId,
+          entry: await fetchAccountProvider(
+            source.pluginId,
+            providerId,
+            true,
+            false,
+          ),
+        })),
+      );
     // When an added Claude account is active, refresh it in parallel with the other providers.
     const parallelClaudeAccountsPromise =
       refreshClaude && addedClaudeActive
-        ? Promise.all(
-            initialAccounts.sources.map(async (source) => ({
-              pluginId: source.pluginId,
-              entry: await fetchAccountProvider(
-                source.pluginId,
-                CLAUDE_PROVIDER_ID,
-                true,
-                false,
-              ),
-            })),
-          )
+        ? refreshAccounts(CLAUDE_PROVIDER_ID)
+        : null;
+    // Reload reads an active added Antigravity account again too; it shows on the primary machine only (#3647).
+    const agyAccountsPromise =
+      request.force &&
+      addedAgyActive &&
+      (request.providerId === null ||
+        request.providerId === ANTIGRAVITY_PROVIDER_ID) &&
+      (request.machineIds === null ||
+        request.machineIds.includes(config?.primaryHostId ?? ""))
+        ? refreshAccounts(ANTIGRAVITY_PROVIDER_ID)
         : null;
     let primaryClaudeRefreshed = false;
     const now = Date.now();
@@ -861,27 +928,29 @@ export default function providerUsagePlugin(room: RoomPluginApi): void {
       }),
     );
     const accountsBySource = initialAccounts.bySource;
-    let claudeAccountsRefreshFailed = false;
-    const applyRefreshedClaudeAccounts = (
+    let accountsRefreshFailed = false;
+    const applyRefreshedAccounts = (
       pluginId: string,
       entry: AccountListEntry,
     ) => {
       if (!entry.ok) {
-        claudeAccountsRefreshFailed = true;
+        accountsRefreshFailed = true;
         return;
       }
       const current = accountsBySource.get(pluginId) ?? [];
       accountsBySource.set(
         pluginId,
         current.map((item) =>
-          item.providerId === CLAUDE_PROVIDER_ID ? entry : item,
+          item.providerId === entry.providerId ? entry : item,
         ),
       );
     };
+    for (const { pluginId, entry } of (await agyAccountsPromise) ?? [])
+      applyRefreshedAccounts(pluginId, entry);
     if (parallelClaudeAccountsPromise !== null) {
       const refreshed = await parallelClaudeAccountsPromise;
       for (const { pluginId, entry } of refreshed) {
-        applyRefreshedClaudeAccounts(pluginId, entry);
+        applyRefreshedAccounts(pluginId, entry);
       }
     } else if (refreshClaude) {
       await Promise.all(
@@ -892,7 +961,7 @@ export default function providerUsagePlugin(room: RoomPluginApi): void {
             true,
             primaryClaudeRefreshed,
           );
-          applyRefreshedClaudeAccounts(source.pluginId, entry);
+          applyRefreshedAccounts(source.pluginId, entry);
         }),
       );
     }
@@ -967,7 +1036,7 @@ export default function providerUsagePlugin(room: RoomPluginApi): void {
           machine.error = "Some usage could not be refreshed.";
       }
       if (
-        claudeAccountsRefreshFailed &&
+        accountsRefreshFailed &&
         !machine.id.startsWith("source:") &&
         (request.machineIds === null || request.machineIds.includes(machine.id))
       ) {
@@ -990,6 +1059,9 @@ export default function providerUsagePlugin(room: RoomPluginApi): void {
           (providerOrder.get(a.providerId) ?? Number.MAX_SAFE_INTEGER) -
           (providerOrder.get(b.providerId) ?? Number.MAX_SAFE_INTEGER),
       );
+    if (recordMachinesTrajectory(trajectoryHistory, machines, observedAtByProviderId)) {
+      persistTrajectory();
+    }
     return { machines };
   };
   room.rpc.register(providerUsageRpcContract, {
@@ -997,6 +1069,18 @@ export default function providerUsagePlugin(room: RoomPluginApi): void {
     accountsChanged: () => {
       room.realtime?.publish(USAGE_UPDATED_EVENT, {});
       return null;
+    },
+    getTrajectory: async (input) => {
+      const hostId = input.force
+        ? (primaryHostId ?? (await room.sdk.system.config().catch(() => null))?.primaryHostId ?? null)
+        : null;
+      const snapshot = await readUsage({
+        force: input.force ?? false,
+        machineIds: hostId ? [hostId] : null,
+        providerId: null,
+        maxAgeMs: 5 * 60_000,
+      });
+      return buildTrajectory(trajectoryHistory, snapshot.machines);
     },
   });
   const markDirty = (

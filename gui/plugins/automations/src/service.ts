@@ -8,6 +8,7 @@ import {
   createManualRun,
   decodeAutomationRow,
   deleteAutomation,
+  findWaitingWake,
   getAutomation,
   getAutomationForProject,
   getAutomationRun,
@@ -697,7 +698,7 @@ export function createAutomationService(args: {
       const webhook = payload.trigger.triggerType === "webhook";
       const enabled =
         payload.enabled && !(webhook && payload.origin === "agent");
-      const created = createAutomation(db, {
+      const input = {
         id: automationId,
         projectId: payload.projectId,
         name: payload.name,
@@ -715,7 +716,12 @@ export function createAutomationService(args: {
           enabled,
           now,
         }),
-      });
+      };
+      // The same wake asked for again (a second click, a remounted card) returns the waiting one:
+      // two would re-prompt the thread back to back (#3497).
+      const waiting = findWaitingWake(db, input);
+      if (waiting) return toAutomationResponse(waiting);
+      const created = createAutomation(db, input);
       // Its URL is shown only now. A loop that can't get one isn't kept.
       let url: string | undefined;
       if (webhook) {
@@ -1104,10 +1110,37 @@ export function createAutomationService(args: {
           await currentTurnSentIds(bb, input.threadId),
         );
       const automation = run ? getAutomation(db, run.automationId) : null;
-      if (!run || !automation)
-        throw new Error(
-          "Nothing to report: no loop run is running in this thread, and it is not the thread of one finished loop run.",
-        );
+      if (!run || !automation) {
+        // A Cloud loop run's thread that Teleport to Local moved here (#3566): the website, which knows the move,
+        // saves its report and applies --next as from its Cloud agent. Any other thread still has nothing to report.
+        const moved =
+          bb.sdk.cloudroom && !(await signedOut(bb.sdk))
+            ? await bb.sdk.cloudroom
+                .automations({
+                  action: "report",
+                  thread: input.threadId,
+                  outcome: input.outcome,
+                  confidence: input.confidence,
+                  reason: input.reason,
+                  actions: input.actions,
+                  ...(input.nextMs !== undefined ? { next: input.nextMs } : {}),
+                })
+                .catch((error: unknown) => {
+                  if ((error as { status?: unknown } | null)?.status === 404)
+                    return null;
+                  throw error;
+                })
+            : null;
+        if (!moved?.reported)
+          throw new Error(
+            "Nothing to report: no loop run is running in this thread, and it is not the thread of one finished loop run.",
+          );
+        const nextRunAt = Date.parse(moved.next_run_at ?? "");
+        return {
+          reported: true,
+          ...(Number.isFinite(nextRunAt) ? { nextRunAt } : {}),
+        };
+      }
       if (!bb.sdk.cloudroom || (await signedOut(bb.sdk))) {
         throw new Error(
           "Loop reports need a Cloudroom sign-in; this run's local status is still recorded.",

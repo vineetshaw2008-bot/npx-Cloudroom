@@ -118,6 +118,7 @@ import {
 } from "@/components/ui/context-selection";
 import { PaneMaximizeButton } from "./PaneMaximizeButton";
 import { wsManager } from "@/lib/ws";
+import { setPerfUiState, useSlowRenderSpan } from "@/lib/perf";
 
 const LazyPluginPanelRightPanelHost = lazy(() =>
   import("@/components/plugin/PluginPanelRightPanelHost").then(
@@ -242,17 +243,64 @@ function usePreservedSplitScrollPositions(maximizedPaneId: string | null) {
   return { captureVisibleScrollPositions, workspaceRef };
 }
 
-const SINGLE_PANE_KEEP_ALIVE_LIMIT = 4;
+const SINGLE_PANE_KEEP_ALIVE_LIMIT = 2;
+const SINGLE_PANE_NEW_THREAD_CONTENT: PaneContent = { kind: "new-thread" };
+const NEW_THREAD_PREWARM_DELAY_MS = 800;
 
 interface KeptSinglePaneThread {
   projectId: string;
   threadId: string;
+  content: Extract<PaneContent, { kind: "thread" }>;
   lastUsedSeq: number;
 }
 
 interface KeptThreadPoolState {
   seq: number;
   entries: readonly KeptSinglePaneThread[];
+}
+
+function makeKeptEntry(
+  thread: { projectId: string; threadId: string },
+  lastUsedSeq: number,
+): KeptSinglePaneThread {
+  return {
+    projectId: thread.projectId,
+    threadId: thread.threadId,
+    content: {
+      kind: "thread",
+      projectId: thread.projectId,
+      threadId: thread.threadId,
+    },
+    lastUsedSeq,
+  };
+}
+
+function trimKeptSinglePaneThreads(
+  list: readonly KeptSinglePaneThread[],
+  activeThreadId: string | null,
+  pinnedId: string | null,
+): readonly KeptSinglePaneThread[] {
+  let result = list;
+  for (;;) {
+    let lruCount = 0;
+    let evictIndex = -1;
+    for (let i = 0; i < result.length; i += 1) {
+      const entry = result[i]!;
+      if (entry.threadId === pinnedId) continue;
+      lruCount += 1;
+      if (
+        entry.threadId !== activeThreadId &&
+        (evictIndex === -1 ||
+          entry.lastUsedSeq < result[evictIndex]!.lastUsedSeq)
+      ) {
+        evictIndex = i;
+      }
+    }
+    if (lruCount <= SINGLE_PANE_KEEP_ALIVE_LIMIT || evictIndex === -1) {
+      return result;
+    }
+    result = result.filter((_, i) => i !== evictIndex);
+  }
 }
 
 function updateKeptSinglePaneThreads(
@@ -274,40 +322,17 @@ function updateKeptSinglePaneThreads(
   if (pinnedThread) {
     const pinIndex = next.findIndex((e) => e.threadId === pinnedId);
     if (pinIndex === -1) {
-      next = [...next, { ...pinnedThread, lastUsedSeq: 0 }];
+      next = [...next, makeKeptEntry(pinnedThread, 0)];
     } else if (
       next[pinIndex]!.lastUsedSeq !== 0 ||
       next[pinIndex]!.projectId !== pinnedThread.projectId
     ) {
       const updated = [...next];
-      updated[pinIndex] = { ...pinnedThread, lastUsedSeq: 0 };
+      updated[pinIndex] = makeKeptEntry(pinnedThread, 0);
       next = updated;
     }
   }
-  const trimLru = (list: readonly KeptSinglePaneThread[]) => {
-    let result = list;
-    for (;;) {
-      let lruCount = 0;
-      let evictIndex = -1;
-      for (let i = 0; i < result.length; i += 1) {
-        const entry = result[i]!;
-        if (entry.threadId === pinnedId) continue;
-        lruCount += 1;
-        if (
-          entry.threadId !== activeThread?.threadId &&
-          (evictIndex === -1 ||
-            entry.lastUsedSeq < result[evictIndex]!.lastUsedSeq)
-        ) {
-          evictIndex = i;
-        }
-      }
-      if (lruCount <= SINGLE_PANE_KEEP_ALIVE_LIMIT || evictIndex === -1) {
-        return result;
-      }
-      result = result.filter((_, i) => i !== evictIndex);
-    }
-  };
-  if (activeThread === null) return trimLru(next);
+  if (activeThread === null) return next;
   const existingIndex = next.findIndex((e) => e.threadId === activeThread.threadId);
   if (existingIndex !== -1) {
     const existing = next[existingIndex]!;
@@ -316,32 +341,24 @@ function updateKeptSinglePaneThreads(
       existing.projectId === activeThread.projectId &&
       (isPinned || next.every((e) => e.lastUsedSeq <= existing.lastUsedSeq))
     ) {
-      return trimLru(next);
+      return next;
     }
     const updated = [...next];
-    updated[existingIndex] = { ...activeThread, lastUsedSeq: isPinned ? 0 : nextSeq };
-    return trimLru(updated);
+    updated[existingIndex] =
+      existing.projectId === activeThread.projectId
+        ? { ...existing, lastUsedSeq: isPinned ? 0 : nextSeq }
+        : makeKeptEntry(activeThread, isPinned ? 0 : nextSeq);
+    return updated;
   }
-  const inserted = {
-    ...activeThread,
-    lastUsedSeq: activeThread.threadId === pinnedId ? 0 : nextSeq,
-  };
-  let lruCount = 0;
-  let lruIndex = -1;
-  for (let i = 0; i < next.length; i += 1) {
-    if (next[i]!.threadId === pinnedId) continue;
-    lruCount += 1;
-    if (lruIndex === -1 || next[i]!.lastUsedSeq < next[lruIndex]!.lastUsedSeq) {
-      lruIndex = i;
-    }
-  }
-  if (lruCount < SINGLE_PANE_KEEP_ALIVE_LIMIT) return [...next, inserted];
-  const updated = [...next];
-  updated[lruIndex] = inserted;
-  return trimLru(updated);
+  const inserted = makeKeptEntry(
+    activeThread,
+    activeThread.threadId === pinnedId ? 0 : nextSeq,
+  );
+  return [...next, inserted];
 }
 
 export function SplitThreadArea(props: SplitThreadAreaProps = {}) {
+  useSlowRenderSpan("split_area");
   return (
     <ThreadDetailWorkerPoolProvider>
       <SplitThreadAreaContent {...props} />
@@ -403,25 +420,45 @@ function SplitThreadAreaContent({ routeContent }: SplitThreadAreaProps) {
       : reconcileLayoutForContent(storedLayout, currentContent);
   }, [currentContent, reconciledContent, routeThread, storedLayout]);
   const panes = layout === null ? [] : listPanes(layout.root);
-  const singlePaneActiveThread =
+  const isSinglePane =
     splitWorkspaceActive &&
     layout !== null &&
     currentContent !== null &&
-    panes.length === 1 &&
-    panes[0]?.content.kind === "thread"
+    panes.length === 1;
+  const isSinglePaneNewThread =
+    isSinglePane && panes[0]?.content.kind === "new-thread";
+  const [warmNewThread, setWarmNewThread] = useState(isSinglePaneNewThread);
+  if (isSinglePaneNewThread && !warmNewThread) {
+    setWarmNewThread(true);
+  } else if (!isSinglePane && warmNewThread) {
+    setWarmNewThread(false);
+  }
+  useEffect(() => {
+    if (!isSinglePane || warmNewThread) return;
+    let idleId: number | null = null;
+    const timerId = window.setTimeout(() => {
+      if (typeof window.requestIdleCallback === "function") {
+        idleId = window.requestIdleCallback(() => setWarmNewThread(true));
+      } else {
+        setWarmNewThread(true);
+      }
+    }, NEW_THREAD_PREWARM_DELAY_MS);
+    return () => {
+      window.clearTimeout(timerId);
+      if (idleId !== null && typeof window.cancelIdleCallback === "function") {
+        window.cancelIdleCallback(idleId);
+      }
+    };
+  }, [isSinglePane, warmNewThread]);
+  const singlePaneActiveThread =
+    isSinglePane && panes[0]?.content.kind === "thread"
       ? panes[0].content
       : null;
   const clearKeptPool = !splitWorkspaceActive || panes.length > 1;
   const [keptPool, setKeptPool] = useState<KeptThreadPoolState>(() => ({
     seq: singlePaneActiveThread ? 1 : 0,
     entries: singlePaneActiveThread
-      ? [
-          {
-            projectId: singlePaneActiveThread.projectId,
-            threadId: singlePaneActiveThread.threadId,
-            lastUsedSeq: 1,
-          },
-        ]
+      ? [makeKeptEntry(singlePaneActiveThread, 1)]
       : [],
   }));
   const nextKeptEntries = updateKeptSinglePaneThreads(
@@ -434,6 +471,38 @@ function SplitThreadAreaContent({ routeContent }: SplitThreadAreaProps) {
   if (nextKeptEntries !== keptPool.entries) {
     setKeptPool({ seq: keptPool.seq + 1, entries: nextKeptEntries });
   }
+  // Evict overflow LRU threads after paint so cold switches never unmount ~1,000 DOM nodes during the click.
+  const pinnedKeptThreadId = clearKeptPool
+    ? null
+    : (warmDirectorThread?.threadId ?? null);
+  const activeKeptThreadId = singlePaneActiveThread?.threadId ?? null;
+  const hasOverflowKeptEntries =
+    nextKeptEntries.filter((e) => e.threadId !== pinnedKeptThreadId).length >
+    SINGLE_PANE_KEEP_ALIVE_LIMIT;
+  useEffect(() => {
+    if (!hasOverflowKeptEntries) return;
+    const evict = () => {
+      setKeptPool((current) => {
+        const trimmed = trimKeptSinglePaneThreads(
+          current.entries,
+          activeKeptThreadId,
+          pinnedKeptThreadId,
+        );
+        return trimmed === current.entries
+          ? current
+          : { ...current, entries: trimmed };
+      });
+    };
+    if (typeof window.requestIdleCallback === "function") {
+      const id = window.requestIdleCallback(evict, { timeout: 250 });
+      return () => window.cancelIdleCallback(id);
+    }
+    const id = window.setTimeout(evict, 0);
+    return () => window.clearTimeout(id);
+  }, [activeKeptThreadId, hasOverflowKeptEntries, pinnedKeptThreadId]);
+  useEffect(() => {
+    setPerfUiState({ panes: panes.length, kept: nextKeptEntries.length });
+  }, [panes.length, nextKeptEntries.length]);
   const evictKeptThread = useCallback(
     (staleThreadId: string) => {
       setWarmDirectorThread((current) =>
@@ -748,10 +817,11 @@ function SplitThreadAreaContent({ routeContent }: SplitThreadAreaProps) {
   if (panes.length === 1 && firstPane !== undefined) {
     const activeThreadId =
       firstPane.content.kind === "thread" ? firstPane.content.threadId : null;
+    const isNewThreadActive = firstPane.content.kind === "new-thread";
     return (
       <>
         {commandHandlers}
-        {firstPane.content.kind !== "thread" ? (
+        {firstPane.content.kind === "plugin-panel" ? (
           <WorkspacePaneContent
             content={firstPane.content}
             paneId={firstPane.paneId}
@@ -769,6 +839,26 @@ function SplitThreadAreaContent({ routeContent }: SplitThreadAreaProps) {
             onNavigateInPane={navigateInPane}
           />
         ) : null}
+        {warmNewThread || isNewThreadActive ? (
+          <Activity mode={isNewThreadActive ? "visible" : "hidden"}>
+            <WorkspacePaneContent
+              content={SINGLE_PANE_NEW_THREAD_CONTENT}
+              paneId={firstPane.paneId}
+              isFocused={isNewThreadActive}
+              isHidden={!isNewThreadActive}
+              isSplitPane={false}
+              secondaryPanelRegistry={null}
+              reservesWindowPanelToggle={false}
+              onRequestClose={null}
+              isMaximized={false}
+              onToggleMaximize={null}
+              isBoundedPane={false}
+              isTopRow={isNewThreadActive}
+              ownsWindowTopLeft={isNewThreadActive}
+              onNavigateInPane={navigateInPane}
+            />
+          </Activity>
+        ) : null}
         {nextKeptEntries.map((entry) => {
           const isActive = entry.threadId === activeThreadId;
           return (
@@ -781,11 +871,7 @@ function SplitThreadAreaContent({ routeContent }: SplitThreadAreaProps) {
               )}
               <Activity mode={isActive ? "visible" : "hidden"}>
                 <WorkspacePaneContent
-                  content={{
-                    kind: "thread",
-                    projectId: entry.projectId,
-                    threadId: entry.threadId,
-                  }}
+                  content={entry.content}
                   paneId={firstPane.paneId}
                   isFocused={isActive}
                   isHidden={!isActive}

@@ -6,6 +6,7 @@ import {
   readdirSync,
   readFileSync,
   rmSync,
+  truncateSync,
   writeFileSync,
 } from "node:fs";
 import { mkdir, writeFile } from "node:fs/promises";
@@ -29,6 +30,7 @@ import {
 import { eq } from "drizzle-orm";
 import { expect, it, vi } from "vitest";
 import {
+  parkEmptiedWorktree,
   parkQuietWorktree,
   requestEnvironmentRemoval,
   restoreParkedWorktree,
@@ -38,6 +40,7 @@ import {
   worktreeRebuiltNoteSent,
 } from "../../src/services/environments/environment-engine.js";
 import { saveWorktreeWork } from "../../src/services/environments/worktree-work.js";
+import { finalizeStoppedThread } from "../../src/services/threads/thread-lifecycle.js";
 import { setPluginEnvironmentProviderBridge } from "../../src/services/plugins/plugin-environment-provider-registry.js";
 import { createThreadFromRequest } from "../../src/services/threads/thread-create.js";
 import { runQueuedMessageDispatch } from "../../src/services/threads/queued-message-dispatch.js";
@@ -220,6 +223,46 @@ it("parks an archived thread's worktree and brings it back with its unfinished w
     expect(getEnvironment(h.db, environment.id)?.parkedAt).toBeNull();
   }));
 
+it("keeps an archived thread's worktree with over 200 MB of its own ignored files, until the thread is deleted (#3706)", () =>
+  withWorktree(async ({ h, tree, provider, environment, thread, archive }) => {
+    writeFileSync(join(tree, ".gitignore"), "private/\ndata/\n");
+    mkdirSync(join(tree, "data"));
+    writeFileSync(join(tree, "data", "out.bin"), "");
+    truncateSync(join(tree, "data", "out.bin"), 201e6);
+    const warn = vi.spyOn(h.deps.logger, "warn");
+    const tooBig = () =>
+      warn.mock.calls.filter((call) => String(call[1]).includes("200 MB"));
+    archive();
+    await sweepProviderLifecycles(h.deps);
+    // Checked again in an hour: until then a sweep reads nothing of it.
+    const select = vi.spyOn(h.db, "select");
+    await sweepProviderLifecycles(h.deps);
+    expect(select).toHaveBeenCalledOnce(); // The bulk list alone.
+    select.mockRestore();
+    expect(provider.removed).toEqual([]);
+    expect(existsSync(join(tree, "data", "out.bin"))).toBe(true);
+    expect(tooBig()).toHaveLength(1);
+    expect(getEnvironment(h.db, environment.id)).toMatchObject({
+      teardownStatus: null,
+      parkedAt: null,
+      retireAt: expect.any(Number),
+    });
+
+    // Deleting the thread makes it due at once, and it goes for good.
+    const now = Date.now();
+    h.db
+      .update(threads)
+      .set({ deletedAt: now, storageDeletedAt: now })
+      .where(eq(threads.id, thread.id))
+      .run();
+    finalizeStoppedThread(h.deps, { threadId: thread.id });
+    const due = getEnvironment(h.db, environment.id)?.retireAt;
+    expect(due).toBeLessThanOrEqual(Date.now());
+    await sweepProviderLifecycles(h.deps);
+    expect(existsSync(tree)).toBe(false);
+    expect(tooBig()).toHaveLength(1);
+  }));
+
 it("reports a rebuild after unarchive as restoring, and a failed one as parked with its error until a retry", () =>
   withWorktree(async ({ h, tree, provider, environment, thread, archive }) => {
     archive();
@@ -355,6 +398,46 @@ it("finishes parking a worktree whose removal left its folder empty (#3333)", ()
     expect(git(tree, "status", "--porcelain")).toBe("?? draft.txt\n");
   }));
 
+it("brings back an archived thread whose removal keeps failing on its empty folder (#3483)", () =>
+  withWorktree(async ({ h, tree, provider, environment, thread, archive }) => {
+    provider.busyNextRemove = true;
+    archive();
+    await sweepProviderLifecycles(h.deps);
+    expect(getEnvironment(h.db, environment.id)?.teardownStatus).toBe("failed");
+    const unarchive = () =>
+      h.app.request(`/api/v1/threads/${thread.id}/unarchive`, {
+        method: "POST",
+      });
+    const setTeardown = (teardownStatus: "running" | "failed") =>
+      h.db
+        .update(environments)
+        .set({ teardownStatus })
+        .where(eq(environments.id, environment.id))
+        .run();
+    // A folder with files left still waits for the removal's retry.
+    writeFileSync(join(tree, "late.txt"), "late");
+    expect((await unarchive()).status).toBe(409);
+    rmSync(join(tree, "late.txt"));
+    // A retry that starts meanwhile keeps it.
+    const parking = parkEmptiedWorktree(
+      h.deps,
+      getEnvironment(h.db, environment.id)!,
+    );
+    setTeardown("running");
+    expect(await parking).toBe(false);
+    setTeardown("failed");
+
+    // A second click meanwhile comes back too.
+    const both = await Promise.all([unarchive(), unarchive()]);
+    expect(both.map((response) => response.status)).toEqual([200, 200]);
+    await restoreParkedWorktree(h.deps, thread.id, environment.id);
+    expect(git(tree, "status", "--porcelain")).toBe("?? draft.txt\n");
+    expect(getEnvironment(h.db, environment.id)).toMatchObject({
+      teardownStatus: null,
+      parkedAt: null,
+    });
+  }));
+
 it("finishes deleting a parked worktree, and its thread can come back", () =>
   withWorktree(async ({ h, environment, thread, archive }) => {
     archive();
@@ -398,6 +481,27 @@ it("rebuilds a parked worktree for a new thread that reuses it", () =>
       expect(getEnvironment(h.db, environment.id)?.parkedAt).toBeNull();
     });
     expect(git(tree, "status", "--porcelain")).toBe("?? draft.txt\n");
+  }));
+
+it("drops a retiring worktree's removal time when a new thread starts in it (#3706)", () =>
+  withWorktree(async ({ h, project, environment, archive }) => {
+    archive();
+    // As archive sets for a remote worktree: removal in 72 hours.
+    h.db
+      .update(environments)
+      .set({ retireAt: Date.now() + 72 * 60 * 60_000 })
+      .where(eq(environments.id, environment.id))
+      .run();
+    await createThreadFromRequest(h.deps, {
+      environment: { type: "reuse", environmentId: environment.id },
+      input: textInput("Continue here"),
+      model: "gpt-5",
+      origin: "app",
+      projectId: project.id,
+      providerId: "codex",
+      startedOnBehalfOf: null,
+    });
+    expect(getEnvironment(h.db, environment.id)?.retireAt).toBeNull();
   }));
 
 it("keeps a worktree whose thread comes back while an explicit removal runs", () =>
@@ -680,6 +784,81 @@ it("a message that meets a failed park has it finished, then gets its folder bac
     expect(git(tree, "status", "--porcelain")).toBe("?? draft.txt\n");
   }));
 
+it("never finishes a failed park under a running turn, and finishes it once the turn ends (#3623)", () =>
+  withWorktree(async ({ h, tree, provider, project, environment, thread }) => {
+    lastUsed(h, thread, environment);
+    // A park saved the work and began removing the folder, then failed.
+    await saveWorktreeWork(
+      tree,
+      join(h.config.dataDir, "worktree-notes", environment.id),
+      "x",
+    );
+    writeFileSync(
+      `${join(h.config.dataDir, "worktree-notes", environment.id)}.removing`,
+      git(tree, "rev-parse", "HEAD"),
+    );
+    h.db
+      .update(environments)
+      .set({ teardownStatus: "failed", retireAt: Date.now() - 1 })
+      .where(eq(environments.id, environment.id))
+      .run();
+    // A turn runs there and changes files.
+    h.db
+      .update(threads)
+      .set({ status: "active" })
+      .where(eq(threads.id, thread.id))
+      .run();
+    writeFileSync(join(tree, "turn.txt"), "mid-turn");
+    await sweepProviderLifecycles(h.deps);
+    expect(provider.removed).toEqual([]);
+    expect(git(tree, "status", "--porcelain")).toBe("?? turn.txt\n");
+    expect(getEnvironment(h.db, environment.id)?.teardownStatus).toBe("failed");
+
+    // The turn ended: the next message has the park finished, then gets its folder back.
+    h.db
+      .update(threads)
+      .set({ status: "idle" })
+      .where(eq(threads.id, thread.id))
+      .run();
+    // A thread archived during its setup stays starting: it doesn't hold the park.
+    const archived = seedThread(h.deps, {
+      projectId: project.id,
+      environmentId: environment.id,
+      status: "starting",
+    });
+    h.db
+      .update(threads)
+      .set({ archivedAt: Date.now() })
+      .where(eq(threads.id, archived.id))
+      .run();
+    const restoring = restoreParkedWorktree(h.deps, thread.id, environment.id);
+    await sweepProviderLifecycles(h.deps);
+    await restoring;
+    expect(provider.removed).toEqual([tree]);
+    expect(readFileSync(join(tree, "turn.txt"), "utf8")).toBe("mid-turn");
+    expect(getEnvironment(h.db, environment.id)).toMatchObject({
+      teardownStatus: null,
+      parkedAt: null,
+    });
+  }));
+
+it("deletes the worktree of a thread archived during its setup, left starting (#3623)", () =>
+  withWorktree(async ({ h, tree, provider, environment, thread, archive }) => {
+    archive();
+    h.db
+      .update(threads)
+      .set({ status: "starting" })
+      .where(eq(threads.id, thread.id))
+      .run();
+    const deleted = await h.app.request(
+      `/api/v1/environments/${environment.id}`,
+      { method: "DELETE" },
+    );
+    expect(deleted.status).toBe(200);
+    await sweepProviderLifecycles(h.deps);
+    expect(provider.removed).toEqual([tree]);
+  }));
+
 it("refuses a message, busy or not, to an open thread whose worktree lost its Git checkout, and keeps the folder (#2876)", () =>
   withWorktree(async ({ h, tree, host, session, environment, thread }) => {
     seedThreadRuntimeState(h.deps, {
@@ -691,7 +870,10 @@ it("refuses a message, busy or not, to an open thread whose worktree lost its Gi
       hostId: host.id,
       sessionId: session.id,
     });
-    const send = (status: "idle" | "active") => {
+    const send = (
+      status: "idle" | "active",
+      mode: "auto" | "queue-if-active" = "auto",
+    ) => {
       h.db
         .update(threads)
         .set({ status })
@@ -700,7 +882,7 @@ it("refuses a message, busy or not, to an open thread whose worktree lost its Gi
       return h.app.request(`/api/v1/threads/${thread.id}/send`, {
         method: "POST",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ input: textInput("Keep going"), mode: "auto" }),
+        body: JSON.stringify({ input: textInput("Keep going"), mode }),
       });
     };
     // A healthy worktree with uncommitted work still sends, and queues behind a turn.
@@ -708,7 +890,8 @@ it("refuses a message, busy or not, to an open thread whose worktree lost its Gi
     const submitted = () =>
       listQueuedThreadCommands(h, "turn.submit", thread.id).length;
     expect(submitted()).toBe(1);
-    expect((await (await send("active")).json()).delivery).toBe("queued");
+    const behind = await send("active", "queue-if-active");
+    expect((await behind.json()).delivery).toBe("queued");
     const [queued] = listQueuedThreadMessages(h.db, thread.id);
     // A compaction now runs: it holds the queued message.
     seedEvent(h.deps, {

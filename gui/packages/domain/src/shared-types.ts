@@ -141,6 +141,8 @@ const canonicalPromptMentionResourceSchema = z.discriminatedUnion("kind", [
     origin: promptMentionCommandOriginSchema,
     label: z.string(),
     argumentHint: z.string().nullable(),
+    /** The harness's own command (Antigravity's `/swarm`): the provider ID that runs it. */
+    harness: z.string().min(1).optional(),
   }),
   z.object({
     kind: z.literal("plugin"),
@@ -303,28 +305,39 @@ export function isStandaloneBuiltinContextCommand(
   return isStandaloneBuiltinCommand(input, "context");
 }
 
-export function createStandaloneBuiltinCompactCommandInput(): PromptInput[] {
+function createStandaloneBuiltinCommandInput(
+  name: "compact" | "clear",
+): PromptInput[] {
+  const text = `/${name}`;
   return [
     {
       type: "text",
-      text: "/compact",
+      text,
       mentions: [
         {
           start: 0,
-          end: "/compact".length,
+          end: text.length,
           resource: {
             kind: "command",
             trigger: "/",
-            name: "compact",
+            name,
             source: "command",
             origin: "builtin",
-            label: "compact",
+            label: name,
             argumentHint: null,
           },
         },
       ],
     },
   ];
+}
+
+export function createStandaloneBuiltinCompactCommandInput(): PromptInput[] {
+  return createStandaloneBuiltinCommandInput("compact");
+}
+
+export function createStandaloneBuiltinClearCommandInput(): PromptInput[] {
+  return createStandaloneBuiltinCommandInput("clear");
 }
 
 const BUILTIN_PLAN_COMMAND_TEXT = "/plan";

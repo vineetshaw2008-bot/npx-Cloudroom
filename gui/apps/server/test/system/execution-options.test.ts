@@ -46,7 +46,6 @@ const INSTALLED_ONLY_PROVIDER_IDS = [
   "acp-omp",
   "acp-grok",
   "acp-fx",
-  "acp-hermes-agent",
   "acp-openclaw",
   "acp-devin",
   "acp-droid",
@@ -623,12 +622,14 @@ describe("resolveSystemExecutionOptions", () => {
         "claude-code",
         "codex",
         "acp-antigravity",
-        "acp-cursor",
         "pi",
+        "acp-hermes-agent",
+        "acp-cursor",
       ]);
       expect(response.modelLoadError).toEqual({
         providerId: "codex",
         code: "failed",
+        hostUnavailable: "suspended",
       });
       expect(request).not.toHaveBeenCalled();
       expect(warn).not.toHaveBeenCalled();
@@ -936,6 +937,7 @@ describe("resolveSystemExecutionOptions", () => {
         expect(response.modelLoadError).toEqual({
           providerId: "codex",
           code: "failed",
+          hostUnavailable: "disconnected",
         });
         const hostLookupWarning = warn.mock.calls.find(
           ([, message]) =>
@@ -986,6 +988,7 @@ describe("resolveSystemExecutionOptions", () => {
         expect(response.modelLoadError).toEqual({
           providerId: "claude-code",
           code: "failed",
+          detail: "Provider failed",
         });
         expect(response.models.map((model) => model.model)).toEqual([
           "claude-opus-5-5[1m]",
@@ -1120,6 +1123,7 @@ describe("resolveSystemExecutionOptions", () => {
       expect(response.modelLoadError).toEqual({
         providerId: "claude-code",
         code: "timeout",
+        detail: "Model probe timed out",
       });
       expect(response.models.map((model) => model.model)).toEqual([
         "claude-opus-5-5[1m]",
@@ -1326,7 +1330,7 @@ describe("resolveSystemExecutionOptions", () => {
         registry.markRegistrationsSettled();
 
         expect((await providersPromise).map((provider) => provider.id)).toEqual(
-          ["claude-code", "codex", "acp-antigravity", "acp-cursor", "pi"],
+          ["claude-code", "codex", "acp-antigravity", "pi", "acp-hermes-agent", "acp-cursor"],
         );
       },
     );
@@ -1488,6 +1492,10 @@ describe("resolveSystemExecutionOptions", () => {
           expect(response.modelLoadError).toEqual({
             providerId: "acp-broken-agent",
             code: expectedCode,
+            // A launch failure keeps the host's error so it isn't read as signed out (#3519).
+            ...(expectedCode === "failed"
+              ? { canRestart: true, detail: "model list failed" }
+              : {}),
           });
           expect(response.providers).toEqual(
             expect.arrayContaining([
