@@ -261,10 +261,18 @@ The scripts resolve the checkout from `CLOUDROOM_REPO`, defaulting to
 
 - `automations/scripts/watch-upstream.sh` — zero-token watcher, tested.
 - `automations/scripts/collect.sh` — pass 1 collector, tested.
+- `automations/config.json` — per-area models and the Kilo fallback.
+- `automations/scripts/ledger.sh` — append-only `seen.txt` and `decisions.md`.
+- `automations/scripts/plan-areas.sh` — per-area scale and fan-out verdict.
+- `automations/scripts/resolve-model.sh` — config → fallback → unreviewed.
+- `automations/prompts/{pass1,area,apply}.md` — review, area, and apply contracts.
+- `automations/scripts/cleanup.sh` — archive, delete, verify (parked or destroyed).
+- `automations/test/collect.test.sh` — 77 fixture assertions, no new dependencies.
 - Watcher loop `auto_7jb4-woiag4`, every 5 minutes.
-- First digest: `automations/inbox/2026-12-06/digest.md`.
+- Review thread `thr_qhsegwu8ze` (`Upstream review`).
+- Review loop `auto_zzrdmsxj1am`, paused for manual Run now, targets the thread.
+- First full pass-1 digest: `automations/inbox/2026-12-08/digest.md` (ignored).
 
 ## Not built yet
 
-See `IMPLEMENTATION.md`. Summary: review thread, review loop, config file, area
-prompts, ledger writer, apply script, cleanup script.
+Nothing in `IMPLEMENTATION.md` remains. Push and PR stay manual by design.
