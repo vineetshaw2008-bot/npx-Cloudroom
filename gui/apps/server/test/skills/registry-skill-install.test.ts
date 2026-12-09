@@ -11,27 +11,22 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { mkdirSync, writeFileSync } from "node:fs";
-import { basename, dirname, join } from "node:path";
+import { join, dirname } from "node:path";
 import { gzipSync } from "node:zlib";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 const spawnMock = vi.hoisted(() => vi.fn());
-vi.mock("node:child_process", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("node:child_process")>()),
-  spawn: spawnMock,
-}));
 vi.mock("@cloudroom/process-utils", async (importOriginal) => ({
   ...(await importOriginal<typeof import("@cloudroom/process-utils")>()),
-  execPortableFile: (command: string, args: string[], options: object) =>
-    new Promise((resolve, reject) => {
-      spawnMock(command, args, options)
-        .on("error", reject)
-        .on("close", (code: number) =>
-          code === 0
-            ? resolve({ stdout: "", stderr: "" })
-            : reject(new Error(`exit ${code}`)),
-        );
+  spawnPortableOutputProcess: (request: {
+    command: string;
+    args: string[];
+    cwd?: string;
+    env?: NodeJS.ProcessEnv;
+  }) =>
+    spawnMock(request.command, request.args, {
+      cwd: request.cwd,
+      env: request.env,
     }),
 }));
 
@@ -64,7 +59,12 @@ function buildTarGz(files: Record<string, string>): Buffer {
     header.write("0000644\0", 100, 8, "ascii");
     header.write("0000000\0", 108, 8, "ascii");
     header.write("0000000\0", 116, 8, "ascii");
-    header.write(`${data.length.toString(8).padStart(11, "0")}\0`, 124, 12, "ascii");
+    header.write(
+      `${data.length.toString(8).padStart(11, "0")}\0`,
+      124,
+      12,
+      "ascii",
+    );
     header.write("00000000000\0", 136, 12, "ascii");
     header.write("        ", 148, 8, "ascii");
     header.write("0", 156, 1, "ascii");
@@ -72,7 +72,12 @@ function buildTarGz(files: Record<string, string>): Buffer {
     header.write("00", 263, 2, "ascii");
     let checksum = 0;
     for (const byte of header) checksum += byte;
-    header.write(`${checksum.toString(8).padStart(6, "0")}\0 `, 148, 8, "ascii");
+    header.write(
+      `${checksum.toString(8).padStart(6, "0")}\0 `,
+      148,
+      8,
+      "ascii",
+    );
     blocks.push(header, data);
     const pad = (512 - (data.length % 512)) % 512;
     if (pad > 0) blocks.push(Buffer.alloc(pad));
@@ -153,7 +158,10 @@ describe("installServerRegistrySkill", () => {
         "Direct download.",
       );
       expect(
-        await readFile(join(dataDir, "skills", "find-skills", "notes.txt"), "utf8"),
+        await readFile(
+          join(dataDir, "skills", "find-skills", "notes.txt"),
+          "utf8",
+        ),
       ).toBe("extra file\n");
     } finally {
       await rm(dataDir, { recursive: true, force: true });
@@ -161,7 +169,9 @@ describe("installServerRegistrySkill", () => {
   });
 
   it("matches direct GitHub skills by SKILL.md frontmatter name when folder name differs", async () => {
-    const dataDir = await mkdtemp(join(tmpdir(), "bb-registry-frontmatter-test-"));
+    const dataDir = await mkdtemp(
+      join(tmpdir(), "bb-registry-frontmatter-test-"),
+    );
     try {
       const archive = buildTarGz({
         "agent-skills-abc123/skills/react-best-practices/SKILL.md":
@@ -170,8 +180,7 @@ describe("installServerRegistrySkill", () => {
       vi.stubGlobal(
         "fetch",
         vi.fn(
-          async () =>
-            new Response(new Uint8Array(archive), { status: 200 }),
+          async () => new Response(new Uint8Array(archive), { status: 200 }),
         ),
       );
 
@@ -191,7 +200,9 @@ describe("installServerRegistrySkill", () => {
   });
 
   it("falls back to npx when a direct GitHub download stream errors mid-body", async () => {
-    const dataDir = await mkdtemp(join(tmpdir(), "bb-registry-stream-err-test-"));
+    const dataDir = await mkdtemp(
+      join(tmpdir(), "bb-registry-stream-err-test-"),
+    );
     try {
       const brokenBody = new ReadableStream({
         start(controller) {
@@ -246,11 +257,24 @@ describe("installServerRegistrySkill", () => {
       ]);
       // npx runs outside any sandbox, so its folder (and, through TMPDIR, the
       // CLI's clone) is in the data folder, never the OS temp folder.
-      const [, , options] = spawnMock.mock.calls[0] as [
+      const [, args, options] = spawnMock.mock.calls[0] as [
         string,
         string[],
         { cwd: string; env: NodeJS.ProcessEnv },
       ];
+      expect(args.slice(-10)).toEqual([
+        "-y",
+        "skills@1.5.19",
+        "add",
+        "vercel-labs/skills",
+        "--agent",
+        "universal",
+        "--skill",
+        "find-skills",
+        "--copy",
+        "--yes",
+      ]);
+      expect(options).not.toHaveProperty("shell");
       const base = join(await realpath(dataDir), ".cloudroom-tmp");
       expect(dirname(options.cwd)).toBe(base);
       if (process.platform !== "win32") {
@@ -375,7 +399,7 @@ describe("installServerRegistrySkill", () => {
     }
   });
 
-  it("says Node.js with npm is needed when npx is not on PATH (#2160)", async () => {
+  it("says npm/npx is missing from this install when the bundle and PATH both fail (#2160)", async () => {
     const dataDir = await mkdtemp(join(tmpdir(), "bb-registry-no-npx-test-"));
     try {
       const { spawn } =
@@ -397,68 +421,53 @@ describe("installServerRegistrySkill", () => {
         }),
       ).rejects.toMatchObject({
         status: 424,
-        body: { code: "registry_install_requires_npm" },
+        body: {
+          code: "registry_install_requires_npm",
+          message: expect.stringContaining("missing from this install"),
+        },
       });
     } finally {
       await rm(dataDir, { recursive: true, force: true });
     }
   });
 
-  const nodeDir = dirname(process.execPath);
-  const failedNpxRows: [string, (cwd: string) => string, number, string][] = [
-    ["has no node", (cwd) => cwd, 424, "registry_install_requires_npm"],
-    ["has node", () => nodeDir, 502, "registry_install_failed"],
-    [
-      "has node in an entry relative to the installer's folder",
-      (cwd) => {
-        mkdirSync(join(cwd, "bin"));
-        writeFileSync(join(cwd, "bin", basename(process.execPath)), "", {
-          mode: 0o755,
-        });
-        return "bin";
-      },
-      502,
-      "registry_install_failed",
-    ],
-  ];
-  if (process.platform === "win32") {
-    failedNpxRows.push([
-      "has node in a quoted entry",
-      () => `"${nodeDir}"`,
-      502,
-      "registry_install_failed",
-    ]);
-  }
-  it.each(failedNpxRows)(
-    "maps a failed npx run when PATH %s to the matching error",
-    async (_case, pathFor, status, code) => {
-      const dataDir = await mkdtemp(join(tmpdir(), "bb-registry-npx-fails-"));
-      try {
-        const { spawn } =
-          await vi.importActual<typeof import("node:child_process")>(
-            "node:child_process",
-          );
-        spawnMock.mockImplementation(
-          (_command: string, _args, options: { cwd: string }) => {
-            vi.stubEnv("PATH", pathFor(options.cwd));
-            return spawn(process.execPath, ["-e", "process.exit(1)"], options);
-          },
+  it("reports a failed npx run as a registry failure, not a missing Node install", async () => {
+    const dataDir = await mkdtemp(join(tmpdir(), "bb-registry-npx-fails-"));
+    try {
+      const { spawn } =
+        await vi.importActual<typeof import("node:child_process")>(
+          "node:child_process",
         );
+      spawnMock.mockImplementation((_command: string, _args, options) =>
+        spawn(
+          process.execPath,
+          [
+            "-e",
+            "process.stderr.write('registry unavailable'); process.exit(1)",
+          ],
+          options,
+        ),
+      );
 
-        await expect(
-          installServerRegistrySkill({
-            dataDir,
-            userSkillsRootPath: join(dataDir, "skills"),
-            packageRef: "vercel-labs/skills",
-            registrySkillId: "github.com/vercel-labs/skills/find-skills",
-            skillId: "find-skills",
-          }),
-        ).rejects.toMatchObject({ status, body: { code } });
-      } finally {
-        await rm(dataDir, { recursive: true, force: true });
-      }
-    },
-  );
+      await expect(
+        installServerRegistrySkill({
+          dataDir,
+          userSkillsRootPath: join(dataDir, "skills"),
+          packageRef: "vercel-labs/skills",
+          registrySkillId: "github.com/vercel-labs/skills/find-skills",
+          skillId: "find-skills",
+        }),
+      ).rejects.toMatchObject({
+        status: 502,
+        body: {
+          code: "registry_install_failed",
+          message: "registry unavailable",
+        },
+      });
+    } finally {
+      await rm(dataDir, { recursive: true, force: true });
+    }
+  });
 
   it("rejects malformed downloaded skill metadata without adopting it", async () => {
     const dataDir = await mkdtemp(
