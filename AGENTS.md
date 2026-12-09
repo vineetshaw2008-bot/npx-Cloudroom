@@ -7,9 +7,10 @@
 
 ## Memory budget
 
-Cloudroom must fit a 4 GB box: the whole app stays under ~1 GB RSS, leaving ~3 GB for agents. That is the product, not a later optimization pass. Reference: <https://github.com/get-bb/bb>.
+The local app must fit a 4 GB box and stay lean: **600–700 MB RSS is the target, 512 MB is the known baseline** (measured with no agents running). Agent CLIs — Codex, Claude Code, Kilo, Antigravity, and the like — and the browser tab are **out of scope**: they are separate processes sized by their own design. The local server is what we control and what this budget governs.
 
-- Measure before shipping. Report RSS of core, server, host-daemon, and the app after any change that adds code to a long-running process. A feature that raises the steady-state floor is a regression.
+- Measure the app, not the whole desktop: server, host-daemon, and core RSS, after startup and after a normal session. Report both numbers for any change that adds code to a long-running process.
+- Keep the steady-state floor flat. A feature that raises idle RSS by more than a few MB is a regression, not a tradeoff.
 - No new always-on processes. Fold work into the existing core, server, or host-daemon. No extra runtimes, no second bundled Node, no Electron-style shell.
 - Load on demand. Models, plugin catalogs, skill listings, and UI panels load lazily; caches stay bounded and release on idle.
 - Judge dependencies by their install and memory cost, not only their API. No heavy transitive trees without approval.
