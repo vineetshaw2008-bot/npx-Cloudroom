@@ -1987,7 +1987,10 @@ async function loadPlaywright() {
   return null;
 }
 
-async function fetchEndpoint(url, options = {}, timeoutMs = 10_000) {
+// A first thread on a cold host waits for provider discovery across the
+// builtin ACP providers, which can take well over the old 10 s on a loaded
+// runner. Keep API calls on the same 60 s budget as the CLI steps.
+async function fetchEndpoint(url, options = {}, timeoutMs = 60_000) {
   const response = await fetch(url, {
     redirect: "manual",
     signal: AbortSignal.timeout(timeoutMs),
