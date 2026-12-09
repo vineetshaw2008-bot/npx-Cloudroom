@@ -9,7 +9,14 @@ export {
   PLUGIN_SERVER_EXTERNALS,
 } from "./build-plugin-server.js";
 export { buildPluginHost } from "./build-plugin-host.js";
-export { resolvePluginNpmCli } from "./npm-cli.js";
+export {
+  createPackageToolResolver,
+  resolvePackageTool,
+  resolvePluginNpmCli,
+  type PackageTool,
+  type PackageToolResolverOptions,
+  type ResolvedPackageTool,
+} from "./npm-cli.js";
 export * from "./plugin-dev-loop.js";
 export {
   PLUGIN_TOOLCHAIN_PINS,
