@@ -603,7 +603,7 @@ export async function installServerRegistrySkill(args: {
           throw new ApiError(
             424,
             "registry_install_requires_npm",
-            `${detail || "npx is missing from this install"} Reinstall Cloudroom or install Node.js with npm, then try again.`,
+            `${detail || "npm/npx is missing from this install"} Reinstall Cloudroom or install Node.js with npm, then try again.`,
           );
         }
         if (result.reason === "timeout") {

@@ -219,11 +219,12 @@ function runAttempt(
   });
 }
 
-function missingResult(tool: PackageTool): PackageToolRunResult {
+function missingResult(): PackageToolRunResult {
   return {
     ok: false,
     stdout: "",
-    stderr: `${tool} is missing from this install: no bundled ${tool} and none on PATH.`,
+    stderr:
+      "npm/npx is missing from this install: no bundled npm/npx and none on PATH.",
     reason: "missing",
   };
 }
@@ -247,14 +248,14 @@ export function createPackageToolRunner(
       spawnTool,
     );
     if (!first.enoent) return first.result;
-    if (resolved.source === "path") return missingResult(request.tool);
+    if (resolved.source === "path") return missingResult();
 
     const fallback = await runAttempt(
       buildInvocation(pathResolver(request.tool), request.args),
       request,
       spawnTool,
     );
-    return fallback.enoent ? missingResult(request.tool) : fallback.result;
+    return fallback.enoent ? missingResult() : fallback.result;
   };
 }
 

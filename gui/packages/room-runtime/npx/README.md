@@ -70,10 +70,12 @@ bug report; use `--json` for scripts:
 ```
 
 `stale` means a record exists but its process or health check no longer
-matches. With no record, the state is `stopped`; the runtime fields are `null`
-and `version` falls back to the installed package. Unknown values are `null` in
-JSON and `-` in human output. `version` prints `<package version> (<channel>)`
-without reading the data folder or ports.
+matches; `unreadable` means the record is corrupt. With no record, the state is
+`stopped`; the runtime fields are `null` and `version` falls back to the
+installed package. Unknown values are `null` in JSON and `-` in human output.
+`authMode` is `local`, `required`, or `null`. `version` and `--version` print
+`<package version> (<channel>)` without reading the data folder or ports.
+`help`, `--help`, and `-h` print usage and exit without resolving config.
 
 `url` prints the URL; `open` also hands it to your browser. In local-trust mode
 that is the bare app URL. In required mode both print a fresh proof URL you can
@@ -83,12 +85,25 @@ logs, lock, version, channel, auth mode, and launch id, and it prints again
 after a supervised restart.
 
 `stop` signals only the verified recorded process and exits non-zero when
-nothing is running or the recorded PID no longer matches the record.
+nothing is running or the recorded PID no longer matches the record. It never
+signals a PID whose command or start time does not match the runtime record.
 
 Only `start` validates the bind host, port collisions, and data-folder
 collisions. `status`, `version`, `url`, `open`, and `stop` read only the
 channel and data folder, so they still work when a port or bind-host setting
 is stale.
+
+## npm and npx
+
+The launcher itself needs Node, but the app it starts does not need npm or npx
+on `PATH`. Plugin installs and updates and registry skill installs run through
+the npm CLI bundled in Cloudroom, on the app's Node runtime. `PATH` is a
+fallback only when the bundled CLI is genuinely absent. If neither exists, the
+error says `npm/npx is missing from this install` and asks you to reinstall
+Cloudroom or install Node.js with npm; registry and network failures keep the
+registry error instead. See
+[configuration](../../../docs/configuration.md#npm-and-npx) for the runner
+details.
 
 ## Lifecycle smoke (nightly validation)
 

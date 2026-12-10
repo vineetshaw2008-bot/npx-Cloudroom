@@ -260,7 +260,40 @@ describe("package tool runner", () => {
       ok: false,
       stdout: "",
       stderr:
-        "npx is missing from this install: no bundled npx and none on PATH.",
+        "npm/npx is missing from this install: no bundled npm/npx and none on PATH.",
+      reason: "missing",
+    });
+  });
+
+  it("reports the bundle-specific message when the bundle and PATH are both absent", async () => {
+    const spawn = vi.fn(() => {
+      const child = fakeChild();
+      queueMicrotask(() => {
+        child.emit(
+          "error",
+          Object.assign(new Error("spawn ENOENT"), { code: "ENOENT" }),
+        );
+      });
+      return child as never;
+    });
+    const resolve = createPackageToolResolver({
+      probeBundled: () => null,
+      platform: "linux",
+    });
+    const run = createPackageToolRunner({
+      resolve,
+      platform: "linux",
+      spawn: spawn as never,
+    });
+
+    const result = await run({ tool: "npx", args: ["--version"] });
+
+    expect(spawn).toHaveBeenCalledTimes(1);
+    expect(result).toEqual({
+      ok: false,
+      stdout: "",
+      stderr:
+        "npm/npx is missing from this install: no bundled npm/npx and none on PATH.",
       reason: "missing",
     });
   });
