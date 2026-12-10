@@ -7,8 +7,10 @@ import {
   applyLauncherConfig,
   detectChannel,
   parseLoopbackBindHost,
+  readLauncherCommand,
   readLauncherVersion,
   resolveLauncherConfig,
+  resolveLauncherDataDir,
 } from "../npx/channel.mjs";
 
 describe("channel detection", () => {
@@ -123,6 +125,93 @@ describe("channel defaults", () => {
   });
 });
 
+describe("launcher command detection", () => {
+  it.each([
+    [[], "start"],
+    [["start"], "start"],
+    [["status"], "status"],
+    [["status", "--json"], "status"],
+    [["--data-dir", "/tmp/data", "stop"], "stop"],
+    [["--data-dir=/tmp/data", "url"], "url"],
+    [["open", "--data-dir", "/tmp/data"], "open"],
+    [["host-daemon", "join"], "host-daemon"],
+    [["help"], "help"],
+    [["--help"], "help"],
+    [["-h"], "help"],
+    [["--version"], "version"],
+    [["version"], "version"],
+    [["start", "--version"], "version"],
+    [["bogus"], "bogus"],
+  ])("maps %j to %s", (argv, command) => {
+    expect(readLauncherCommand(argv)).toBe(command);
+  });
+});
+
+describe("command data folder only", () => {
+  it("uses the channel default and ignores invalid ports and bind hosts", () => {
+    const config = resolveLauncherDataDir({
+      version: "0.1.1-nightly.1.1",
+      env: {
+        BB_HOST_DAEMON_PORT: "not-a-port",
+        BB_SERVER_BIND_HOST: "0.0.0.0",
+        BB_SERVER_PORT: "not-a-port",
+      },
+      homeDir: "/home/tester",
+    });
+
+    expect(config).toEqual({
+      channel: "nightly",
+      dataDir: "/home/tester/.cloudroom-npx-nightly",
+      notices: [],
+    });
+  });
+
+  it("lets flags and ROOM_DATA_DIR override BB_DATA_DIR", () => {
+    expect(
+      resolveLauncherDataDir({
+        version: "0.1.0",
+        env: {
+          BB_DATA_DIR: "/env-bb",
+          ROOM_DATA_DIR: "/env-room",
+        },
+        argv: ["--data-dir", "/flag"],
+        homeDir: "/home/tester",
+      }).dataDir,
+    ).toBe("/flag");
+    expect(
+      resolveLauncherDataDir({
+        version: "0.1.0",
+        env: {
+          BB_DATA_DIR: "/env-bb",
+          ROOM_DATA_DIR: "/env-room",
+        },
+        homeDir: "/home/tester",
+      }).dataDir,
+    ).toBe("/env-room");
+  });
+
+  it("does not refuse a colliding data folder or ports", () => {
+    const config = resolveLauncherDataDir({
+      version: "0.1.0",
+      env: { BB_DATA_DIR: "~/.cloudroom-npx-nightly" },
+      homeDir: "/home/tester",
+    });
+
+    expect(config.dataDir).toBe("/home/tester/.cloudroom-npx-nightly");
+  });
+
+  it("keeps the legacy nightly folder notice", () => {
+    const config = resolveLauncherDataDir({
+      version: "0.1.1-nightly.1.1",
+      env: { BB_DATA_DIR: "~/.cloudroom-npx" },
+      homeDir: "/home/tester",
+    });
+
+    expect(config.notices).toHaveLength(1);
+    expect(config.notices[0]).toMatch(/legacy stable data folder/u);
+  });
+});
+
 describe("loopback bind host", () => {
   it.each([
     ["127.0.0.1", "127.0.0.1"],
@@ -161,9 +250,7 @@ describe("cross-channel collision refusal", () => {
         env: { BB_DATA_DIR: "~/.cloudroom-npx-nightly" },
         homeDir: "/home/tester",
       }),
-    ).toThrow(
-      /stable.*nightly.*data folder.*BB_DATA_DIR.*--data-dir/isu,
-    );
+    ).toThrow(/stable.*nightly.*data folder.*BB_DATA_DIR.*--data-dir/isu);
   });
 
   it("refuses a nightly install pointed at the stable default ports", () => {
@@ -183,7 +270,9 @@ describe("cross-channel collision refusal", () => {
         env: { BB_HOST_DAEMON_PORT: "42887" },
         homeDir: "/home/tester",
       }),
-    ).toThrow(/stable.*ports.*42887.*BB_HOST_DAEMON_PORT.*--host-daemon-port/isu);
+    ).toThrow(
+      /stable.*ports.*42887.*BB_HOST_DAEMON_PORT.*--host-daemon-port/isu,
+    );
   });
 
   it("refuses swapped defaults across the two port roles", () => {
@@ -255,6 +344,22 @@ describe("launcher environment", () => {
       BB_SERVER_PORT: "51886",
       ROOM_CALLER_AUTH: "local",
       ROOM_SERVER_BIND_HOST: "127.0.0.1",
+    });
+  });
+
+  it("applies a command-only config without inventing ports or a bind host", () => {
+    const env = {};
+    const config = resolveLauncherDataDir({
+      version: "0.1.1-nightly.1.1",
+      env: {},
+      homeDir: "/home/tester",
+    });
+
+    applyLauncherConfig(env, config);
+
+    expect(env).toEqual({
+      BB_DATA_DIR: "/home/tester/.cloudroom-npx-nightly",
+      ROOM_CALLER_AUTH: "local",
     });
   });
 

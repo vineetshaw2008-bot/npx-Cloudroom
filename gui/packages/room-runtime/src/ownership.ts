@@ -43,9 +43,11 @@ const runtimeRecordSchema = z
   .object({
     callerAuthMode: z.enum(["local", "required"]).optional(),
     channel: runtimeChannelSchema.optional(),
+    daemonPort: z.number().int().min(1).max(65_535).optional(),
     entryPath: z.string().min(1),
     launchId: z.string().min(1).optional(),
     pid: z.number().int().positive(),
+    serverPort: z.number().int().min(1).max(65_535).optional(),
     serverUrl: z.string().min(1),
     startedAt: z.string().min(1),
     surface: z.string().min(1).optional(),
@@ -107,6 +109,25 @@ export type LiveRoomRuntimeResult =
       recordPath: string;
       reason: "process" | "server";
     }
+  | { kind: "unreadable"; recordPath: string };
+
+/** `status` keeps the record too, so stale instances stay diagnosable. */
+export type RoomRuntimeStatus =
+  | {
+      kind: "running";
+      launchId: string;
+      record: RoomRuntimeRecord;
+      recordPath: string;
+      url: string;
+    }
+  | {
+      kind: "stale";
+      pid: number;
+      reason: "process" | "server";
+      record: RoomRuntimeRecord;
+      recordPath: string;
+    }
+  | { kind: "stopped"; recordPath: string }
   | { kind: "unreadable"; recordPath: string };
 
 interface RuntimeRecordFileResult {
@@ -302,6 +323,54 @@ export async function readLiveRoomRuntime(args: {
     record,
     url: record.serverUrl,
   };
+}
+
+/**
+ * Read-only runtime status. A record with no live process is `stale` (kept for
+ * diagnosis), no record is `stopped`, and a corrupt record is `unreadable`.
+ */
+export async function readRoomRuntimeStatus(args: {
+  dataDir: string;
+  probeHealth?: (serverUrl: string) => Promise<RuntimeHealthProbe>;
+  processOps?: VerifiedProcessOps;
+}): Promise<RoomRuntimeStatus> {
+  const source = await readRuntimeRecordSource(args.dataDir);
+  if (source.kind === "none") {
+    return { kind: "stopped", recordPath: source.path };
+  }
+  if (source.kind === "corrupt" || source.record === undefined) {
+    return { kind: "unreadable", recordPath: source.path };
+  }
+  const record = source.record;
+  const live = await readLiveRoomRuntime(args);
+  switch (live.kind) {
+    case "running":
+      return {
+        kind: "running",
+        launchId: live.launchId,
+        record,
+        recordPath: source.path,
+        url: live.url,
+      };
+    case "stale":
+      return {
+        kind: "stale",
+        pid: live.pid,
+        reason: live.reason,
+        record,
+        recordPath: source.path,
+      };
+    case "not-running":
+      return {
+        kind: "stale",
+        pid: record.pid,
+        reason: "process",
+        record,
+        recordPath: source.path,
+      };
+    case "unreadable":
+      return { kind: "unreadable", recordPath: source.path };
+  }
 }
 
 export async function probeRuntimeHealth(
@@ -791,7 +860,7 @@ export function formatStopResult(result: StopRoomRuntimeResult): {
   switch (result.kind) {
     case "not-running":
       return {
-        exitCode: 0,
+        exitCode: 1,
         message: `Cloudroom is not running for this data directory.\n  record: ${result.recordPath}\n`,
       };
     case "stopped":

@@ -31,15 +31,49 @@ as `http://127.0.0.1:41886/auth/browser?id=...&claim=...`. That URL sets the
 `cloudroom_caller` cookie and expires about 30 seconds after it is printed;
 restart the launcher for a fresh one.
 
-## Print or open the current URL
+## Commands
 
-While Cloudroom runs, ask the same channel for its current URL without
-restarting it:
+`start` (the default) is the only command that needs the full launch config.
+It resolves channel defaults, the loopback bind lock, ports, and the data
+folder, then starts the server and host daemon.
 
 ```bash
+npx cloudroom-npx@nightly status
+npx cloudroom-npx@nightly status --json
+npx cloudroom-npx@nightly version
 npx cloudroom-npx@nightly url
 npx cloudroom-npx@nightly open
+npx cloudroom-npx@nightly stop
+npx cloudroom-npx@nightly help
 ```
+
+`status` reads the runtime record and prints the state (`running`, `stale`,
+`stopped`, or `unreadable`), version, channel, app URL, data folder, server and
+host-daemon ports, auth mode, PID, launch id, and record path. It exits 0 only
+when the instance is running. The human output is stable enough to paste into a
+bug report; use `--json` for scripts:
+
+```json
+{
+  "state": "running",
+  "version": "0.1.1-nightly.42.1",
+  "channel": "nightly",
+  "url": "http://127.0.0.1:42886",
+  "dataDir": "/home/you/.cloudroom-npx-nightly",
+  "serverPort": 42886,
+  "daemonPort": 42887,
+  "authMode": "local",
+  "pid": 12345,
+  "launchId": "…",
+  "recordPath": "/home/you/.cloudroom-npx-nightly/room-runtime.json"
+}
+```
+
+`stale` means a record exists but its process or health check no longer
+matches. With no record, the state is `stopped`; the runtime fields are `null`
+and `version` falls back to the installed package. Unknown values are `null` in
+JSON and `-` in human output. `version` prints `<package version> (<channel>)`
+without reading the data folder or ports.
 
 `url` prints the URL; `open` also hands it to your browser. In local-trust mode
 that is the bare app URL. In required mode both print a fresh proof URL you can
@@ -47,6 +81,14 @@ paste into a browser. If Cloudroom is not running, they say so and exit
 non-zero. The ready block also includes the app URL, data folder, database,
 logs, lock, version, channel, auth mode, and launch id, and it prints again
 after a supervised restart.
+
+`stop` signals only the verified recorded process and exits non-zero when
+nothing is running or the recorded PID no longer matches the record.
+
+Only `start` validates the bind host, port collisions, and data-folder
+collisions. `status`, `version`, `url`, `open`, and `stop` read only the
+channel and data folder, so they still work when a port or bind-host setting
+is stale.
 
 ## Lifecycle smoke (nightly validation)
 

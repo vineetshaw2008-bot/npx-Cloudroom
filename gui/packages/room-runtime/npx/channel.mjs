@@ -68,7 +68,9 @@ export function parseLoopbackBindHost(value) {
 
 function readPackageVersion(directory) {
   try {
-    const parsed = JSON.parse(readFileSync(join(directory, "package.json"), "utf8"));
+    const parsed = JSON.parse(
+      readFileSync(join(directory, "package.json"), "utf8"),
+    );
     return typeof parsed.version === "string" ? parsed.version : undefined;
   } catch {
     return undefined;
@@ -103,7 +105,8 @@ function samePath(left, right) {
 }
 
 function formatDataCollision(config) {
-  const other = config.channel === STABLE_CHANNEL ? NIGHTLY_CHANNEL : STABLE_CHANNEL;
+  const other =
+    config.channel === STABLE_CHANNEL ? NIGHTLY_CHANNEL : STABLE_CHANNEL;
   return [
     `Refusing to start Cloudroom ${config.channel}: its data folder is the ${other} channel's default data folder.`,
     `  data: ${config.dataDir}`,
@@ -112,7 +115,8 @@ function formatDataCollision(config) {
 }
 
 function formatPortCollision(config, collisions) {
-  const other = config.channel === STABLE_CHANNEL ? NIGHTLY_CHANNEL : STABLE_CHANNEL;
+  const other =
+    config.channel === STABLE_CHANNEL ? NIGHTLY_CHANNEL : STABLE_CHANNEL;
   const details = collisions.map(
     (collision) =>
       `  ${collision.kind} port ${collision.port} is the ${other} default ${collision.otherKind} port`,
@@ -137,7 +141,12 @@ function formatLegacyFolderNotice(config, homeDir) {
 function parsePort(rawPort, fallback, name) {
   if (rawPort === undefined) return fallback;
   const port = Number(rawPort);
-  if (!Number.isInteger(port) || port < 1 || port > 65_535 || String(port) !== rawPort) {
+  if (
+    !Number.isInteger(port) ||
+    port < 1 ||
+    port > 65_535 ||
+    String(port) !== rawPort
+  ) {
     throw new Error(`${name} must be a valid TCP port`);
   }
   return port;
@@ -166,22 +175,71 @@ function readLauncherFlags(argv) {
   return flags;
 }
 
-export function resolveLauncherConfig(args) {
+/**
+ * Finds the command positionally, skipping flag values. `--version` and
+ * `--help` win wherever they appear, matching common CLI behavior.
+ */
+export function readLauncherCommand(argv) {
+  if (argv.includes("--version")) return "version";
+  if (argv.includes("--help") || argv.includes("-h")) return "help";
+  for (let index = 0; index < argv.length; index += 1) {
+    const argument = argv[index];
+    if (argument.startsWith("-")) {
+      const equalsIndex = argument.indexOf("=");
+      const name =
+        equalsIndex === -1 ? argument : argument.slice(0, equalsIndex);
+      if (equalsIndex === -1 && VALUE_FLAGS.has(name)) index += 1;
+      continue;
+    }
+    return argument;
+  }
+  return "start";
+}
+
+/**
+ * Everything a non-launch command needs: channel and data folder only. It
+ * deliberately skips bind-host, port, and cross-channel collision checks.
+ */
+export function resolveLauncherDataDir(args) {
   const env = args.env ?? {};
   const homeDir = args.homeDir ?? homedir();
   const flags = readLauncherFlags(args.argv ?? []);
   const channel = detectChannel(args.version);
   const defaults = CHANNEL_DEFAULTS[channel];
-  const otherDefaults =
-    CHANNEL_DEFAULTS[
-      channel === STABLE_CHANNEL ? NIGHTLY_CHANNEL : STABLE_CHANNEL
-    ];
-  const rawDataDir =
-    flags["data-dir"] ?? env.ROOM_DATA_DIR ?? env.BB_DATA_DIR;
+  const rawDataDir = flags["data-dir"] ?? env.ROOM_DATA_DIR ?? env.BB_DATA_DIR;
   const dataDir =
     rawDataDir === undefined
       ? resolve(homeDir, defaults.dataDirName)
       : expandHomeDirectory(rawDataDir, homeDir);
+  const config = {
+    channel,
+    dataDir,
+    notices: [],
+  };
+  if (
+    channel === NIGHTLY_CHANNEL &&
+    samePath(
+      dataDir,
+      resolve(homeDir, CHANNEL_DEFAULTS[STABLE_CHANNEL].dataDirName),
+    )
+  ) {
+    config.notices.push(formatLegacyFolderNotice(config, homeDir));
+  }
+  return config;
+}
+
+export function resolveLauncherConfig(args) {
+  const env = args.env ?? {};
+  const homeDir = args.homeDir ?? homedir();
+  const flags = readLauncherFlags(args.argv ?? []);
+  const base = resolveLauncherDataDir(args);
+  const channel = base.channel;
+  const defaults = CHANNEL_DEFAULTS[channel];
+  const otherDefaults =
+    CHANNEL_DEFAULTS[
+      channel === STABLE_CHANNEL ? NIGHTLY_CHANNEL : STABLE_CHANNEL
+    ];
+  const dataDir = base.dataDir;
   const serverPort = parsePort(
     flags["server-port"] ?? env.ROOM_SERVER_PORT ?? env.BB_SERVER_PORT,
     defaults.serverPort,
@@ -206,16 +264,20 @@ export function resolveLauncherConfig(args) {
     channel,
     daemonPort,
     dataDir,
-    notices: [],
+    notices: base.notices,
     serverPort,
   };
 
   const legacyNightlyFolder =
     channel === NIGHTLY_CHANNEL &&
-    samePath(dataDir, resolve(homeDir, CHANNEL_DEFAULTS[STABLE_CHANNEL].dataDirName));
-  if (legacyNightlyFolder) {
-    config.notices.push(formatLegacyFolderNotice(config, homeDir));
-  } else if (samePath(dataDir, resolve(homeDir, otherDefaults.dataDirName))) {
+    samePath(
+      dataDir,
+      resolve(homeDir, CHANNEL_DEFAULTS[STABLE_CHANNEL].dataDirName),
+    );
+  if (
+    !legacyNightlyFolder &&
+    samePath(dataDir, resolve(homeDir, otherDefaults.dataDirName))
+  ) {
     throw new Error(formatDataCollision(config));
   }
 
@@ -246,21 +308,34 @@ export function resolveLauncherConfig(args) {
 }
 
 // Applies resolved defaults without overwriting explicit BB_ or ROOM_ overrides.
+// Command-only configs carry just channel and data folder; ports and bind host
+// stay untouched so status/url/open/stop never validate them.
 export function applyLauncherConfig(env, config) {
-  if (env.ROOM_DATA_DIR === undefined && env.BB_DATA_DIR === undefined) {
+  if (
+    config.dataDir !== undefined &&
+    env.ROOM_DATA_DIR === undefined &&
+    env.BB_DATA_DIR === undefined
+  ) {
     env.BB_DATA_DIR = config.dataDir;
   }
-  if (env.ROOM_SERVER_PORT === undefined && env.BB_SERVER_PORT === undefined) {
+  if (
+    config.serverPort !== undefined &&
+    env.ROOM_SERVER_PORT === undefined &&
+    env.BB_SERVER_PORT === undefined
+  ) {
     env.BB_SERVER_PORT = String(config.serverPort);
   }
   if (
+    config.daemonPort !== undefined &&
     env.ROOM_HOST_DAEMON_PORT === undefined &&
     env.BB_HOST_DAEMON_PORT === undefined
   ) {
     env.BB_HOST_DAEMON_PORT = String(config.daemonPort);
   }
-  env.BB_SERVER_BIND_HOST = config.bindHost;
-  env.ROOM_SERVER_BIND_HOST = config.bindHost;
+  if (config.bindHost !== undefined) {
+    env.BB_SERVER_BIND_HOST = config.bindHost;
+    env.ROOM_SERVER_BIND_HOST = config.bindHost;
+  }
   // npx is a local-trust launcher: browsers use the app directly, with no proof
   // URL or caller cookie. An explicit mode, including the legacy name, wins.
   env.ROOM_CALLER_AUTH ??= env.BB_CALLER_AUTH ?? "local";

@@ -3,6 +3,7 @@ import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
 import { homedir } from "node:os";
+import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
   APP_SURFACE_ENV_NAME,
@@ -28,9 +29,12 @@ import {
   createServerEnv,
   createSharedEnv,
   parseLauncherArgs,
+  readPackageVersion,
+  resolveLauncherDataDir,
   resolveRuntime,
   serverListenerUrl,
   type AppContext,
+  type LauncherOptions,
   type WorktreeRuntimePolicy,
 } from "./context.js";
 import { runHostDaemon } from "./host.js";
@@ -53,9 +57,11 @@ import {
   formatStopResult,
   probeServerPort,
   readLiveRoomRuntime,
+  readRoomRuntimeStatus,
   stopRoomRuntime,
   type LiveRoomRuntimeResult,
   type RoomRuntimeRecord,
+  type RoomRuntimeStatus,
 } from "./ownership.js";
 import {
   daemonLogSize,
@@ -98,12 +104,13 @@ type Start = () => Promise<ManagedProcessRun>;
 const HELP = `Cloudroom launcher
 
 Usage:
-  room-runtime [--data-dir <path>] [--server-bind-host <host>] [--server-port <port>] [--host-daemon-port <port>]
+  room-runtime [start] [--data-dir <path>] [--server-bind-host <host>] [--server-port <port>] [--host-daemon-port <port>]
+  room-runtime status [--json] [--data-dir <path>]
+  room-runtime version
   room-runtime url [--data-dir <path>]
   room-runtime open [--data-dir <path>]
   room-runtime stop [--data-dir <path>]
-  room-runtime host-daemon [--server-url <url>] [--host-daemon-port <port>] [--host-id <id>] [--enroll-key <key>] [--auto-update]
-  room-runtime host-daemon join --server-url <url> [--host-daemon-port <port>] [--join-code <code> --host-id <id>] [--auto-update]
+  room-runtime help
 `;
 
 /** Starts the server and waits for /health to echo this launch's ID. */
@@ -413,6 +420,93 @@ function formatRuntimeUnavailable(
   }
 }
 
+export interface RuntimeStatusOutput {
+  authMode: CallerAuthMode | null;
+  channel: ReturnType<typeof channelFromVersion>;
+  daemonPort: number | null;
+  dataDir: string;
+  launchId: string | null;
+  pid: number | null;
+  recordPath: string;
+  serverPort: number | null;
+  state: RoomRuntimeStatus["kind"];
+  url: string | null;
+  version: string;
+}
+
+function recordedServerPort(
+  record: RoomRuntimeRecord | undefined,
+): number | null {
+  if (record?.serverPort !== undefined) return record.serverPort;
+  if (record === undefined) return null;
+  try {
+    const port = new URL(record.serverUrl).port;
+    return port === "" ? null : Number(port);
+  } catch {
+    return null;
+  }
+}
+
+/** The human and JSON status share this shape; JSON is the scripting contract. */
+export function buildRuntimeStatus(
+  result: RoomRuntimeStatus,
+  args: { dataDir: string; packageVersion: string },
+): RuntimeStatusOutput {
+  const record =
+    result.kind === "running" || result.kind === "stale"
+      ? result.record
+      : undefined;
+  return {
+    authMode: record === undefined ? null : (record.callerAuthMode ?? "local"),
+    channel:
+      record?.channel ??
+      channelFromVersion(record?.version ?? args.packageVersion),
+    daemonPort: record?.daemonPort ?? null,
+    dataDir: args.dataDir,
+    launchId: record?.launchId ?? null,
+    pid: record?.pid ?? null,
+    recordPath: result.recordPath,
+    serverPort: recordedServerPort(record),
+    state: result.kind,
+    url: record?.serverUrl ?? null,
+    version: record?.version ?? args.packageVersion,
+  };
+}
+
+export function formatRuntimeStatus(status: RuntimeStatusOutput): string {
+  const row = (label: string, value: string | number | null): string =>
+    `  ${`${label}:`.padEnd(10)} ${value === null ? "-" : String(value)}`;
+  return `${[
+    "Cloudroom runtime",
+    row("state", status.state),
+    row("version", status.version),
+    row("channel", status.channel),
+    row("url", status.url),
+    row("data", status.dataDir),
+    row("server", status.serverPort),
+    row("daemon", status.daemonPort),
+    row("auth", status.authMode),
+    row("pid", status.pid),
+    row("launchId", status.launchId),
+    row("record", status.recordPath),
+  ].join("\n")}\n`;
+}
+
+function launcherPackageVersion(): string {
+  return readPackageVersion(
+    resolve(dirname(fileURLToPath(import.meta.url)), ".."),
+  );
+}
+
+function formatLauncherVersion(version: string): string {
+  return `${version} (${channelFromVersion(version)})\n`;
+}
+
+/** Commands that read the runtime record need only the data folder. */
+function commandDataDir(flags: LauncherOptions): string {
+  return resolveLauncherDataDir(flags, process.env, homedir());
+}
+
 async function currentRuntimeUrl(args: {
   callerAuthMode: CallerAuthMode;
   record: RoomRuntimeRecord;
@@ -448,15 +542,84 @@ function defaultOpenExternal(url: string): Promise<void> {
   });
 }
 
+type RuntimeCommand = "open" | "status" | "stop" | "url";
+
+/** Record-only commands resolve the data folder, never ports or the bind host. */
+async function runRuntimeCommand(
+  command: RuntimeCommand,
+  flags: LauncherOptions,
+  options: RunAppOptions,
+): Promise<void> {
+  const dataDir = commandDataDir(flags);
+  if (command === "status") {
+    const status = buildRuntimeStatus(
+      await readRoomRuntimeStatus({ dataDir }),
+      { dataDir, packageVersion: launcherPackageVersion() },
+    );
+    process.stdout.write(
+      flags.json === true
+        ? `${JSON.stringify(status, null, 2)}\n`
+        : formatRuntimeStatus(status),
+    );
+    process.exitCode = status.state === "running" ? 0 : 1;
+    return;
+  }
+  if (command === "stop") {
+    const result = await stopRoomRuntime({ dataDir });
+    const { exitCode, message } = formatStopResult(result);
+    (exitCode === 0 ? process.stdout : process.stderr).write(message);
+    process.exitCode = exitCode;
+    return;
+  }
+  const live = await readLiveRoomRuntime({ dataDir });
+  if (live.kind !== "running") {
+    process.stderr.write(formatRuntimeUnavailable(live));
+    process.exitCode = 1;
+    return;
+  }
+  // Records written before the auth mode was stored defaulted to local trust.
+  const callerAuthMode = live.record.callerAuthMode ?? "local";
+  const url = await currentRuntimeUrl({
+    callerAuthMode,
+    record: live.record,
+  });
+  if (url === null) {
+    process.stderr.write(
+      "Cloudroom is running, but could not create a fresh browser sign-in URL. Try again.\n",
+    );
+    process.exitCode = 1;
+    return;
+  }
+  process.stdout.write(`${url}\n`);
+  if (command === "open") {
+    try {
+      await (options.openExternal ?? defaultOpenExternal)(url);
+    } catch (error) {
+      process.stderr.write(
+        `Could not open the browser: ${error instanceof Error ? error.message : String(error)}\n`,
+      );
+      process.exitCode = 1;
+    }
+  }
+}
+
 /** `room-runtime`: the desktop app and `pnpm start` run this. `room-runtime host-daemon` runs a joined machine. */
 export async function runApp(
   cliArgs: string[] = process.argv.slice(2),
   options: RunAppOptions = {},
 ): Promise<void> {
   const { options: flags, positionals } = parseLauncherArgs(cliArgs);
+  if (flags.version) {
+    process.stdout.write(formatLauncherVersion(launcherPackageVersion()));
+    return;
+  }
   const [command = "start", ...rest] = positionals;
   if (flags.help || command === "help") {
     process.stdout.write(HELP);
+    return;
+  }
+  if (command === "version") {
+    process.stdout.write(formatLauncherVersion(launcherPackageVersion()));
     return;
   }
   if (command === "host-daemon") {
@@ -470,6 +633,7 @@ export async function runApp(
   }
   if (
     command !== "start" &&
+    command !== "status" &&
     command !== "stop" &&
     command !== "url" &&
     command !== "open"
@@ -487,6 +651,15 @@ export async function runApp(
     process.exitCode = 1;
     return;
   }
+  if (
+    command === "status" ||
+    command === "stop" ||
+    command === "url" ||
+    command === "open"
+  ) {
+    await runRuntimeCommand(command, flags, options);
+    return;
+  }
 
   const runtime = await resolveRuntime({
     entrypointUrl: import.meta.url,
@@ -497,46 +670,6 @@ export async function runApp(
     worktreePolicy: options.worktreePolicy ?? null,
   });
   const { context } = runtime;
-  if (command === "url" || command === "open") {
-    const live = await readLiveRoomRuntime({ dataDir: context.dataDir });
-    if (live.kind !== "running") {
-      process.stderr.write(formatRuntimeUnavailable(live));
-      process.exitCode = 1;
-      return;
-    }
-    // Records written before the auth mode was stored defaulted to local trust.
-    const callerAuthMode = live.record.callerAuthMode ?? "local";
-    const url = await currentRuntimeUrl({
-      callerAuthMode,
-      record: live.record,
-    });
-    if (url === null) {
-      process.stderr.write(
-        "Cloudroom is running, but could not create a fresh browser sign-in URL. Try again.\n",
-      );
-      process.exitCode = 1;
-      return;
-    }
-    process.stdout.write(`${url}\n`);
-    if (command === "open") {
-      try {
-        await (options.openExternal ?? defaultOpenExternal)(url);
-      } catch (error) {
-        process.stderr.write(
-          `Could not open the browser: ${error instanceof Error ? error.message : String(error)}\n`,
-        );
-        process.exitCode = 1;
-      }
-    }
-    return;
-  }
-  if (command === "stop") {
-    const result = await stopRoomRuntime({ dataDir: context.dataDir });
-    const { exitCode, message } = formatStopResult(result);
-    (exitCode === 0 ? process.stdout : process.stderr).write(message);
-    process.exitCode = exitCode;
-    return;
-  }
   const bindHost = runtime.serverEnv.ROOM_SERVER_BIND_HOST;
   if (bindHost !== undefined) parseServerBindHost(bindHost);
   if (options.dryRun) {
@@ -554,9 +687,11 @@ export async function runApp(
   const runtimeRecord: RoomRuntimeRecord = {
     callerAuthMode,
     channel: channelFromVersion(context.appVersion),
+    daemonPort: context.daemonPort,
     entryPath: process.argv[1] ?? fileURLToPath(import.meta.url),
     launchId: randomUUID(),
     pid: process.pid,
+    serverPort: context.serverPort,
     serverUrl: context.serverUrl,
     startedAt,
     surface:
