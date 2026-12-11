@@ -1,9 +1,12 @@
 import {
   clearQueuedThreadMessageWaitingOn,
   createQueuedThreadMessageInTransaction,
+  deleteQueuedThreadMessage,
   getThread,
   hasQueuedRetryOfTurnRequest,
+  listQueuedThreadMessages,
   listStoredClientTurnRequestRowsByKeys,
+  listStoredTurnInputAcceptedRowsByClientRequestIds,
   listStoredTurnRejectedRowsByClientRequestIds,
   requeueClaimedQueuedThreadMessage,
   type ClaimedQueuedThreadMessageRow,
@@ -33,9 +36,34 @@ import {
   parseStoredTurnRequestEvent,
   type TurnRequestRetryMarker,
 } from "./thread-events.js";
-import { toThreadQueuedMessage } from "./thread-queued-messages.js";
+import {
+  parseStoredQueuedThreadMessageWaitingOn,
+  toThreadQueuedMessage,
+} from "./thread-queued-messages.js";
 
 type QueueWaitDeps = { db: DbQueryConnection; hub: DbNotifier };
+
+/**
+ * A pending thread whose first queued row is a live scheduled one (`--send-at`,
+ * Send later) starts with it: a later message waits behind it (#4040). A draft,
+ * plugin-held or failed first row holds nothing, and neither does a message the
+ * user sent from the app. `queue` is the thread's rows in queue order.
+ */
+export function waitsForScheduledStart(
+  thread: Pick<Thread, "status">,
+  rowId: string | null,
+  fromComposer: boolean,
+  queue: readonly QueuedThreadMessageRow[],
+): boolean {
+  if (thread.status !== "pending" || fromComposer) return false;
+  const first = queue[0];
+  return (
+    first !== undefined &&
+    first.id !== rowId &&
+    first.failureReason === null &&
+    parseStoredQueuedThreadMessageWaitingOn(first)?.kind === "time"
+  );
+}
 
 export const QUEUED_MESSAGE_CLAIM_LOST_CODE = "queued_message_claim_lost";
 export const QUEUED_MESSAGE_AUTO_SEND_PAUSED_CODE =
@@ -213,6 +241,8 @@ export function holdUnconfirmedQueuedMessage(
   deps: { db: DbConnection; hub: DbNotifier },
   args: {
     claimed: ClaimedQueuedThreadMessageRow;
+    /** What the turn ran with, which a row queued before a switch to another agent doesn't hold (#4018). */
+    execution: ResolvedThreadExecutionOptions;
     requestId: ClientTurnRequestId;
     retryOf: TurnRequestRetryMarker | undefined;
   },
@@ -230,6 +260,14 @@ export function holdUnconfirmedQueuedMessage(
       clientRequestIds: [args.requestId],
       afterSequence: 0,
     }).length === 0 ||
+    listStoredTurnInputAcceptedRowsByClientRequestIds(deps.db, {
+      threadId,
+      clientRequestIds:
+        original === args.requestId
+          ? [args.requestId]
+          : [args.requestId, original],
+      afterSequence: 0,
+    }).length > 0 ||
     hasQueuedRetryOfTurnRequest(deps.db, {
       threadId,
       retryOfTurnRequestId: original,
@@ -247,10 +285,10 @@ export function holdUnconfirmedQueuedMessage(
           visibility: "agent-only" as const,
         })),
         senderThreadId: claimed.senderThreadId,
-        model: claimed.model,
-        reasoningLevel: claimed.reasoningLevel,
+        model: args.execution.model,
+        reasoningLevel: args.execution.reasoningLevel,
         permissionMode: claimed.permissionMode,
-        serviceTier: claimed.serviceTier,
+        serviceTier: args.execution.serviceTier,
         waitingOn: null,
         sendAt: null,
         payload: {
@@ -268,6 +306,71 @@ export function holdUnconfirmedQueuedMessage(
   );
   emitPluginMessageQueued(toThreadQueuedMessage(row));
   deps.hub.notifyThread(threadId, ["queue-changed"]);
+}
+
+function promptBlockKey(block: PromptInput): string {
+  switch (block.type) {
+    case "text":
+      return JSON.stringify([block.type, block.text, block.mentions]);
+    case "image":
+      return JSON.stringify([block.type, block.url]);
+    case "localImage":
+    case "localFile":
+      return JSON.stringify([block.type, block.path]);
+  }
+}
+
+/**
+ * Deletes an unedited held-unconfirmed retry row (#2279) once
+ * `turn/input/accepted` confirms that its request (or retry attempt) arrived.
+ */
+export function clearAcceptedUnconfirmedQueuedRetry(
+  deps: { db: DbConnection; hub: DbNotifier },
+  args: { threadId: string; clientRequestId: ClientTurnRequestId },
+): number {
+  const candidates = listQueuedThreadMessages(deps.db, args.threadId).filter(
+    (row) =>
+      row.payloadKind === "retry" &&
+      row.failureReason === UNCONFIRMED_SEND_REASON &&
+      row.claimedAt === null &&
+      row.retryOfTurnRequestId !== null,
+  );
+  if (candidates.length === 0) return 0;
+
+  const [requestRow] = listStoredClientTurnRequestRowsByKeys(deps.db, {
+    keys: [{ threadId: args.threadId, requestId: args.clientRequestId }],
+  });
+  const parsedRequest = requestRow
+    ? parseStoredTurnRequestEvent(requestRow)
+    : null;
+  const acceptedOriginals = new Set<string>([args.clientRequestId]);
+  if (parsedRequest?.retryOfRequestId) {
+    acceptedOriginals.add(parsedRequest.retryOfRequestId);
+  }
+  const requestContentKey = parsedRequest
+    ? parsedRequest.input.map(promptBlockKey).join("\n")
+    : null;
+
+  let removed = 0;
+  for (const row of candidates) {
+    if (
+      row.retryOfTurnRequestId === null ||
+      !acceptedOriginals.has(row.retryOfTurnRequestId)
+    ) {
+      continue;
+    }
+    // Preserve user-edited retries: only auto-drop if content still matches the accepted request.
+    if (requestContentKey !== null) {
+      const rowKey = toThreadQueuedMessage(row).content
+        .map(promptBlockKey)
+        .join("\n");
+      if (rowKey !== requestContentKey) continue;
+    }
+    if (deleteQueuedThreadMessage(deps.db, deps.hub, row.id)) {
+      removed += 1;
+    }
+  }
+  return removed;
 }
 
 /**

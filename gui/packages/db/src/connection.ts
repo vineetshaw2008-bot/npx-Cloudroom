@@ -57,6 +57,7 @@ const DEFAULT_SLOW_DB_QUERY_LOG_THRESHOLD_MS = 100;
 export const SQLITE_CACHE_SIZE_KIB = 262_144;
 export const SQLITE_MMAP_SIZE_BYTES = 1_073_741_824;
 export const SQLITE_BUSY_TIMEOUT_MS = 5_000;
+export const SQLITE_WAL_AUTOCHECKPOINT_PAGES = 4_000;
 const MAX_LOGGED_SQL_LENGTH = 1_000;
 const SQL_TRUNCATION_SUFFIX = "...";
 const SQL_STRING_LITERAL_PATTERN = /'(?:''|[^'])*'/gu;
@@ -476,6 +477,101 @@ export function migrateLegacyDatabaseFile({
   }
 }
 
+interface TransactionCommitQueue {
+  callbacks: (() => void)[];
+  depth: number;
+}
+
+const transactionCommitQueues = new WeakMap<object, TransactionCommitQueue>();
+
+function resolveSqliteClient(
+  db: DbQueryConnection,
+): { inTransaction?: boolean } | null {
+  const candidate = db as unknown as {
+    $client?: { inTransaction?: boolean };
+    session?: { client?: { inTransaction?: boolean } };
+  };
+  return candidate.$client ?? candidate.session?.client ?? null;
+}
+
+/**
+ * Runs `callback` immediately when outside a SQLite transaction, or defers it until
+ * the outermost `db.transaction(...)` commits. Callbacks queued inside a rolled-back
+ * transaction (or failed nested savepoint) are discarded automatically.
+ */
+export function runAfterTransactionCommit(
+  db: DbQueryConnection,
+  callback: () => void,
+): void {
+  const client = resolveSqliteClient(db);
+  if (!client) {
+    callback();
+    return;
+  }
+  const queue = transactionCommitQueues.get(client);
+  if (queue && queue.depth > 0) {
+    queue.callbacks.push(callback);
+    return;
+  }
+  if (client.inTransaction) {
+    // Raw BEGIN/ROLLBACK outside db.transaction: cannot observe commit reliably; skip side effects.
+    return;
+  }
+  callback();
+}
+
+function wrapTransactionForPostCommit<T extends { transaction: (...args: never[]) => unknown }>(
+  target: T,
+  client: object,
+): void {
+  const original = target.transaction.bind(target) as (
+    fn: (tx: unknown) => unknown,
+    config?: unknown,
+  ) => unknown;
+  (target as { transaction: unknown }).transaction = (
+    fn: (tx: unknown) => unknown,
+    config?: unknown,
+  ) => {
+    let queue = transactionCommitQueues.get(client);
+    if (!queue) {
+      queue = { callbacks: [], depth: 0 };
+      transactionCommitQueues.set(client, queue);
+    }
+    const startIndex = queue.callbacks.length;
+    queue.depth += 1;
+    let committed = false;
+    try {
+      const result = original((tx) => {
+        if (tx && typeof (tx as { transaction?: unknown }).transaction === "function") {
+          wrapTransactionForPostCommit(
+            tx as { transaction: (...args: never[]) => unknown },
+            client,
+          );
+        }
+        return fn(tx);
+      }, config);
+      committed = true;
+      return result;
+    } catch (error) {
+      queue.callbacks.length = startIndex;
+      throw error;
+    } finally {
+      queue.depth -= 1;
+      if (queue.depth === 0) {
+        const pending = committed ? queue.callbacks.splice(0) : [];
+        queue.callbacks.length = 0;
+        for (const callback of pending) {
+          try {
+            callback();
+          } catch {
+            // Post-commit observers are best-effort and must not turn a committed tx into an error.
+          }
+        }
+      }
+    }
+  };
+}
+
 export function createConnection(
   source: string | Buffer = "cloudroom.db",
   options: CreateConnectionOptions = {},
@@ -489,11 +585,22 @@ export function createConnection(
   sqlite.pragma("synchronous = NORMAL");
   sqlite.pragma(`cache_size = -${SQLITE_CACHE_SIZE_KIB}`);
   sqlite.pragma(`mmap_size = ${SQLITE_MMAP_SIZE_BYTES}`);
+  sqlite.pragma(`wal_autocheckpoint = ${SQLITE_WAL_AUTOCHECKPOINT_PAGES}`);
   sqlite.pragma(`busy_timeout = ${SQLITE_BUSY_TIMEOUT_MS}`);
+  try {
+    sqlite.pragma("optimize = 0x10002");
+  } catch {
+    sqlite.pragma("optimize");
+  }
   registerHostPathSqlFunctions(sqlite);
   instrumentSqliteClient(sqlite, options);
 
   const db = drizzle({ client: sqlite, schema });
+  wrapTransactionForPostCommit(db, sqlite);
 
   return db;
+}
+
+export function optimizeDatabase(db: DbConnection): void {
+  db.$client.pragma("optimize");
 }

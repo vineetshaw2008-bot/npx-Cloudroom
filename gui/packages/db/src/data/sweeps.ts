@@ -13,7 +13,7 @@ import {
   RETAINED_EVENT_OUTPUT_TARGETS,
   type RetainedEventOutputTarget,
 } from "../retained-event-output.js";
-import { environments, events, maintenanceScanCursors, threads } from "../schema.js";
+import { cloudroomCommands, cloudroomThreads, environments, events, maintenanceScanCursors, threads } from "../schema.js";
 import { bumpThreadEventRewriteGeneration } from "./event-rewrite-generation.js";
 import {
   insertPreparedRetainedEventOutput,
@@ -25,6 +25,12 @@ import {
 export const DESTROYED_ENVIRONMENT_TTL_MS = 7 * 24 * 60 * 60_000;
 
 export const CLOSED_SESSION_ROW_RETENTION_MS = 7 * 24 * 60 * 60_000;
+
+export const ARCHIVED_CLOUDROOM_COMMAND_RETENTION_MS = 7 * 24 * 60 * 60_000;
+export const DEFAULT_ARCHIVED_CLOUDROOM_COMMAND_PRUNE_BATCH_SIZE = 500;
+export const ARCHIVED_CLOUD_EVENT_EVICT_DELAY_MS = 24 * 60 * 60_000;
+export const DEFAULT_ARCHIVED_CLOUD_EVENT_EVICT_ROW_BATCH_SIZE = 250;
+export const DEFAULT_ARCHIVED_CLOUD_EVENT_EVICT_THREAD_LIMIT = 4;
 
 const COMPLETED_EVENT_OUTPUT_MIGRATION_CURSOR_VERSION = 1;
 const COMPLETED_EVENT_OUTPUT_MIGRATION_COMPLETED_AT = -1;
@@ -41,10 +47,19 @@ const COMPLETED_EVENT_OUTPUT_MIGRATION_CURSOR_POLICY =
   "legacy_completed_event_output_sidecar";
 const COMPLETED_EVENT_OUTPUT_MIGRATION_WINDOW_POLICY =
   "legacy_completed_event_output_sidecar_window";
+const COMPLETED_EVENT_OBJECT_OUTPUT_MIGRATION_CURSOR_POLICY =
+  "legacy_completed_event_object_output_sidecar";
+const COMPLETED_EVENT_OBJECT_OUTPUT_MIGRATION_WINDOW_POLICY =
+  "legacy_completed_event_object_output_sidecar_window";
 const LEGACY_IMAGE_GENERATION_MIGRATION_CURSOR_POLICY =
   "legacy_image_generation_output_sidecar";
 const LEGACY_IMAGE_GENERATION_MIGRATION_WINDOW_POLICY =
   "legacy_image_generation_output_sidecar_window";
+
+const TOOL_CALL_RESULT_TARGET: RetainedEventOutputTarget = {
+  itemKind: "toolCall",
+  outputPath: "result",
+};
 
 const LEGACY_IMAGE_GENERATION_TARGET: RetainedEventOutputTarget = (() => {
   const target = RETAINED_EVENT_OUTPUT_TARGETS.find(
@@ -307,7 +322,7 @@ function findCompletedEventOutputCandidate(
           AND CASE
           WHEN octet_length(data) > ? THEN 0
           WHEN json_valid(data) THEN
-            json_type(data, ?) = 'text'
+            json_type(data, ?) IN ('text', 'object', 'array')
             AND json_type(data, ?) IS NULL
             AND json_extract(data, ?) = ?
             AND octet_length(json_extract(data, ?)) > ?
@@ -537,6 +552,20 @@ export function migrateNextLegacyImageGenerationOutput(
   );
 }
 
+export function migrateNextCompletedEventObjectOutput(
+  db: DbConnection,
+  args: MigrateNextLegacyImageGenerationOutputArgs,
+): MigrateNextCompletedEventItemOutputResult {
+  return migrateNextCompletedEventOutput(
+    db,
+    {
+      ...TOOL_CALL_RESULT_TARGET,
+      ...args,
+    },
+    COMPLETED_EVENT_OBJECT_OUTPUT_MIGRATION_STRATEGY,
+  );
+}
+
 const COMPLETED_EVENT_ITEM_OUTPUT_MIGRATION_STRATEGY: CompletedEventOutputMigrationStrategy =
   {
     cursorPolicy: COMPLETED_EVENT_OUTPUT_MIGRATION_CURSOR_POLICY,
@@ -553,6 +582,13 @@ const COMPLETED_EVENT_ITEM_OUTPUT_MIGRATION_STRATEGY: CompletedEventOutputMigrat
         type: "item/completed",
       }),
     windowPolicy: COMPLETED_EVENT_OUTPUT_MIGRATION_WINDOW_POLICY,
+  };
+
+const COMPLETED_EVENT_OBJECT_OUTPUT_MIGRATION_STRATEGY: CompletedEventOutputMigrationStrategy =
+  {
+    ...COMPLETED_EVENT_ITEM_OUTPUT_MIGRATION_STRATEGY,
+    cursorPolicy: COMPLETED_EVENT_OBJECT_OUTPUT_MIGRATION_CURSOR_POLICY,
+    windowPolicy: COMPLETED_EVENT_OBJECT_OUTPUT_MIGRATION_WINDOW_POLICY,
   };
 
 const LEGACY_IMAGE_GENERATION_OUTPUT_MIGRATION_STRATEGY: CompletedEventOutputMigrationStrategy =
@@ -719,7 +755,11 @@ function migrateNextCompletedEventOutput(
   return {
     action: "migrated",
     eventId: candidate.id,
-    migratedBytes: Buffer.byteLength(retainedOutput.value),
+    migratedBytes: Buffer.byteLength(
+      typeof retainedOutput.value === "string"
+        ? retainedOutput.value
+        : JSON.stringify(retainedOutput.value),
+    ),
     migratedRows: 1,
     retained,
     scanRows,
@@ -807,4 +847,122 @@ export function pruneDestroyedEnvironments(
   }
 
   return { deleted, detachedEvents };
+}
+
+export interface PruneArchivedCloudroomCommandsArgs {
+  archivedBefore: number;
+  limit: number;
+}
+
+export function pruneArchivedCloudroomCommands(
+  db: DbConnection,
+  args: PruneArchivedCloudroomCommandsArgs,
+): { deleted: number } {
+  if (args.limit <= 0) {
+    return { deleted: 0 };
+  }
+  const result = db.run(sql`
+    DELETE FROM ${cloudroomCommands}
+    WHERE ${cloudroomCommands.id} IN (
+      SELECT c.id
+      FROM ${cloudroomCommands} AS c
+      INNER JOIN ${threads} AS t ON t.id = c.thread_id
+      WHERE t.archived_at IS NOT NULL
+        AND t.archived_at < ${args.archivedBefore}
+        AND c.state IN ('completed', 'cancelled', 'failed', 'interrupted', 'unknown', 'unknown_after_restart')
+        AND c.id != ('first_' || c.thread_id)
+        AND c.command != 'teleport'
+      LIMIT ${args.limit}
+    )
+  `);
+  return { deleted: result.changes };
+}
+
+export interface EvictArchivedCloudThreadEventsArgs {
+  archivedBefore: number;
+  now?: number;
+  rowBatchSize: number;
+  threadLimit: number;
+}
+
+export interface EvictArchivedCloudThreadEventsResult {
+  deletedEvents: number;
+  evictedThreads: string[];
+}
+
+/**
+ * Deletes cached local `events` rows for archived R2-backed Cloud threads (ADR 20261208-123313).
+ * Evicts each thread atomically in one transaction together with `cloudroom_threads.cursor = 0`
+ * so reopening never hits a partially-evicted gap, and skips threads holding unexpired 7-day
+ * retained tool outputs.
+ */
+export function evictArchivedCloudThreadEvents(
+  db: DbConnection,
+  args: EvictArchivedCloudThreadEventsArgs,
+): EvictArchivedCloudThreadEventsResult {
+  if (args.rowBatchSize <= 0 || args.threadLimit <= 0) {
+    return { deletedEvents: 0, evictedThreads: [] };
+  }
+  const now = args.now ?? Date.now();
+  const candidates = db.all<{ threadId: string }>(sql`
+    SELECT ct.thread_id AS threadId
+    FROM ${cloudroomThreads} AS ct
+    INNER JOIN ${threads} AS t ON t.id = ct.thread_id
+    WHERE t.execution_target = 'cloud'
+      AND t.archived_at IS NOT NULL
+      AND t.archived_at < ${args.archivedBefore}
+      AND t.deleted_at IS NULL
+      AND ct.session_id IS NOT NULL
+      AND ct.core_url = ('sandbox:' || ct.thread_id)
+      AND (t.origin_kind IS NULL OR t.origin_kind NOT IN ('fork', 'import'))
+      AND ct.start_request_id NOT LIKE 'teleport_%'
+      AND NOT EXISTS (
+        SELECT 1 FROM ${cloudroomCommands} AS cc
+        WHERE cc.thread_id = ct.thread_id
+          AND cc.command = 'teleport'
+      )
+      AND NOT EXISTS (
+        SELECT 1 FROM ${events} AS e3
+        WHERE e3.thread_id = ct.thread_id
+          AND e3.environment_id IS NOT NULL
+      )
+      AND EXISTS (
+        SELECT 1 FROM ${events} AS e WHERE e.thread_id = ct.thread_id
+      )
+      AND NOT EXISTS (
+        SELECT 1
+        FROM ${events} AS e2
+        INNER JOIN retained_event_outputs AS r ON r.event_id = e2.id
+        WHERE e2.thread_id = ct.thread_id
+          AND r.expires_at > ${now}
+      )
+    LIMIT ${args.threadLimit}
+  `);
+
+  let deletedEvents = 0;
+  const evictedThreads: string[] = [];
+  for (const { threadId } of candidates) {
+    const deleted = db.transaction(
+      (tx) => {
+        const changes = tx.run(sql`
+          DELETE FROM ${events}
+          WHERE thread_id = ${threadId}
+        `).changes;
+        if (changes > 0) {
+          tx.update(cloudroomThreads)
+            .set({ cursor: 0 })
+            .where(eq(cloudroomThreads.threadId, threadId))
+            .run();
+        }
+        return changes;
+      },
+      { behavior: "immediate" },
+    );
+    if (deleted > 0) {
+      deletedEvents += deleted;
+      bumpThreadEventRewriteGeneration(threadId);
+      evictedThreads.push(threadId);
+    }
+  }
+  return { deletedEvents, evictedThreads };
 }
