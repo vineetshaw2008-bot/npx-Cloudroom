@@ -145,8 +145,8 @@ function Setup({ signedOut, fresh, close: closeSetup }: { signedOut: boolean; fr
   const os = account.data?.computerOs;
   const saveShownChoices = async () => {
     const saves = Boolean(account.data?.account) || progress.ownCore;
-    // Windows (#958): setup never turns access on, nor when the computer's system is unknown.
-    const canSaveMac = saves && os !== undefined && os !== "windows" && account.data?.macAccessSupported !== false;
+    // Wait until the server reports the computer's OS before saving computer access.
+    const canSaveMac = saves && os !== undefined && account.data?.macAccessSupported !== false;
     await Promise.all([
       shownChoices.current.mac && canSaveMac && account.data?.macAccess !== choices.macAccess && saveMacAccess.mutateAsync(choices.macAccess),
       shownChoices.current.logins && saves && account.data?.copyLogins !== choices.copyLogins && saveCopyLogins.mutateAsync(choices.copyLogins),
@@ -584,10 +584,9 @@ function AgentStep({ progress, onDone, stamped, left, choices, setChoices, onCho
   const saveMacAccess = useSetMacAccess(undefined, { showErrorToast: false });
   const saveCopyLogins = useSetCopyLogins();
   const [askedAccess] = useState(() => ({ mac: account.data?.macAccessSupported !== false && account.data?.macAccess == null, logins: account.data?.copyLogins == null }));
-  // Windows (#958): setup never asks or saves computer access, so Connect can't save the ticked default. The sidebar
-  // chip asks once instead (MacAccessChip). Until the server says its system, nothing is saved either.
+  // Wait until the server reports the computer's OS before showing or saving computer access.
   const os = account.data?.computerOs;
-  const ask = { ...askedAccess, mac: askedAccess.mac && os !== undefined && os !== "windows" };
+  const ask = { ...askedAccess, mac: askedAccess.mac && os !== undefined };
   const { macAccess, copyLogins } = choices;
   const showingChoices = Boolean(agents.claude || agents.codex || agents.other);
   useEffect(() => {
@@ -615,8 +614,18 @@ function AgentStep({ progress, onDone, stamped, left, choices, setChoices, onCho
     onError: (error) => appToast.error(error.message),
     onSettled: () => client.invalidateQueries({ queryKey: ["cloudroom-codex-auth"] }),
   });
+  const cancelCodex = useMutation({
+    mutationFn: (loginId: string) => sdk.cloudroom.cancelCodexLogin(loginId),
+    meta: { showErrorToast: false },
+    onSuccess: (result) => client.setQueryData(["cloudroom-codex-auth", account.data?.account?.id], result),
+    onSettled: () => client.invalidateQueries({ queryKey: ["cloudroom-codex-auth"] }),
+  });
   const finish = useMutation({
-    mutationFn: saveChoices,
+    mutationFn: async () => {
+      // If the user picked another agent while Codex was still installing, cancel the pending sign-in so it never opens a stray tab later.
+      if (codex.data?.installing_since != null) void sdk.cloudroom.cancelCodexLogin(codex.data.login_id ?? "mac").catch(() => {});
+      return saveChoices();
+    },
     onSuccess: () => {
       onDone(agents.other ? agentDetail(agents.other) : agents.claude && agents.codex ? "both" : agents.claude ? "claude" : "codex");
     },
@@ -652,10 +661,23 @@ function AgentStep({ progress, onDone, stamped, left, choices, setChoices, onCho
           {action(agents.codex, codexBrowser && codexInstalling === null ? (
             <Note>
               Finish in your browser.{" "}
-              {codexBrowser.verification_url && <button type="button" className={LINK} onClick={() => openUrlInExternalBrowser(codexBrowser.verification_url!)}>Reopen</button>}
+              {codexBrowser.verification_url && (
+                <>
+                  <button type="button" className={LINK} onClick={() => openUrlInExternalBrowser(codexBrowser.verification_url!)}>Reopen</button>
+                  {" · "}
+                  <CopyLink key={codexBrowser.verification_url} url={codexBrowser.verification_url} />
+                  {" · "}
+                </>
+              )}
+              <button type="button" className={LINK} disabled={cancelCodex.isPending} onClick={() => cancelCodex.mutate(codexBrowser.login_id ?? "mac")}>Cancel</button>
             </Note>
+          ) : codexInstalling !== null ? (
+            <div className="flex items-center gap-3">
+              <Outline className={cn(CONNECT, "tabular-nums")} disabled>{`Installing ${codexInstalling}%`}</Outline>
+              <button type="button" className={cn(LINK, "text-[13px]")} disabled={cancelCodex.isPending} onClick={() => cancelCodex.mutate(codexBrowser?.login_id ?? "mac")}>Cancel</button>
+            </div>
           ) : (
-            <Outline className={cn(CONNECT, "tabular-nums")} disabled={connectCodex.isPending || codexInstalling !== null} onClick={() => { started("codex"); connectCodex.mutate(); }}>{codexInstalling !== null ? `Installing ${codexInstalling}%` : connectCodex.isPending ? "Connecting…" : "Connect"}</Outline>
+            <Outline className={cn(CONNECT, "tabular-nums")} disabled={connectCodex.isPending} onClick={() => { started("codex"); connectCodex.mutate(); }}>{connectCodex.isPending ? "Connecting…" : "Connect"}</Outline>
           ))}
         </Card>
       </div>

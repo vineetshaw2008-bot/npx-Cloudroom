@@ -537,6 +537,8 @@ pub enum Error {
     NeverStarted(String),
     /// A refused effort, with the levels the model takes (`invalid_reasoning_effort`).
     Effort(String),
+    /// A refused model, with the models the catalog offers (`invalid_model`).
+    Model(String),
     /// Carries the underlying cause so API clients can see why storage failed.
     Storage(String),
 }
@@ -548,6 +550,7 @@ impl Error {
             Self::Conflict(message) => (*message).into(),
             Self::Refused(message) | Self::NeverStarted(message) => message.clone(),
             Self::Effort(message) => format!("invalid reasoning effort: {message}"),
+            Self::Model(message) => format!("invalid model: {message}"),
             // A locked journal or a write that found no space: the only way in is `vm run` (#211).
             Self::Storage(detail)
                 if detail == JOURNAL_UNWRITABLE || detail.contains("os error 28") =>
@@ -636,6 +639,50 @@ pub struct Manager {
     report_retry: Mutex<(u64, u64)>,
 }
 
+/// Fails the queued messages from other threads that waited over `max` ms (`prompt::stale_tell`), which a restart
+/// would otherwise run as one turn each, hours late (#3832). Each says why; only the newest sent reports to the parent
+/// (`quiet` on the rest), so the parent hears once per restart. A stopped queue keeps them: nothing runs it now.
+fn expire_tells(local: &mut Local, session: &Session, max: u64) -> io::Result<()> {
+    let now = now_ms();
+    let mut stale: Vec<_> = (session.queue.iter())
+        .filter(|_| !session.queue_paused)
+        .filter(|id| {
+            session
+                .receipts
+                .get(*id)
+                .is_some_and(|r| r.command == "prompt")
+                && !session.prompts.get(*id).is_some_and(|p| p.cancelled)
+                && prompt::latest(&session.prompts, &session.receipts, id)
+                    .is_some_and(|input| prompt::stale_tell(input, now, max))
+        })
+        .collect();
+    let mut ended = (session.receipts.values())
+        .filter_map(|r| r.input["ended"].as_u64())
+        .max();
+    // The quiet ones first, the newest sent last: a restart after a partial write finds it still queued, picks it again.
+    // Once each: a reorder may list an ID twice, and one write takes every copy off the queue.
+    stale.sort_by_key(|id| (session.receipts[*id].input["sent"].as_u64(), *id));
+    stale.dedup();
+    for (n, id) in stale.iter().enumerate() {
+        let mut receipt = session.receipts[*id].clone();
+        receipt.state = "failed".into();
+        receipt.error = Some(prompt::STALE_TELL.into());
+        let at = now.max(ended.map_or(0, |at| at + 1));
+        receipt.input["ended"] = json!(at);
+        ended = Some(at);
+        if n + 1 < stale.len() {
+            receipt.input["quiet"] = json!(true);
+        }
+        local.append(
+            &session.session_id,
+            "receipt",
+            serde_json::to_value(receipt)?,
+            None,
+        )?;
+    }
+    Ok(())
+}
+
 /// Why a turn the last Core run left open ended: its exit status from the supervisor, else nothing guessed.
 fn restart_reason(status: Option<u32>) -> String {
     let how = match status {
@@ -656,6 +703,7 @@ impl Manager {
             .and_then(|s| s.parse::<u32>().ok());
         let restarted = restart_reason(previous_exit);
         let mut recovered = Vec::new();
+        let stale_after = prompt::stale_after();
         // Resume conversations, not uncertain actions. An interrupted resume attempt
         // is left failed instead of creating a service-restart recovery loop.
         for session in local.sessions.values().cloned().collect::<Vec<_>>() {
@@ -668,6 +716,7 @@ impl Manager {
                 )?;
             }
             if session.waiting_start().is_some() {
+                expire_tells(&mut local, &session, stale_after)?;
                 continue;
             }
             // A wake that a crash cut off runs once more while messages wait for it, so a queued tell isn't lost
@@ -776,6 +825,12 @@ impl Manager {
                     state["recovery"] = json!(true);
                 }
                 local.append(&session.session_id, "state", state, None)?;
+            }
+            // Only a session `restore_all` resumes now: one left for a manual resume (`ProcessLost`) keeps its queue.
+            let restored = &local.sessions[&session.session_id];
+            if eligible && restored.can_resume() {
+                let restored = restored.clone();
+                expire_tells(&mut local, &restored, stale_after)?;
             }
         }
         // Native recovery runs helpers (Cursor capture) inside the agent cgroup, so prepare it first.
@@ -1167,6 +1222,7 @@ impl Manager {
                 "project_id",
                 "waiting",
                 "sent",
+                "quiet",
             ] {
                 fields.remove(key);
             }
@@ -3108,13 +3164,19 @@ impl Manager {
         id: &str,
         handle: &runtime::Handle,
     ) -> io::Result<()> {
-        if local.sessions[id].reasoning.is_some() {
-            return Ok(());
-        }
         let Some(level) = handle.launch_baseline() else {
             return Ok(());
         };
-        local.append(id, "launch_reasoning", json!({"reasoning": level}), None)?;
+        let current = local.sessions[id].reasoning.as_deref();
+        if current == Some(level.as_str()) {
+            return Ok(());
+        }
+        let data = if current.is_some() {
+            json!({"reasoning": level, "clamped": true})
+        } else {
+            json!({"reasoning": level})
+        };
+        local.append(id, "launch_reasoning", data, None)?;
         Ok(())
     }
 

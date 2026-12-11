@@ -175,7 +175,7 @@ const builtinDefinitions: Omit<BundledPluginDefinition, "autoInstall">[] = [
   {
     name: "provider-uncensored",
     pluginId: "provider-uncensored",
-    defaultEnabled: true,
+    defaultEnabled: false,
   },
   {
     name: "provider-usage",
@@ -319,6 +319,11 @@ export const OFFICIAL_PLUGINS = [
   {
     name: "github",
     pluginId: "github",
+    defaultEnabled: true,
+  },
+  {
+    name: "skill-cleanup",
+    pluginId: "skill-cleanup",
     defaultEnabled: true,
   },
   {

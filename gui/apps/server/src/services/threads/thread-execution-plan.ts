@@ -1,4 +1,6 @@
+import { eq } from "drizzle-orm";
 import {
+  cloudroomThreads,
   getEnvironment,
   getProjectExecutionDefaults,
   getStoredProviderModelCatalog,
@@ -30,6 +32,7 @@ import {
   DEFAULT_SERVICE_TIER,
   resolveThreadExecutionPermissionMode,
 } from "./thread-default-policy.js";
+import { rehydrateThreadJournalToSqlite } from "./history-timeline.js";
 import { getLastExecutionOptions } from "./thread-events.js";
 import {
   getSupportedReasoningLevelsForProvider,
@@ -312,7 +315,7 @@ type ExistingThreadExecutionPlanDeps = Pick<
   AppDeps,
   "db" | "providerRegistry"
 > &
-  Partial<Pick<AppDeps, "lifecycleDedupers">>;
+  Partial<Pick<AppDeps, "historyStore" | "lifecycleDedupers">>;
 
 function findKnownProviderModel(
   deps: ExistingThreadExecutionPlanDeps,
@@ -359,6 +362,8 @@ export async function resolveExistingThreadExecutionPlan(
   deps: ExistingThreadExecutionPlanDeps,
   args: ResolveExistingThreadExecutionPlanArgs,
 ): Promise<ExistingThreadExecutionPlan> {
+  // A thread v194 moved into `history/` has no saved model in SQLite until it is put back.
+  rehydrateThreadJournalToSqlite(deps.db, args.threadId, deps.historyStore);
   const lastExecution = getLastExecutionOptions(deps, args.threadId);
   const thread = getThread(deps.db, args.threadId);
   if (!thread) {
@@ -382,9 +387,15 @@ export async function resolveExistingThreadExecutionPlan(
     parentThread !== null
       ? getLastExecutionOptions(deps, parentThread.id)
       : null;
+  // A Cloud thread runs the model its Core binding names; the last turn's can be an earlier agent's (a switch before
+  // the first start, say).
+  const cloudModel = thread.executionTarget === "cloud"
+    ? deps.db.select({ model: cloudroomThreads.model }).from(cloudroomThreads).where(eq(cloudroomThreads.threadId, thread.id)).get()?.model
+    : undefined;
   const model = resolveRequiredField<string>([
     args.input.model?.value,
     thread.modelOverride ?? undefined,
+    cloudModel,
     lastExecution?.model,
     projectExecution?.model,
   ]);

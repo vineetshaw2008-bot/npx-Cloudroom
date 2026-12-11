@@ -13,9 +13,12 @@ import {
   type RefObject,
 } from "react";
 import { flushSync } from "react-dom";
-import { flushPromptDraftNotifies } from "@/hooks/usePromptDraftStorage";
+import {
+  flushPromptDraftNotifies,
+  hasPendingPromptDraftNotifies,
+} from "@/hooks/usePromptDraftStorage";
 import { useRichTextEditingPreference } from "@/lib/rich-text-editing-preference";
-import { recordSlowWork } from "@/lib/perf";
+import { recordEditorCreate, recordSlowWork } from "@/lib/perf";
 import { cn } from "@cloudroom/shared-ui/lib/utils";
 import { blurPromptEditor } from "./ComposerEditorSlot";
 import { removeEmptyBlockquotes } from "./editor/prompt-editor-blockquote";
@@ -192,12 +195,15 @@ function editorNeedsCaretScroll(editor: Editor): boolean {
 export function focusEditorAtEnd(editor: Editor): void {
   const { state, view } = editor;
   const end = TextSelection.atEnd(state.doc);
-  if (!state.selection.eq(end)) {
+  const moved = !state.selection.eq(end);
+  if (moved) {
     const tr = state.tr.setSelection(end);
     if (editorNeedsCaretScroll(editor)) tr.scrollIntoView();
     view.dispatch(tr);
   }
-  view.focus();
+  if (moved || !view.hasFocus()) {
+    view.focus();
+  }
 }
 
 /** Links inside the prompt are text to edit, never somewhere to go. */
@@ -214,6 +220,7 @@ export function suppressPromptEditorAnchorActivation(event: Event): boolean {
  * on the draft catches React up first, so it sees every typed letter.
  */
 function flushTypedDraftBefore(event: KeyboardEvent): void {
+  if (!hasPendingPromptDraftNotifies()) return;
   const isShortcut = (event.metaKey || event.ctrlKey) && event.key.length === 1;
   if (isShortcut || KEYS_THAT_ACT_ON_THE_DRAFT.has(event.key)) {
     flushSync(flushPromptDraftNotifies);
@@ -493,12 +500,14 @@ export function usePromptEditor(
         text: latest.current.text,
         mentions: latest.current.mentions,
       };
+      const editorStartedAt = performance.now();
       const next = new Editor({
         ...editorOptions.current,
         content: promptEditorContentFromValue(createdValue, {
           richTextMarkdown: richText,
         }),
       });
+      recordEditorCreate(editorStartedAt);
       persistentRef.current = { editor: next, richText, createdValue };
       doc.ref.current = next;
       setEditor(next);
@@ -638,6 +647,15 @@ export function usePromptEditor(
   }, [editor, focusAtEnd, focusEndKey, isPointerCoarse]);
 
   useLayoutEffect(() => {
+    const current = doc.ref.current;
+    if (
+      !current ||
+      current.isDestroyed ||
+      (!editorNeedsCaretScroll(current) &&
+        (doc.scrollContainerRef.current?.scrollTop ?? 0) === 0)
+    ) {
+      return;
+    }
     doc.reveal();
   }, [doc, minHeight]);
 
@@ -659,8 +677,16 @@ export function usePromptEditor(
       focusNow();
       return;
     }
-    const frame = window.requestAnimationFrame(focusNow);
-    return () => window.cancelAnimationFrame(frame);
+    // Wait until after the thread switch paints, so view.focus() does not force a
+    // synchronous style/layout pass inside the keydown animation frame.
+    let postPaintTimer: number | undefined;
+    const frame = window.requestAnimationFrame(() => {
+      postPaintTimer = window.setTimeout(focusNow, 0);
+    });
+    return () => {
+      window.cancelAnimationFrame(frame);
+      if (postPaintTimer !== undefined) window.clearTimeout(postPaintTimer);
+    };
   }, [autoFocus, avoidSoftKeyboard, editor, focusAtEnd, focusScopeKey]);
 
   const focus = useCallback(() => {

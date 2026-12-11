@@ -17,7 +17,7 @@ import { CloudGitError, CloudThreadUnstarted, fetchAndSaveCloudGitStatus, savedW
 import { GpuApprovals } from "./gpu.js";
 import { ComputerPicks } from "./computer-picks.js";
 import { CloudHostBridge, createKeyedLock } from "./host-bridge.js";
-import { noteWake } from "./previews.js";
+import { checkPreviewsNow, noteWake } from "./previews.js";
 import { cloudRepository, workspaceName, type ProjectCopyJob } from "./project-copy.js";
 import {
   assertThreadOwner,
@@ -41,10 +41,7 @@ import {
   unreachableSandbox,
   WEBSITE_CHILD,
   connectionFailure,
-  type Capabilities,
-  type Connection,
-  type ConnectionIssue,
-  type ConnectionPhase,
+  type Capabilities, type Connection, type ConnectionIssue, type ConnectionPhase,
   type DiskState,
   type LabelChange,
   type Landed,
@@ -174,6 +171,7 @@ export class CloudRuntime implements SyncHost {
   /** What sandboxes run, kept apart from a VM's: an account with both starts new threads in sandboxes. */
   sandboxCapabilities: Capabilities | null = null;
   private nextCapabilitiesAsk = 0;
+  private capabilitiesRetryMs = 15_000;
   private configurationWrite: Promise<void> = Promise.resolve();
   private readonly recordWrites = new Map<string, Promise<void>>();
   private savedCache: { key: string; value: z.infer<typeof savedConnectionSchema> } | null = null;
@@ -210,6 +208,7 @@ export class CloudRuntime implements SyncHost {
       for (const run of runs) this.runsSeen.add(run.thread);
       if (fresh.length) this.sync.changed();
     });
+    this.sandboxes.onRemoteAwake = () => { if (!host.config.appVersion.startsWith("0.0.0")) void checkPreviewsNow(host.deps).catch(() => {}); };
     this.sandboxes.onSignedOut = (token) => void this.hooks.disconnectRefused?.(token).catch((error: unknown) => this.host.warn("The sign-out the website asked for was not saved", error));
     this.sandboxes.keySource = (thread) => keySourceOf(command(host.db, `first_${thread}`)?.input);
     this.sandboxes.skipLogins = async () => {
@@ -426,14 +425,14 @@ export class CloudRuntime implements SyncHost {
   }
 
   /** Asks the website what the cloud offers, so a new account knows before its first sandbox runs. The saved copy is
-   *  only a fallback: ask every minute, or every 15 s until a spare can answer. */
+   *  only a fallback: ask every minute, or back off from 15 s up to 5 min while sandboxes cannot answer. */
   async learnSandboxCapabilities(): Promise<void> {
     if (Date.now() < this.nextCapabilitiesAsk) return;
-    this.nextCapabilitiesAsk = Date.now() + 15_000;
+    this.nextCapabilitiesAsk = Date.now() + this.capabilitiesRetryMs; this.capabilitiesRetryMs = Math.min(this.capabilitiesRetryMs * 2, 300_000);
     const raw = await this.sandboxes.capabilities();
     if (!raw) return;
     await this.rememberCapabilities(capabilitiesSchema.parse(raw), true);
-    this.nextCapabilitiesAsk = Date.now() + 60_000;
+    this.capabilitiesRetryMs = 15_000; this.nextCapabilitiesAsk = Date.now() + 60_000;
   }
 
   async savedCapabilities(): Promise<Capabilities | null> {
@@ -543,14 +542,19 @@ export class CloudRuntime implements SyncHost {
     return { url, token, ...(gateToken ? { gateToken } : {}), session: saved.sessionId ?? null };
   }
 
-  async storage(client: CloudroomClient): Promise<Storage | null> {
-    let health: Record<string, unknown>;
-    try { health = await client.health(AbortSignal.timeout(5000)); }
+  /** `onSlow`: a busy Core can answer /health after 5 s. Core refuses new work on a full disk itself (`storage_blocked`),
+   *  so a start hears of a slow check and goes on with storage unknown; its capabilities call decides whether Core answers (#4021). */
+  async storage(client: CloudroomClient, onSlow?: () => void): Promise<Storage | null> {
+    // Our own timer races the read: Node 22's fetch can lose its abort wiring to GC mid-body, so a stalled body never ends.
+    let health: Record<string, unknown>, timer: ReturnType<typeof setTimeout> | undefined; const deadline = new AbortController();
+    const expired = new Promise<never>((_, reject) => { timer = setTimeout(() => { deadline.abort(); reject(new DOMException("health check timed out", "TimeoutError")); }, 5000); });
+    try { health = await Promise.race([client.health(deadline.signal), expired]); }
     catch (error) {
       if (error instanceof CloudroomError && error.status === 404) return null;
-      if (error instanceof DOMException && error.name === "AbortError") throw new CloudroomConnectionError("Could not reach the cloud sandbox (health check timed out).", error);
+      // The probe's own deadline, not the error's type: a body that stalls after its headers fails as a disconnect.
+      if (deadline.signal.aborted) { if (onSlow) { onSlow(); return null; } throw new CloudroomConnectionError("Could not reach the cloud sandbox (health check timed out).", error); }
       throw error;
-    }
+    } finally { clearTimeout(timer); }
     if (health.storage === undefined) return null;
     const parsed = storageSchema.safeParse(health.storage);
     if (!parsed.success) throw new ApiError(503, "cloudroom_storage_unknown", "Cloud storage status is invalid. Available disk space is unknown.");
@@ -563,8 +567,8 @@ export class CloudRuntime implements SyncHost {
     return storage;
   }
 
-  async capabilities(client: CloudroomClient, storage?: Storage | null, options?: { models?: boolean; harness?: string; signal?: AbortSignal }): Promise<Capabilities> {
-    const message = storageMessage(storage === undefined ? await this.storage(client) : storage);
+  async capabilities(client: CloudroomClient, storage?: Storage | null, options?: { models?: boolean; harness?: string; signal?: AbortSignal; slowHealth?: () => void }): Promise<Capabilities> {
+    const message = storageMessage(storage === undefined ? await this.storage(client, options?.slowHealth ?? (() => {})) : storage);
     if (message) throw new ApiError(503, "storage_blocked", message, { retryable: true });
     return capabilitiesSchema.parse(await client.capabilities(options?.signal, options));
   }

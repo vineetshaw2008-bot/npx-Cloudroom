@@ -11,10 +11,15 @@ import { isLoopbackHostname } from "@cloudroom/config/loopback";
 import { moveLegacyUserSkills, resolveUserSkillsRootPath } from "@cloudroom/config/skill-storage-paths";
 import { toOptionalString } from "@cloudroom/config/strings";
 import { createLogger } from "@cloudroom/logger";
-import { getAppSettings } from "@cloudroom/db";
+import {
+  getAppSettings,
+  LiveStreamBuffer,
+  registerThreadEventTruncateObserver,
+  registerThreadSearchObserver,
+} from "@cloudroom/db";
 import {
   detectLocalInference,
-  stopManagedLlamaServer,
+  shutdownManagedLlamaServer,
 } from "@cloudroom/process-utils/local-models";
 import { initDb } from "./db.js";
 import { createApp } from "./server.js";
@@ -49,6 +54,12 @@ import { installTokenTelemetry } from "./services/system/token-telemetry.js";
 import { startOrgPlugin } from "./services/cloudroom/org-plugin.js";
 import { setMacCommandReview } from "./services/cloudroom/previews.js";
 import { startSetupTelemetry } from "./services/cloudroom/setup-telemetry.js";
+import {
+  isThreeLayerStorageEnabled,
+  openChatStorage,
+  openCompatHistoryStorage,
+} from "./services/threads/chat-storage.js";
+import { materializeBufferedLiveDeltasInTransaction } from "./services/threads/thread-events.js";
 import { installTitleRecheck } from "./services/threads/title-recheck.js";
 import { installThreadPurpose } from "./services/threads/thread-purpose.js";
 import { installProjectSummaries } from "./services/cloudroom/project-nudge.js";
@@ -85,6 +96,41 @@ export async function runServer(serverConfig: ServerConfig): Promise<void> {
     dataDir: serverConfig.ROOM_DATA_DIR,
     logger,
   });
+  const threeLayerEnabled = isThreeLayerStorageEnabled();
+  const onSearchError = (error: unknown) =>
+    logger.warn({ err: error }, "Async search index error");
+  const liveStreamBuffer = threeLayerEnabled
+    ? new LiveStreamBuffer()
+    : undefined;
+  const storage = threeLayerEnabled
+    ? openChatStorage(serverConfig.ROOM_DATA_DIR, { onSearchError })
+    : {
+        ...openCompatHistoryStorage(serverConfig.ROOM_DATA_DIR, {
+          onSearchError,
+        }),
+        cloudHistoryCache: undefined,
+        searchIndex: undefined,
+      };
+  const { cloudHistoryCache, historyStore, searchIndex } = storage;
+  const stopSearchObserver = registerThreadSearchObserver(db, {
+    onDeleteSegment: (threadId, sourceKey) =>
+      searchIndex?.enqueueDeleteSegment(threadId, sourceKey),
+    onDeleteThread: (threadId) => {
+      searchIndex?.enqueueDeleteThread(threadId);
+      historyStore.deleteThread(threadId);
+      cloudHistoryCache?.delete(threadId);
+      liveStreamBuffer?.clearThread(threadId);
+    },
+    onUpsert: (segments) => searchIndex?.enqueueUpsert(segments),
+  });
+  const stopTruncateObserver = registerThreadEventTruncateObserver(
+    db,
+    (threadId, keepThroughSequence) => {
+      historyStore.truncateAfter(threadId, keepThroughSequence);
+      liveStreamBuffer?.clearThread(threadId);
+      searchIndex?.enqueueDeleteThreadAfterSeq(threadId, keepThroughSequence);
+    },
+  );
   const hub = new NotificationHub();
   const watchInterests = new WatchInterestCoordinator({ db, hub });
   const sharedPorts = new HostSharedPortCoordinator({ db, hub });
@@ -250,6 +296,10 @@ export async function runServer(serverConfig: ServerConfig): Promise<void> {
       watchInterests,
       sharedPorts,
       workspaceReadCaches,
+      historyStore,
+      liveStreamBuffer,
+      cloudHistoryCache,
+      searchIndex,
     },
     { staticDir },
   );
@@ -257,6 +307,7 @@ export async function runServer(serverConfig: ServerConfig): Promise<void> {
   const cloud = cloudroom({
     db, hub, config: runtimeConfig, providerRegistry, logger, lifecycleDedupers,
     machineAuth, pluginHostArtifacts, aiServices, skillTreeRegistry, telemetry, pendingInteractions,
+    historyStore, liveStreamBuffer, cloudHistoryCache, searchIndex,
   });
   cloud.start();
   telemetry.setPlanSource(() => cloud.sandboxes.currentPlan());
@@ -294,6 +345,10 @@ export async function runServer(serverConfig: ServerConfig): Promise<void> {
     plugins: pluginService,
     telemetry,
     terminalSessions,
+    historyStore,
+    liveStreamBuffer,
+    cloudHistoryCache,
+    searchIndex,
   };
   const providerModelCatalogPrewarm = serverConfig.ROOM_PROVIDER_CATALOG_PREWARM
     ? installProviderModelCatalogPrewarm(sweepDeps)
@@ -323,7 +378,14 @@ export async function runServer(serverConfig: ServerConfig): Promise<void> {
   });
   injectWebSocket(server);
   // Daemons can only reconnect once the server listens, so their grace starts then (#1956).
-  const rearmDeadlines = () => startRunningTurnDeadlinesAfterRestart(sweepDeps);
+  const rearmDeadlines = () => {
+    startRunningTurnDeadlinesAfterRestart(sweepDeps);
+    if (searchIndex) {
+      void searchIndex.backfillFromDb(db).catch((error: unknown) => {
+        logger.warn({ err: error }, "Async search index backfill failed");
+      });
+    }
+  };
   if (server.listening) rearmDeadlines();
   else server.once("listening", rearmDeadlines);
 
@@ -393,7 +455,7 @@ export async function runServer(serverConfig: ServerConfig): Promise<void> {
     }
     shutdownPromise = (async () => {
       // The last events get as long as shutdown takes, and at most 1.5 s.
-      telemetry.flushFeatureUsage();
+      telemetry.flushHourly();
       const sendEvents = () => Promise.race([telemetry.flush(), new Promise((resolve) => setTimeout(resolve, 1_500))]);
       let lastEvents = sendEvents();
       providerModelCatalogPrewarm.stop();
@@ -410,7 +472,33 @@ export async function runServer(serverConfig: ServerConfig): Promise<void> {
       stopProjectSummaries();
       clearInterval(sweepInterval);
       stopProviderReconnectChecks();
-      await stopManagedLlamaServer().catch(() => {});
+      stopSearchObserver();
+      stopTruncateObserver();
+      if (liveStreamBuffer) {
+        const bufferedThreadIds = liveStreamBuffer.listThreadIds();
+        if (bufferedThreadIds.length > 0) {
+          try {
+            db.transaction(
+              (tx) => {
+                for (const threadId of bufferedThreadIds) {
+                  materializeBufferedLiveDeltasInTransaction(tx, liveStreamBuffer, {
+                    threadId,
+                  });
+                }
+              },
+              { behavior: "immediate" },
+            );
+            for (const threadId of bufferedThreadIds) {
+              liveStreamBuffer.clearThread(threadId);
+            }
+          } catch (error: unknown) {
+            logger.warn({ err: error }, "Failed to flush buffered live stream deltas on shutdown");
+          }
+        }
+      }
+      await historyStore.flush().catch(() => {});
+      await searchIndex?.close().catch(() => {});
+      await shutdownManagedLlamaServer().catch(() => {});
       pluginCatalogService.stopPeriodicRefresh();
       await pluginService.stopPeriodicUpdateChecks();
       await pluginService.stop().catch((error: unknown) => {

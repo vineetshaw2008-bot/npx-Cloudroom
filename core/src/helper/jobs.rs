@@ -66,11 +66,7 @@ pub(super) fn real_folder(path: &Path) -> std::result::Result<(String, [u64; 2])
 /// keeps the typed case, such as ~/CODE for ~/code. None if it can't tell.
 #[cfg(target_os = "macos")]
 pub(super) fn disk_path(path: &Path) -> Option<PathBuf> {
-    use std::os::unix::{ffi::OsStrExt, fs::OpenOptionsExt, io::AsRawFd};
-    unsafe extern "C" {
-        fn fcntl(fd: i32, command: i32, ...) -> i32;
-    }
-    const F_GETPATH: i32 = 50;
+    use std::os::unix::fs::OpenOptionsExt;
     // Only a folder: a FIFO swapped in at this path would block the open forever.
     const O_DIRECTORY: i32 = 0x100000;
     let folder = std::fs::OpenOptions::new()
@@ -78,17 +74,33 @@ pub(super) fn disk_path(path: &Path) -> Option<PathBuf> {
         .custom_flags(O_DIRECTORY)
         .open(path)
         .ok()?;
-    let mut buffer = [0u8; 1024]; // MAXPATHLEN
-    if unsafe { fcntl(folder.as_raw_fd(), F_GETPATH, buffer.as_mut_ptr()) } == -1 {
-        return None;
-    }
-    let end = buffer.iter().position(|&byte| byte == 0)?;
-    (end > 0).then(|| PathBuf::from(std::ffi::OsStr::from_bytes(&buffer[..end])))
+    fd_path(&folder)
 }
 
 #[cfg(not(target_os = "macos"))]
 pub(super) fn disk_path(_: &Path) -> Option<PathBuf> {
     None
+}
+
+/// An open file's real path: macOS's F_GETPATH, or Linux's /proc. None if it can't tell.
+fn fd_path(file: &std::fs::File) -> Option<PathBuf> {
+    use std::os::unix::io::AsRawFd;
+    #[cfg(target_os = "macos")]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        unsafe extern "C" {
+            fn fcntl(fd: i32, command: i32, ...) -> i32;
+        }
+        const F_GETPATH: i32 = 50;
+        let mut buffer = [0u8; 1024]; // MAXPATHLEN
+        if unsafe { fcntl(file.as_raw_fd(), F_GETPATH, buffer.as_mut_ptr()) } == -1 {
+            return None;
+        }
+        let end = buffer.iter().position(|&byte| byte == 0)?;
+        (end > 0).then(|| PathBuf::from(std::ffi::OsStr::from_bytes(&buffer[..end])))
+    }
+    #[cfg(not(target_os = "macos"))]
+    std::fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd())).ok()
 }
 
 /// Whether a path, or a folder above it, is `tmp` (PRIVATE_TMP). Folders compare by identity, never by name, so /tmp,
@@ -150,6 +162,15 @@ const NO_MAC: &str = "Mac access is turned off for this Cloud loop. Do not retry
 const ENVIRONMENT: &str = "This thread runs in a named Cloud environment, which keeps its logins and API keys apart from the Mac's, so it can't use the Mac. Do not retry. If the work needs the Mac, the user can run it in a Local thread or in a Cloud thread in the Default environment.";
 const UNCONFIRMED_KEYS: &str = "The Mac could not confirm this sandbox's API keys with Cloudroom, so the command did not run. Try again.";
 const BAD_COPY: &str = "This copy has a name or place the Mac cannot use, so nothing was copied.";
+pub(super) const STAGED_CHANGED: &str =
+    "The staged copy on the Mac changed after it was checked, so nothing was copied. Try again.";
+pub(super) const STAGED_UNCHECKED: &str = "This sandbox's room-cli is too old to send the SHA-256 that Ask first needs for a copy over 16 MiB, so nothing was copied. Push 16 MiB or less at a time, or try again after this sandbox next wakes, which updates it.";
+// Core's biggest copy (transfer.rs MAX), in at most 256 pieces.
+const STAGED_MAX: u64 = 2048 * 1024 * 1024;
+#[cfg(target_os = "macos")]
+const O_NONBLOCK: i32 = 0x4;
+#[cfg(not(target_os = "macos"))]
+const O_NONBLOCK: i32 = 0o4000;
 const UNCONTAINED: &str =
     "This Mac can't make sure a read-only command leaves nothing running, so it did not run.";
 
@@ -568,9 +589,7 @@ pub(super) fn copy_command(
     command +=
         r#"clean() { find "$x" -type d -exec chmod u+rwx {} + 2>/dev/null; rm -rf "$x" $s; }; "#;
     command += "trap 'clean; exit 1' HUP INT TERM; ";
-    if let Some(staged) = staged {
-        command += &format!("cat {staged}/* | ");
-    }
+    // A staged copy comes on stdin too: the helper reads and checks its pieces itself (staged_archive).
     command += &format!(r#"{COPY_TAR} -xzf - -C "$x/i"; c=$?; "#);
     // Exactly one item, named $n. Entries are counted by NUL, since a name may hold a line break. Each refusal says which
     // check failed, and an extra entry is named, so a report shows what the Mac's unpack added (#3180).
@@ -633,6 +652,67 @@ pub(super) fn as_copy(job: &mut Value, home: &Path, tmp: &Path) -> Option<String
     job["sandbox"] = json!(temp);
     job["place"] = json!([place, inside]);
     None
+}
+
+/// A staged push's archive, which the helper reads itself, never its unpack: read-only commands from any sandbox may write
+/// in /tmp/cloudroom.*, even after the pushing sandbox checked its pieces there. Pieces 00000, 00001, ... are read in
+/// order, at most 2,048 of them and 2 GiB in all, each a regular file with no other link and never through a symlink,
+/// into an unnamed file in `data`, Cloudroom's folder, which read-only commands can neither read nor write. Their SHA-256
+/// must be `input`, the job's input in hex, which room-cli sends for a staged push. An older room-cli sends none: its push
+/// runs unchecked only at Full, where any sandbox may change the Mac anyway (refusal). Same as client.py's
+/// staged_archive.
+pub(super) fn staged_archive(
+    staged: &str,
+    input: &str,
+    data: &Path,
+) -> std::result::Result<std::fs::File, ()> {
+    use std::io::{Read, Seek, Write};
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    let sent = unhex(input).ok_or(())?;
+    let path = data.join(format!(".staged.{}", super::uuid4().map_err(drop)?));
+    let mut archive = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&path)
+        .map_err(drop)?;
+    std::fs::remove_file(&path).map_err(drop)?;
+    let (mut digest, mut size) = (ring::digest::Context::new(&ring::digest::SHA256), 0);
+    let mut buffer = vec![0; 1024 * 1024];
+    for index in 0..2048 {
+        let piece = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(super::O_NOFOLLOW | O_NONBLOCK)
+            .open(format!("{staged}/{index:05}"));
+        let piece = match piece {
+            Ok(piece) => piece,
+            Err(error) if index > 0 && error.kind() == std::io::ErrorKind::NotFound => break,
+            Err(_) => return Err(()),
+        };
+        let info = piece.metadata().map_err(drop)?;
+        if !info.is_file() || info.nlink() != 1 {
+            return Err(());
+        }
+        let mut piece = piece.take(STAGED_MAX + 1 - size);
+        loop {
+            let read = piece.read(&mut buffer).map_err(drop)?;
+            if read == 0 {
+                break;
+            }
+            size += read as u64;
+            digest.update(&buffer[..read]);
+            archive.write_all(&buffer[..read]).map_err(drop)?;
+        }
+        if size > STAGED_MAX {
+            return Err(());
+        }
+    }
+    if !sent.is_empty() && hex(digest.finish().as_ref()).as_bytes() != sent {
+        return Err(());
+    }
+    archive.rewind().map_err(drop)?;
+    Ok(archive)
 }
 
 /// Cloudroom's folders with keys: its data folders (this app's and any other copy's, like a dev build's), and each
@@ -1614,6 +1694,11 @@ impl Jobs {
         if current != "ask" {
             return Some(NOT_APPROVED.into());
         }
+        // Its pieces may have changed since its sandbox checked them (staged_archive).
+        if job["copy"]["staged"].is_string() && job["stdin"].as_str().unwrap_or_default().is_empty()
+        {
+            return Some(STAGED_UNCHECKED.into());
+        }
         // Ask first shows, and then runs in, the same real folder: never the agent's text, whose `..` or links could point
         // elsewhere, such as a temp folder it filled.
         let cwd = job["cwd"]
@@ -1710,17 +1795,30 @@ impl Jobs {
             format!("Basic {}", base64(format!("{account}:{token}").as_bytes())),
         )];
         let (jobs, website) = (self.clone(), core.website());
+        let data = Path::new(text(&core.config, "connectionFile").unwrap_or("/"))
+            .parent()
+            .unwrap_or(Path::new("/"))
+            .to_owned();
         tokio::spawn(async move {
             if script {
                 // Never on the command's path or the async workers: an iCloud or network file can block for long.
-                let read = tokio::task::spawn_blocking(move || script_of(&job));
-                body["script"] = json!(
-                    tokio::time::timeout(Duration::from_secs(5), read)
-                        .await
-                        .ok()
-                        .and_then(|read| read.ok())
-                        .flatten()
-                );
+                // One read at a time: while one still runs, even past its 5 seconds, other reports attach no script.
+                static READING: AtomicBool = AtomicBool::new(false);
+                body["script"] = Value::Null;
+                if !READING.swap(true, Ordering::SeqCst) {
+                    let read = tokio::task::spawn_blocking(move || {
+                        let found = script_of(&job, &data);
+                        READING.store(false, Ordering::SeqCst);
+                        found
+                    });
+                    body["script"] = json!(
+                        tokio::time::timeout(Duration::from_secs(5), read)
+                            .await
+                            .ok()
+                            .and_then(|read| read.ok())
+                            .flatten()
+                    );
+                }
             }
             if let Ok(website) = website {
                 let _ = jobs
@@ -1959,6 +2057,26 @@ impl Jobs {
             remove_temp(temp).await;
             return json!({"state": "done", "code": 126, "stdout": "", "stderr": hex(CHANGED.as_bytes()), "truncated": false});
         }
+        // A staged push unpacks from stdin the pieces the helper read and checked itself, as late as it can.
+        let archive = match job["copy"]["staged"].as_str() {
+            Some(staged) => {
+                let (staged, input) = (
+                    staged.to_owned(),
+                    job["stdin"].as_str().unwrap_or_default().to_owned(),
+                );
+                let data = data.to_owned();
+                match tokio::task::spawn_blocking(move || staged_archive(&staged, &input, &data))
+                    .await
+                {
+                    Ok(Ok(archive)) => Some(archive),
+                    _ => {
+                        remove_temp(temp).await;
+                        return json!({"state": "done", "code": 126, "stdout": "", "stderr": hex(STAGED_CHANGED.as_bytes()), "truncated": false});
+                    }
+                }
+            }
+            None => None,
+        };
         let mut result =
             json!({"state": "done", "code": 127, "stdout": "", "stderr": "", "truncated": false});
         let spawned = {
@@ -2047,10 +2165,21 @@ impl Jobs {
         let (stdout, out_task) = read(child.stdout.take().map(|pipe| Box::new(pipe) as _));
         let (stderr, err_task) = read(child.stderr.take().map(|pipe| Box::new(pipe) as _));
         let input = unhex(job["stdin"].as_str().unwrap_or_default()).unwrap_or_default();
-        if let Some(mut pipe) = child.stdin.take() {
-            tokio::spawn(async move {
-                let _ = pipe.write_all(&input).await;
-            });
+        match (child.stdin.take(), archive) {
+            // Through a pipe too, so the command never gets the file.
+            (Some(pipe), Some(mut archive)) => {
+                if let Ok(pipe) = pipe.into_owned_fd() {
+                    tokio::task::spawn_blocking(move || {
+                        std::io::copy(&mut archive, &mut std::fs::File::from(pipe))
+                    });
+                }
+            }
+            (Some(mut pipe), None) => {
+                tokio::spawn(async move {
+                    let _ = pipe.write_all(&input).await;
+                });
+            }
+            _ => {}
         }
         let status = child.wait().await;
         if let Some(mark) = &mark
@@ -2159,8 +2288,51 @@ impl Jobs {
     }
 }
 
+/// macOS: whether an open file is on a local disk (fstatfs's MNT_LOCAL), not a network one that can block for long.
+/// f_flags sits at byte 64 of struct statfs; Intel Macs name the 64-bit call fstatfs$INODE64. As in client.py.
+#[cfg(target_os = "macos")]
+fn local_disk(file: &std::fs::File, _: &Path) -> bool {
+    use std::os::unix::io::AsRawFd;
+    unsafe extern "C" {
+        #[cfg_attr(target_arch = "x86_64", link_name = "fstatfs$INODE64")]
+        fn fstatfs(fd: i32, found: *mut u64) -> i32;
+    }
+    let mut found = [0u64; 512];
+    let done = unsafe { fstatfs(file.as_raw_fd(), found.as_mut_ptr()) } == 0;
+    // Bytes 64 to 67, f_flags: the low half of the ninth u64 on these little-endian Macs.
+    done && found[8] as u32 & 0x1000 != 0
+}
+
+/// Elsewhere: whether the open file's real path is outside /Volumes and /Network.
+#[cfg(not(target_os = "macos"))]
+fn local_disk(_: &std::fs::File, real: &Path) -> bool {
+    !real.starts_with("/Volumes") && !real.starts_with("/Network")
+}
+
 /// A script file the command runs, often one the agent just pushed to /tmp, so the check judges what really runs.
-fn script_of(job: &Value) -> Option<String> {
+/// It reads outside the read-only sandbox, and a read-only command can make links in /tmp (#4098), so it reads only a
+/// regular file with one name, on a local disk and downloaded (an iCloud file not downloaded has SF_DATALESS), whose
+/// real path from the open file names that same file and is not in Cloudroom's hidden folders (compared by identity,
+/// as in in_temp). Anything it can't tell attaches nothing. As in client.py.
+pub(super) fn script_of(job: &Value, data: &Path) -> Option<String> {
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+    #[cfg(target_os = "macos")]
+    const O_NONBLOCK: i32 = 0x0004;
+    #[cfg(not(target_os = "macos"))]
+    const O_NONBLOCK: i32 = 0o4000;
+    let script = |path: &Path| {
+        path.extension()
+            .and_then(|extension| extension.to_str())
+            .is_some_and(|extension| SCRIPT_TYPES.contains(&extension))
+    };
+    let usable = |info: &std::fs::Metadata| {
+        #[cfg(target_os = "macos")]
+        let dataless = std::os::macos::fs::MetadataExt::st_flags(info) & 0x4000_0000 != 0;
+        #[cfg(not(target_os = "macos"))]
+        let dataless = false;
+        info.file_type().is_file() && info.nlink() == 1 && !dataless
+    };
+    let id = |info: &std::fs::Metadata| (info.dev(), info.ino());
     let home = home();
     let folder = home.join(expanduser(
         job["cwd"]
@@ -2174,20 +2346,48 @@ fn script_of(job: &Value) -> Option<String> {
             word.trim_matches(|c| "'\"();&|".contains(c)),
             &home,
         ));
-        let script = path
-            .extension()
-            .and_then(|extension| extension.to_str())
-            .is_some_and(|extension| SCRIPT_TYPES.contains(&extension));
         let remote = path.starts_with("/Volumes") || path.starts_with("/Network");
-        if script && !remote && path.is_file() {
-            let mut bytes = Vec::new();
-            std::io::Read::read_to_end(
-                &mut std::io::Read::take(std::fs::File::open(&path).ok()?, 32_000),
-                &mut bytes,
-            )
-            .ok()?;
-            return Some(String::from_utf8_lossy(&bytes).chars().take(8000).collect());
+        if !script(&path) || (!cfg!(target_os = "macos") && remote) {
+            continue;
         }
+        let Ok(before) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !before.file_type().is_file() {
+            continue;
+        }
+        if !usable(&before) {
+            return None;
+        }
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(super::O_NOFOLLOW | O_NONBLOCK)
+            .open(&path)
+            .ok()?;
+        let info = file.metadata().ok()?;
+        let real = fd_path(&file)?;
+        if !usable(&info)
+            || id(&info) != id(&before)
+            || !local_disk(&file, &real)
+            || !script(&real)
+            || id(&std::fs::symlink_metadata(&real).ok()?) != id(&info)
+        {
+            return None;
+        }
+        let (folders, machines) = hidden_folders(data, &home);
+        let hidden: Vec<_> = folders
+            .iter()
+            .chain(&machines)
+            .filter_map(|root| std::fs::metadata(root).ok().map(|info| id(&info)))
+            .collect();
+        for above in real.ancestors() {
+            if hidden.contains(&id(&std::fs::metadata(above).ok()?)) {
+                return None;
+            }
+        }
+        let mut bytes = Vec::new();
+        std::io::Read::read_to_end(&mut std::io::Read::take(file, 32_000), &mut bytes).ok()?;
+        return Some(String::from_utf8_lossy(&bytes).chars().take(8000).collect());
     }
     None
 }

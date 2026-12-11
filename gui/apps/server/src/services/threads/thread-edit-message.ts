@@ -57,6 +57,7 @@ import {
 import { settleDanglingBackgroundTasksForStoppedThreadInTransaction } from "./background-task-reconciliation.js";
 import { getLeadingAgentOnlyInput } from "./deferred-first-turn-context.js";
 import { messagesSeed } from "./thread-harness-switch.js";
+import { rehydrateThreadJournalToSqlite } from "./history-timeline.js";
 import { threadMessages } from "./thread-transcript.js";
 
 const TRANSCRIPT_REWIND_INTRO =
@@ -506,6 +507,12 @@ export async function editThreadMessage(
   }
   const initialThread = getThread(deps.db, args.thread.id);
   if (!initialThread) conflict("Thread not found");
+  if (
+    deps.historyStore?.hasHistory(initialThread.id) &&
+    !rehydrateThreadJournalToSqlite(deps.db, initialThread.id, deps.historyStore)
+  ) {
+    conflict("This thread's local history journal could not be verified. Nothing was modified or deleted.");
+  }
   // Rejects an unknown agent caller before any history is rewritten.
   resolveMessageSenderThreadId(deps, {
     senderThreadId: args.payload.senderThreadId,

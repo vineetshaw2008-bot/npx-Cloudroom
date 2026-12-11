@@ -15,7 +15,7 @@ import type {
   SystemExecutionOptionsModelLoadError,
   SystemExecutionOptionsQuery,
 } from "@cloudroom/server-contract";
-import type { ReasoningLevel, ServiceTier } from "@cloudroom/domain";
+import type { ModelInfo, ReasoningLevel, ServiceTier } from "@cloudroom/domain";
 import { useQueryClient } from "@tanstack/react-query";
 import { useAtomValue } from "jotai";
 import { useInRouterContext, useNavigate } from "react-router";
@@ -24,6 +24,7 @@ import {
   stripModelBrandPrefix,
   type ProviderPickerOption,
 } from "./model-brand-prefix";
+import { MAX_MOVED_UP, modelPicksAtom, mostUsedModels } from "@/lib/model-usage";
 import { fastServiceTierLabel } from "@/lib/reasoning-labels";
 import { showUltraEffortsAtom, withoutHiddenUltraEfforts } from "@/lib/ultra-efforts";
 import { Button } from "@cloudroom/shared-ui/button";
@@ -81,6 +82,7 @@ import {
   checkUncensoredGate,
   type UncensoredGateState,
 } from "./UncensoredGateDialog";
+import { ModelInfoHoverTrigger } from "./ModelInfoHoverCard";
 import { PickerLoadingRows } from "./PickerLoadingRows";
 import {
   MissingModelsNote,
@@ -89,7 +91,14 @@ import {
   useRoutedHostId,
 } from "./ModelUnavailable";
 import { isLocalCapableProvider, LocalModelInstaller } from "./LocalModelInstaller";
+import {
+  AntigravityCloudDialog,
+  type AntigravityCloudDialogMode,
+} from "@/components/AntigravityCloudLogin";
 import { useProviderLogin } from "@/components/settings/ProviderLoginButton";
+import { appToast } from "@/components/ui/app-toast";
+import { sdk } from "@/lib/sdk";
+import { macIsOff } from "@/cloud/cloud-mode";
 import type { ModelPickerOption } from "./model-picker-option";
 import { searchPickerOptions } from "./picker-search";
 import { useResetPickerScroll } from "./useResetPickerScroll";
@@ -167,10 +176,14 @@ const COMPACT_SELECTED_ROW_CLASS_NAME = "bg-composer font-medium shadow-message"
 
 function splitModelLabelTag(label: string): ModelLabelParts {
   const match = label.match(/^(.*\S)\s*\(([^()]+)\)$/u);
-  if (!match) {
-    return { base: label, tag: null };
+  if (match) {
+    return { base: match[1], tag: match[2] };
   }
-  return { base: match[1], tag: match[2] };
+  const suffixMatch = label.match(/^(.*\S)\s+(Abliterated|Uncensored)$/u);
+  if (suffixMatch) {
+    return { base: suffixMatch[1], tag: suffixMatch[2] };
+  }
+  return { base: label, tag: null };
 }
 
 type ModelNavRow =
@@ -182,24 +195,44 @@ export function buildModelNavRows({
   moreModelOptions,
   isSearching,
   showMoreModels,
+  mostUsed = [],
 }: {
   modelOptions: readonly ModelPickerOption[];
   moreModelOptions: readonly ModelPickerOption[];
   isSearching: boolean;
   showMoreModels: boolean;
+  /** Model ids the user picks most, in order: the first few it offers are listed first, even from More models. */
+  mostUsed?: readonly string[];
 }): ModelNavRow[] {
   const toRow = (option: ModelPickerOption): ModelNavRow => ({
     kind: "model",
     option,
   });
-  // Local models come first: among hundreds of models they are otherwise hard to find.
-  const isLocal = (option: ModelPickerOption) => option.localOnly === true;
+  // A row without a model id, like "All models", is the caller's own: it stays first.
+  const isOwn = (option: ModelPickerOption) => option.value === "";
+  // Search keeps its own ranking.
+  const top = isSearching
+    ? []
+    : mostUsed
+        .flatMap(
+          (id) =>
+            [...modelOptions, ...moreModelOptions].find((o) => o.value === id) ??
+            [],
+        )
+        .slice(0, MAX_MOVED_UP);
+  // Local models come next: among hundreds of models they are otherwise hard to find.
+  const isLocal = (option: ModelPickerOption) =>
+    option.localOnly === true && !top.includes(option);
+  const isRest = (option: ModelPickerOption) =>
+    option.localOnly !== true && !isOwn(option) && !top.includes(option);
   const rows = [
+    ...modelOptions.filter(isOwn),
+    ...top,
     ...modelOptions.filter(isLocal),
     ...moreModelOptions.filter(isLocal),
-    ...modelOptions.filter((option) => !isLocal(option)),
+    ...modelOptions.filter(isRest),
   ].map(toRow);
-  const more = moreModelOptions.filter((option) => !isLocal(option));
+  const more = moreModelOptions.filter(isRest);
   if (isSearching) return [...rows, ...more.map(toRow)];
   if (more.length === 0) return rows;
 
@@ -256,6 +289,8 @@ interface ModelReasoningPickerProps {
   onSelectModel?: (selection: ModelReasoningPickerSelection) => void;
   /** A caller's own choice after the harnesses (Loops: Jev, which runs no agent). Picking it closes the picker. */
   extraChoice?: ExtraChoice;
+  /** Hide local-only models and local downloads (used on Cloud threads). */
+  hideLocalOnly?: boolean;
   /** The caller's own button opens the picker, with no model and effort split (the plan-limit card). */
   customTrigger?: ReactElement;
 }
@@ -302,6 +337,7 @@ export function ModelReasoningPicker({
   lockModelSelection = false,
   onSelectModel,
   extraChoice,
+  hideLocalOnly = false,
   customTrigger,
 }: ModelReasoningPickerProps) {
   const showUltraEfforts = useAtomValue(showUltraEffortsAtom);
@@ -362,9 +398,19 @@ export function ModelReasoningPicker({
     (p) => p.value === selectedProviderId,
   );
   const ProviderIcon = selectedProvider?.icon;
+  const visibleModelOptions = useMemo(
+    () => (hideLocalOnly ? modelOptions.filter((option) => !option.localOnly) : modelOptions),
+    [hideLocalOnly, modelOptions],
+  );
+  const visibleMoreModelOptions = useMemo(
+    () => (hideLocalOnly ? moreModelOptions.filter((option) => !option.localOnly) : moreModelOptions),
+    [hideLocalOnly, moreModelOptions],
+  );
   const selectedOptions =
-    extendModelOptions?.(selectedProviderId, modelOptions, moreModelOptions) ?? modelOptions;
-  const selectedModelOption = selectedOptions.find((m) => m.value === modelValue);
+    extendModelOptions?.(selectedProviderId, visibleModelOptions, visibleMoreModelOptions) ?? visibleModelOptions;
+  const selectedModelOption =
+    selectedOptions.find((m) => m.value === modelValue) ??
+    modelOptions.find((m) => m.value === modelValue);
   const selectedModelLabel = selectedModelOption?.label ?? modelValue ?? "";
   const hasSelectedModel = selectedModelLabel.trim().length > 0;
   const selectedProviderLabel = selectedProvider?.label ?? selectedProviderId;
@@ -380,8 +426,9 @@ export function ModelReasoningPicker({
   // Signs in on the machine that checks models (in a Cloud thread, this Mac),
   // then reloads them. It lives here because the popover closes for its drawer.
   const loginProviderId = useRef<string | null>(null);
+  const loginHostId = useRoutedHostId(providerRouting, open);
   const providerLogin = useProviderLogin(
-    useRoutedHostId(providerRouting, open),
+    loginHostId,
     () => {
       if (loginProviderId.current === null) return;
       void restartProviderModels(
@@ -391,6 +438,40 @@ export function ModelReasoningPicker({
       ).catch(() => undefined);
     },
   );
+  // Each machine reports its own login command, as in Settings: Pi's runs the
+  // bundled Pi when `pi` isn't on PATH. The static one is only a fallback.
+  // Only the latest lookup may start a login, and none after unmount.
+  const signInLookup = useRef<AbortController | null>(null);
+  const startLogin = useRef(providerLogin.start);
+  useEffect(() => {
+    startLogin.current = providerLogin.start;
+  });
+  useEffect(() => () => signInLookup.current?.abort(), []);
+  const signIn = (providerId: string, fallback: string, label: string) => {
+    setOpen(false);
+    loginProviderId.current = providerId;
+    signInLookup.current?.abort();
+    signInLookup.current = null;
+    const hostId = loginHostId;
+    if (hostId === null) return providerLogin.start(fallback, label);
+    const lookup = new AbortController();
+    signInLookup.current = lookup;
+    void sdk.system
+      .providerStates({ hostId, providerId, signal: lookup.signal })
+      .then(
+        ({ providers }) => providers.find((p) => p.providerId === providerId),
+        () => undefined,
+      )
+      .then((state) => {
+        if (lookup.signal.aborted || signInLookup.current !== lookup) return;
+        signInLookup.current = null;
+        if (state?.status === "not_installed") {
+          appToast.error(`Install ${label} first, then sign in.`);
+        } else {
+          startLogin.current(state?.loginCommand ?? fallback, label, hostId);
+        }
+      });
+  };
   const prefetchRoutingEnvironmentId = providerRouting?.environmentId;
   const prefetchRoutingHostId = providerRouting?.hostId;
   const prefetchRoutingProjectId = providerRouting?.projectId;
@@ -440,7 +521,7 @@ export function ModelReasoningPicker({
         : selectedOptions.length === 0
           ? canSwitchProviders
             ? "Select model"
-            : selectedProvider?.signInCommand
+            : selectedProvider?.signInCommand || selectedProvider?.cloudSignIn
               ? `Sign in to ${selectedProviderLabel}`
               : "No models available"
           : "Select model";
@@ -495,8 +576,12 @@ export function ModelReasoningPicker({
     () =>
       isPreviewing
         ? resolveModelCatalogSelection({
-            models: previewQuery.data?.models ?? [],
-            selectedOnlyModels: previewQuery.data?.selectedOnlyModels ?? [],
+            models: hideLocalOnly
+              ? (previewQuery.data?.models ?? []).filter((model) => !model.localOnly)
+              : (previewQuery.data?.models ?? []),
+            selectedOnlyModels: hideLocalOnly
+              ? (previewQuery.data?.selectedOnlyModels ?? []).filter((model) => !model.localOnly)
+              : (previewQuery.data?.selectedOnlyModels ?? []),
             selectedModel: "",
             preferredReasoningLevel: reasoningValue,
             provider: previewProvider,
@@ -506,6 +591,7 @@ export function ModelReasoningPicker({
         : null,
     [
       formatModelLabel,
+      hideLocalOnly,
       isPreviewing,
       previewCatalogIsVerified,
       previewProvider,
@@ -515,7 +601,7 @@ export function ModelReasoningPicker({
     ],
   );
   const previewMoreModelOptions =
-    previewSelection?.moreModelOptions ?? moreModelOptions;
+    previewSelection?.moreModelOptions ?? visibleMoreModelOptions;
   useEffect(() => {
     if (
       !previewCatalogIsVerified ||
@@ -556,7 +642,7 @@ export function ModelReasoningPicker({
     activeModelLoadErrorMatches && activeModelLoadError?.canRestart === true;
   const baseOptions = canRestartModelDiscovery
     ? EMPTY_MODEL_OPTIONS
-    : previewSelection?.modelOptions ?? modelOptions;
+    : previewSelection?.modelOptions ?? visibleModelOptions;
   const activeModelOptions = isPreviewing || canRestartModelDiscovery
     ? extendModelOptions?.(activeProviderId, baseOptions, previewMoreModelOptions) ?? baseOptions
     : selectedOptions;
@@ -600,6 +686,8 @@ export function ModelReasoningPicker({
     ? EMPTY_MODEL_OPTIONS
     : activeMoreModelOptions;
 
+  const modelPicks = useAtomValue(modelPicksAtom)[activeProviderId];
+  const mostUsed = useMemo(() => mostUsedModels(modelPicks), [modelPicks]);
   const navRows = useMemo(
     () =>
       buildModelNavRows({
@@ -607,8 +695,10 @@ export function ModelReasoningPicker({
         moreModelOptions: filteredMoreModelOptions,
         isSearching,
         showMoreModels,
+        mostUsed,
       }),
     [
+      mostUsed,
       filteredModelOptions,
       filteredMoreModelOptions,
       isSearching,
@@ -663,49 +753,94 @@ export function ModelReasoningPicker({
     [resetBrowseState],
   );
 
-  const handleModelSelect = useCallback(
-    (model: string, close = true) => {
-      if (previewSelectionBlocked || lockModelSelection) return;
-      if (close) setOpen(false);
+  const [uncensoredGate, setUncensoredGate] = useState<UncensoredGateState | null>(null);
+  const [agyCloudMode, setAgyCloudMode] = useState<AntigravityCloudDialogMode | null>(null);
+  const uncensoredReqRef = useRef(0);
+  const uncensoredReadyRef = useRef(false);
+  const pendingUncensoredModelRef = useRef<
+    (ModelReasoningPickerSelection & { close: boolean }) | null
+  >(null);
+  useEffect(
+    () => () => {
+      uncensoredReqRef.current += 1;
+      pendingUncensoredModelRef.current = null;
+    },
+    [],
+  );
+
+  const commitModelSelect = useCallback(
+    (selection: ModelReasoningPickerSelection & { close: boolean }) => {
+      if (selection.close) setOpen(false);
       if (onSelectModel) {
         // Same provider: send no level, so an unpicked one stays unset (#656).
         onSelectModel({
-          providerId: activeProviderId,
-          model,
-          ...(isPreviewing
-            ? {
-                reasoningLevel: resolveModelReasoningLevel(
-                  [
-                    ...(previewQuery.data?.models ?? []),
-                    ...(previewQuery.data?.selectedOnlyModels ?? []),
-                  ].find((candidate) => candidate.model === model) ??
-                    previewSelection?.activeModel,
-                  reasoningValue,
-                ),
-              }
+          providerId: selection.providerId,
+          model: selection.model,
+          ...(selection.reasoningLevel !== undefined
+            ? { reasoningLevel: selection.reasoningLevel }
             : {}),
         });
       } else {
-        onModelChange(model);
+        onModelChange(selection.model);
       }
       setPreviewProviderId(null);
     },
+    [onModelChange, onSelectModel],
+  );
+
+  const handleModelSelect = useCallback(
+    (model: string, close = true) => {
+      if (previewSelectionBlocked || lockModelSelection) return;
+      const selection: ModelReasoningPickerSelection & { close: boolean } = {
+        providerId: activeProviderId,
+        model,
+        close,
+        ...(isPreviewing
+          ? {
+              reasoningLevel: resolveModelReasoningLevel(
+                [
+                  ...(previewQuery.data?.models ?? []),
+                  ...(previewQuery.data?.selectedOnlyModels ?? []),
+                ].find((candidate) => candidate.model === model) ??
+                  previewSelection?.activeModel,
+                reasoningValue,
+              ),
+            }
+          : {}),
+      };
+      if (
+        activeProviderId !== "uncensored" ||
+        uncensoredReadyRef.current ||
+        macIsOff()
+      ) {
+        commitModelSelect(selection);
+        return;
+      }
+      const reqId = ++uncensoredReqRef.current;
+      void checkUncensoredGate().then((result) => {
+        if (uncensoredReqRef.current !== reqId) return;
+        if (result === "ready") {
+          uncensoredReadyRef.current = true;
+          commitModelSelect(selection);
+        } else {
+          pendingUncensoredModelRef.current = selection;
+          setOpen(false);
+          setUncensoredGate(result);
+        }
+      });
+    },
     [
       activeProviderId,
+      commitModelSelect,
       isPreviewing,
-      onModelChange,
-      onSelectModel,
+      lockModelSelection,
       previewQuery.data,
       previewSelection,
-      lockModelSelection,
       previewSelectionBlocked,
       reasoningValue,
     ],
   );
 
-  const [uncensoredGate, setUncensoredGate] = useState<UncensoredGateState | null>(null);
-  const uncensoredReqRef = useRef(0);
-  const uncensoredReadyRef = useRef(false);
   const applyProviderSelect = useCallback(
     (providerId: string, forcePreview = false) => {
       onSelectedProviderChange?.(providerId);
@@ -720,23 +855,35 @@ export function ModelReasoningPicker({
   );
   const handleProviderSelect = useCallback(
     (providerId: string) => {
+      const alreadyActive = providerId === activeProviderId;
+      if (
+        alreadyActive &&
+        (providerId !== "uncensored" || uncensoredReadyRef.current)
+      ) {
+        return;
+      }
       const reqId = ++uncensoredReqRef.current;
+      pendingUncensoredModelRef.current = null;
       if (providerId !== "uncensored") {
         applyProviderSelect(providerId);
+        return;
+      }
+      if (macIsOff()) {
+        if (!alreadyActive) applyProviderSelect(providerId);
         return;
       }
       void checkUncensoredGate().then((result) => {
         if (uncensoredReqRef.current !== reqId) return;
         if (result === "ready") {
           uncensoredReadyRef.current = true;
-          applyProviderSelect(providerId);
+          if (!alreadyActive) applyProviderSelect(providerId);
         } else {
           setOpen(false);
           setUncensoredGate(result);
         }
       });
     },
-    [applyProviderSelect],
+    [activeProviderId, applyProviderSelect],
   );
 
   const handleReasoningSelect = useCallback(
@@ -1115,6 +1262,46 @@ export function ModelReasoningPicker({
     </Button>
   );
 
+  const handleOpenChange = useCallback((nextOpen: boolean) => {
+    if (!nextOpen) uncensoredReqRef.current += 1;
+    setOpen(nextOpen);
+  }, []);
+
+  const uncensoredDialog = (
+    <UncensoredGateDialog
+      gate={uncensoredGate}
+      inRouter={inRouter}
+      onClose={() => {
+        pendingUncensoredModelRef.current = null;
+        setUncensoredGate(null);
+      }}
+      onGateChange={setUncensoredGate}
+      onConfirmed={() => {
+        uncensoredReadyRef.current = true;
+        setUncensoredGate(null);
+        const pending = pendingUncensoredModelRef.current;
+        pendingUncensoredModelRef.current = null;
+        if (pending) {
+          commitModelSelect(pending);
+          return;
+        }
+        setOpen(true);
+        if (selectedProviderId !== "uncensored") {
+          applyProviderSelect("uncensored", true);
+        }
+      }}
+    />
+  );
+
+  const antigravityCloudDialog =
+    agyCloudMode === null ? null : (
+      <AntigravityCloudDialog
+        mode={agyCloudMode}
+        onClose={() => setAgyCloudMode(null)}
+        onConnected={() => setOpen(true)}
+      />
+    );
+
   const renderSplit = (modelPart: ReactNode) => (
     <div
       className={cn(
@@ -1124,18 +1311,8 @@ export function ModelReasoningPicker({
     >
       {modelPart}
       {providerLogin.drawer}
-      <UncensoredGateDialog
-        gate={uncensoredGate}
-        inRouter={inRouter}
-        onClose={() => setUncensoredGate(null)}
-        onGateChange={setUncensoredGate}
-        onConfirmed={() => {
-          uncensoredReadyRef.current = true;
-          setUncensoredGate(null);
-          setOpen(true);
-          applyProviderSelect("uncensored", true);
-        }}
-      />
+      {uncensoredDialog}
+      {antigravityCloudDialog}
       {showEffortControl ? (
         <>
           <span aria-hidden className="h-4 w-px shrink-0 bg-foreground/10" />
@@ -1183,7 +1360,7 @@ export function ModelReasoningPicker({
       MODEL_SEARCH_MIN_OPTIONS;
 
   const popover = (
-    <Popover open={open} onOpenChange={setOpen} modal={modal}>
+    <Popover open={open} onOpenChange={handleOpenChange} modal={modal}>
       <PopoverTrigger asChild>{customTrigger ?? trigger}</PopoverTrigger>
       <PopoverContent
         align={align}
@@ -1317,14 +1494,12 @@ export function ModelReasoningPicker({
                           ? { onBack: () => setShowLocalInstaller(false) }
                           : activeProvider?.signInCommand
                             ? {
-                                onSignIn: () => {
-                                  setOpen(false);
-                                  loginProviderId.current = activeProviderId;
-                                  providerLogin.start(
+                                onSignIn: () =>
+                                  signIn(
+                                    activeProviderId,
                                     activeProvider.signInCommand!,
                                     activeProviderLabel,
-                                  );
-                                },
+                                  ),
                               }
                             : {})}
                       />
@@ -1350,6 +1525,7 @@ export function ModelReasoningPicker({
                           const next = navRows[index + 1];
                           const endsLocalModels =
                             option.localOnly === true &&
+                            !mostUsed.includes(option.value) &&
                             next !== undefined &&
                             !(next.kind === "model" && next.option.localOnly);
                           return (
@@ -1363,6 +1539,8 @@ export function ModelReasoningPicker({
                                   activeBrandPrefix,
                                 )}
                                 qualifier={option.routeProviderId}
+                                parameterCount={option.parameterCount}
+                                modelInfo={option.modelInfo}
                                 local={option.localOnly === true}
                                 selected={
                                   !isPreviewing && option.value === modelValue
@@ -1414,25 +1592,33 @@ export function ModelReasoningPicker({
                           ? {}
                           : {
                               signInCommand: activeProvider.signInCommand,
-                              onSignIn: () => {
-                                setOpen(false);
-                                loginProviderId.current = activeProviderId;
-                                providerLogin.start(
+                              onSignIn: () =>
+                                signIn(
+                                  activeProviderId,
                                   activeProvider.signInCommand!,
                                   activeProviderLabel,
-                                );
-                              },
+                                ),
                             })}
                         {...(activeProvider?.signInHint === undefined
                           ? {}
                           : { signInHint: activeProvider.signInHint })}
+                        {...(activeProvider?.cloudSignIn
+                          ? {
+                              onAntigravityCloudSignIn: (mode) => {
+                                setOpen(false);
+                                setAgyCloudMode(mode);
+                              },
+                            }
+                          : {})}
+                        hideLocalOnly={hideLocalOnly}
                         onDownloaded={(modelId) => handleModelSelect(modelId)}
                       />
                     )}
                   </div>
                 )}
 
-                {!lockModelSelection &&
+                {!hideLocalOnly &&
+                !lockModelSelection &&
                 !activeModelIsLoading &&
                 hasActiveModelOptions &&
                 !showLocalInstaller &&
@@ -1503,7 +1689,16 @@ export function ModelReasoningPicker({
       </PopoverContent>
     </Popover>
   );
-  return customTrigger ? popover : renderSplit(popover);
+  return customTrigger ? (
+    <>
+      {popover}
+      {providerLogin.drawer}
+      {uncensoredDialog}
+      {antigravityCloudDialog}
+    </>
+  ) : (
+    renderSplit(popover)
+  );
 }
 
 /** One bolt for Fast, two for Ultra Fast. */
@@ -1573,6 +1768,8 @@ function ResetBrowseStateOnContentUnmount({
 function MenuRowButton({
   label,
   qualifier,
+  parameterCount,
+  modelInfo,
   selected,
   disabled = false,
   onClick,
@@ -1583,6 +1780,8 @@ function MenuRowButton({
 }: {
   label: string;
   qualifier?: string;
+  parameterCount?: string;
+  modelInfo?: ModelInfo;
   /** A model on this computer: marked green so it stands out. */
   local?: boolean;
   selected: boolean;
@@ -1595,6 +1794,16 @@ function MenuRowButton({
   const { hoverProps } = useMenuItemHover();
   const isCompactViewport = useIsCompactViewport();
   const { base, tag } = splitModelLabelTag(label);
+  const checkIcon = (
+    <Icon
+      name="Check"
+      className={cn(
+        COARSE_POINTER_ICON_SIZE_SHRINK_CLASS,
+        isCompactViewport ? "text-muted-foreground" : "text-foreground",
+        selected ? "opacity-100" : "opacity-0",
+      )}
+    />
+  );
   return (
     <button
       type="button"
@@ -1604,7 +1813,7 @@ function MenuRowButton({
       aria-selected={role === "option" ? Boolean(isActive) : undefined}
       onClick={onClick}
       className={cn(
-        "relative flex w-full cursor-default select-none items-center justify-between gap-3 px-2 text-xs outline-none hover:bg-state-hover hover:text-foreground",
+        "group/row relative flex w-full cursor-default select-none items-center justify-between gap-3 px-2 text-xs outline-none hover:bg-state-hover hover:text-foreground",
         LIST_HOVER_TRANSITION,
         MENU_ITEM_LAST_HOVERED_CLASS,
         isActive && "bg-state-active text-foreground",
@@ -1616,8 +1825,8 @@ function MenuRowButton({
       {...hoverProps}
     >
       <span
-        className="truncate"
-        title={qualifier ? `${label} · ${qualifier}` : label}
+        className="min-w-0 truncate"
+        title={[label, qualifier, parameterCount].filter(Boolean).join(" · ")}
       >
         {local ? (
           <span
@@ -1635,14 +1844,25 @@ function MenuRowButton({
           <span className="ml-1.5 text-subtle-foreground">{qualifier}</span>
         ) : null}
       </span>
-      <Icon
-        name="Check"
-        className={cn(
-          COARSE_POINTER_ICON_SIZE_SHRINK_CLASS,
-          isCompactViewport ? "text-muted-foreground" : "text-foreground",
-          selected ? "opacity-100" : "opacity-0",
-        )}
-      />
+      {parameterCount || modelInfo ? (
+        <span className="flex shrink-0 items-center gap-1.5">
+          {parameterCount ? (
+            <span className="tabular-nums text-[11px] text-subtle-foreground/80">
+              {parameterCount}
+            </span>
+          ) : null}
+          {modelInfo ? (
+            <ModelInfoHoverTrigger
+              title={base}
+              info={modelInfo}
+              compact={isCompactViewport}
+            />
+          ) : null}
+          {checkIcon}
+        </span>
+      ) : (
+        checkIcon
+      )}
     </button>
   );
 }

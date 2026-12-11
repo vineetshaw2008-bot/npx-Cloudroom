@@ -13,6 +13,7 @@ import {
 import {
   HARNESS_SWITCH_CONTINUE_TEXT,
   THREAD_HARNESS_SWITCH_OPERATION,
+  THREAD_MODEL_SELECTION_OPERATION,
   threadScope,
   type PromptInput,
   type ReasoningLevel,
@@ -29,12 +30,14 @@ import {
   cloudroom,
   isCloudThread,
 } from "../cloudroom/commands.js";
+import { normalizeCloudProvider } from "../cloudroom/events.js";
 import { telemetryErrorCode } from "../cloudroom/protocol.js";
 import { scrub } from "../cloudroom/setup-telemetry.js";
 import { teleportBlocked } from "../cloudroom/store.js";
 import { emitPluginMessageCancelled } from "../plugins/plugin-thread-events.js";
 import { storeAttachment } from "../projects/attachments.js";
 import { resolveDeferredFirstTurnContext } from "./deferred-first-turn-context.js";
+import { findLatestJournalContextClearSequence } from "./history-timeline.js";
 import { withThreadContextClearGuard } from "./thread-context-mutation-guard.js";
 import {
   appendThreadEvent,
@@ -184,10 +187,19 @@ async function switchThenResend(
   replyBy: number,
   run: SwitchRun,
 ): Promise<HarnessSwitchResend | null> {
+  // A Cloud thread whose start failed resends its own first message on the new agent; a nudge would come after it.
+  let restarted = false;
   const from = await withThreadContextClearGuard(threadId, async () => {
     if (run.late) throw switchTimeout();
     const thread = requireSwitchableThread(deps, threadId);
     run.cloud = isCloudThread(thread);
+    if (run.cloud) {
+      const providerId = normalizeCloudProvider(
+        target.providerId,
+        target.model,
+      );
+      if (providerId) target = { ...target, providerId };
+    }
     const unstartedLocalFork =
       !run.cloud &&
       thread.originKind === "fork" &&
@@ -206,8 +218,24 @@ async function switchThenResend(
             thread.projectId,
             history,
           );
+      // An unstarted side chat gets no "Switched from" divider, only the hidden note a model pick writes, which tells
+      // its queue that rows saved before it hold the old agent's model (#4018).
       if (unstartedLocalFork && seed.length === 0) {
-        return () => {};
+        return (tx: DbTransaction) => {
+          appendThreadEventInTransaction(tx, {
+            threadId,
+            environmentId: thread.environmentId,
+            type: "system/operation",
+            scope: threadScope(),
+            data: {
+              operation: THREAD_MODEL_SELECTION_OPERATION,
+              operationId: createEventId(),
+              status: "completed",
+              message: `Selected ${target.model} for the next turn.`,
+              metadata: { from: thread.providerId, to: target.providerId },
+            },
+          });
+        };
       }
       return (tx: DbTransaction) => {
         appendThreadEventInTransaction(tx, {
@@ -233,7 +261,7 @@ async function switchThenResend(
       };
     };
     if (run.cloud) {
-      await cloudroom(deps).switchHarness(
+      restarted = await cloudroom(deps).switchHarness(
         thread,
         { ...target, reasoningLevel: target.reasoningLevel ?? null },
         prepare,
@@ -288,6 +316,7 @@ async function switchThenResend(
     projectId: from.projectId,
   });
   if (!options.resend) return null;
+  if (restarted) return { delivery: "starting" };
   run.step = "resend";
   return resendAfterSwitch(deps, threadId, replyBy, () => run.late);
 }
@@ -510,7 +539,7 @@ export function requireSwitchableThread(
 }
 
 export async function historySeed(
-  deps: Pick<LoggedPendingInteractionWorkSessionDeps, "config" | "db">,
+  deps: Pick<LoggedPendingInteractionWorkSessionDeps, "config" | "db" | "historyStore">,
   thread: Thread,
   intro: string,
   projectId = thread.projectId,
@@ -526,14 +555,15 @@ export async function historySeed(
 
 /** The thread's message events since its last context clear. */
 function historyRows(
-  deps: Pick<LoggedPendingInteractionWorkSessionDeps, "db">,
+  deps: Pick<LoggedPendingInteractionWorkSessionDeps, "db" | "historyStore">,
   thread: Thread,
 ): ReturnType<typeof threadMessageRows> {
-  const after =
-    getLatestCompletedThreadContextClearSequence(deps.db, {
-      threadId: thread.id,
-    }) ?? undefined;
-  return threadMessageRows(deps.db, thread.id, { after });
+  const after = deps.historyStore?.hasHistory(thread.id)
+    ? (findLatestJournalContextClearSequence(deps.db, thread.id, deps.historyStore) ?? undefined)
+    : (getLatestCompletedThreadContextClearSequence(deps.db, {
+        threadId: thread.id,
+      }) ?? undefined);
+  return threadMessageRows(deps.db, thread.id, { after }, deps.historyStore);
 }
 
 /** The conversation so far, as hidden input for a fresh session: a short note with the latest messages, plus the full history as a file. */

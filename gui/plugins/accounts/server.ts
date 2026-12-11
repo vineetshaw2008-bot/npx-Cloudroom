@@ -53,11 +53,17 @@ import {
   placeAgyLogin,
   readAgyLogin,
   readFreshAgyOAuth,
+  readOwnAgyLogin,
 } from "./src/antigravity.js";
 import { afterUsage, limitMark, limitMarkSchema } from "./src/limit-mark.js";
 import { limitedThreads } from "./src/limited-threads.js";
 import { accountTelemetry, errorCode, type AddKind } from "./src/telemetry.js";
-import { prepareProfile, releaseProfile, startMcpSync } from "./src/profile.js";
+import {
+  newProfile,
+  prepareProfile,
+  releaseProfile,
+  startMcpSync,
+} from "./src/profile.js";
 import { SignInAgainError, type Secret, type SignedIn } from "./src/tokens.js";
 
 const USAGE_EVERY_MS = 5 * 60_000;
@@ -733,8 +739,9 @@ export default async function plugin(room: RoomPluginApi) {
   const syncAgyFile = async (clear = false) => {
     const id = current("acp-antigravity");
     const grants = await agyGrants();
+    // Runs in agyQueue: removing an account waits for it before deleting the account's HOME.
     await placeAgyLogin(
-      clear || id === LOCAL ? null : await readAgy(id),
+      clear || id === LOCAL ? null : await readOwnAgyLogin(agyHome(id)),
       grants,
       undefined,
       agyBackup,
@@ -1152,9 +1159,12 @@ export default async function plugin(room: RoomPluginApi) {
       ]);
     }
     const needsCloud = macNeedsCloud();
-    return rows("claude-code", mac?.email ?? null, macLogin()).map((row) =>
-      row.id === LOCAL && needsCloud ? { ...row, needsSignIn: true } : row,
-    );
+    const macRemote = macCloudReady();
+    return rows("claude-code", mac?.email ?? null, macLogin()).map((row) => ({
+      ...row,
+      ...(row.id === LOCAL && needsCloud ? { needsSignIn: true } : {}),
+      remoteReady: row.id === LOCAL ? macRemote : true,
+    }));
   };
   // "This Mac" is the Mac's own Cursor login and stays selectable: Cloud then uses a copy of it, as before accounts.
   const cursorView = async (): Promise<AccountView[]> => {
@@ -1408,6 +1418,44 @@ export default async function plugin(room: RoomPluginApi) {
       throw new Error("This machine's own login can't be changed here.");
     return id;
   };
+  const sameEmail = (a: string | null | undefined, b: string | null | undefined) =>
+    a != null && b != null && a.trim().toLowerCase() === b.trim().toLowerCase();
+
+  const claudeMismatch = (expected: string | null, got: string | null) =>
+    new Error(
+      got && expected && !sameEmail(got, expected)
+        ? `Signed in as ${got}, expected ${expected}. Click Switch account at the bottom of Claude's page or open the link in a private window.`
+        : `That is a different Claude account. Click Switch account at the bottom of Claude's page or open the link in a private window, then sign in with ${expected ?? "this account's email"}.`,
+    );
+
+  // Checks that a full login matches the row being re-signed in: runs after Step 1 (before Tab 2) and re-checks on save.
+  const assertTargetMatch = async (
+    existing: Stored,
+    signedIn: { email: string | null; orgId: string | null },
+    resolveLegacyOrg: boolean,
+  ) => {
+    if (!signedIn.orgId)
+      throw new Error("Couldn't confirm this account. Try again.");
+    if (existing.email && signedIn.email && !sameEmail(existing.email, signedIn.email))
+      throw claudeMismatch(existing.email, signedIn.email);
+    if (existing.email && !signedIn.email)
+      throw new Error("Couldn't confirm this account. Try again.");
+    // A revoked legacy token can't name its org; email above still guards against signing into the wrong account.
+    const before =
+      existing.org ??
+      (resolveLegacyOrg
+        ? await readSecret(existing.id)
+            .then((saved) => tokenOrganization(saved.accessToken))
+            .catch((error: unknown) =>
+              error instanceof SignInAgainError ? signedIn.orgId : null,
+            )
+        : signedIn.orgId);
+    if (!before)
+      throw new Error("Couldn't confirm this account. Try again.");
+    if (before !== signedIn.orgId)
+      throw claudeMismatch(existing.email, signedIn.email);
+  };
+
   // Both sign-ins must be the same account: the full login runs Local threads, the one-year token runs Cloud.
   const save = async (state: Adding, token: string) => {
     const account = state.account!;
@@ -1416,36 +1464,24 @@ export default async function plugin(room: RoomPluginApi) {
         "Both sign-ins must use the same Claude account. Start again.",
       );
     const secret = { ...claudeSecret(token), issuedAt: Date.now() };
-    const existing =
-      accounts.find((entry) => entry.id === state.replace) ??
-      accounts.find(
-        (entry) =>
-          entry.provider === "claude-code" &&
-          entry.org === account.orgId &&
-          entry.email === account.email,
-      );
+    const existing = state.replace
+      ? accounts.find(
+          (entry) => entry.provider === "claude-code" && entry.id === state.replace,
+        )
+      : accounts.find(
+          (entry) =>
+            entry.provider === "claude-code" &&
+            entry.org === account.orgId &&
+            sameEmail(entry.email, account.email),
+        );
+    if (state.replace && !existing)
+      throw new Error("This account is no longer connected.");
     if (!existing)
       return add(
         { email: account.email, plan: account.plan, accountKey: null, secret },
         { profile: state.profile, org: account.orgId, tier: account.tier },
       );
-    // A revoked token can't name its account; anything else unconfirmed keeps the saved login.
-    const before =
-      existing.org ??
-      (await readSecret(existing.id)
-        .then((saved) => tokenOrganization(saved.accessToken))
-        .catch((error: unknown) =>
-          error instanceof SignInAgainError ? account.orgId : null,
-        ));
-    if (!before)
-      throw new Error("Couldn't confirm this account. Try again.");
-    if (
-      before !== account.orgId ||
-      (existing.org && existing.email !== account.email)
-    )
-      throw new Error(
-        `That is a different Claude account. Sign out of claude.ai or open the link in a private window, then sign in with ${existing.email ?? "this account's email"}.`,
-      );
+    await assertTargetMatch(existing, account, !state.replace);
     const old = existing.profile;
     await writeSecret(existing.id, secret);
     existing.email = account.email;
@@ -1684,10 +1720,19 @@ export default async function plugin(room: RoomPluginApi) {
       return started;
     }
     const replace = input?.id ? stored(input.id) : null;
-    const profile = randomUUID();
+    const target = replace
+      ? accounts.find(
+          (entry) => entry.provider === "claude-code" && entry.id === replace,
+        )
+      : null;
+    if (replace && !target)
+      throw new Error("This account is no longer connected.");
+    const profile = await newProfile(profilesDir, (name) =>
+      stillNamed("profile", name),
+    );
     try {
       await prepareProfile(profilePath(profile));
-      const started = await claudeLogin.start(profilePath(profile));
+      const started = await claudeLogin.start(profilePath(profile), target?.email);
       adding.set(started.sessionId, {
         login: started.sessionId,
         profile,
@@ -2008,15 +2053,22 @@ export default async function plugin(room: RoomPluginApi) {
           }
           if (!state.account) {
             const signedIn = await profileAccount(profilePath(state.profile!));
-            // A plain add of an account already here would only refresh it, and no row appears (#2547).
-            if (
-              !state.replace &&
+            if (state.replace) {
+              const target = accounts.find(
+                (entry) =>
+                  entry.provider === "claude-code" && entry.id === state.replace,
+              );
+              if (!target)
+                throw new Error("This account is no longer connected.");
+              await assertTargetMatch(target, signedIn, true);
+            } else if (
+              // A plain add of an account already here would only refresh it, and no row appears (#2547).
               accounts.some(
                 (entry) =>
                   entry.provider === "claude-code" &&
                   signedIn.orgId !== null &&
                   entry.org === signedIn.orgId &&
-                  entry.email === signedIn.email,
+                  sameEmail(entry.email, signedIn.email),
               )
             )
               throw new Error(
@@ -2202,6 +2254,16 @@ export default async function plugin(room: RoomPluginApi) {
     },
   );
 
+  const claudeTokenEnv = (
+    token: string,
+    plan: string | null | undefined,
+    reason: string,
+  ) => [
+    { name: "CLAUDE_CODE_OAUTH_TOKEN", value: token, reason },
+    { name: "CLAUDE_CODE_SUBSCRIPTION_TYPE", value: plan ?? "", reason },
+    { name: "ANTHROPIC_API_KEY", value: "", reason },
+  ];
+
   room.providers.experimental_contributeEnv(
     "claude-code",
     async (context: { threadId?: string; hostId?: string }) => {
@@ -2210,23 +2272,36 @@ export default async function plugin(room: RoomPluginApi) {
       const id = current("claude-code");
       noteThreadAccount(threadId, "claude-code", id);
       const account = accounts.find((entry) => entry.id === id);
-      const reason = `Cloudroom account ${account?.email ?? account?.id}`;
-      // An account's one-year token works on any machine, so it never waits for host-id (#2758).
-      const secret =
-        account && !account.profile
-          ? await readSecret(account.id).catch(() => null)
-          : null;
-      if (secret) {
-        noteOwnLogin(threadId, false);
-        return [
-          { name: "CLAUDE_CODE_OAUTH_TOKEN", value: secret.accessToken, reason },
-          { name: "ANTHROPIC_API_KEY", value: "", reason },
-        ];
+      const reason = `Cloudroom account ${account?.email ?? account?.id ?? mac?.email ?? LOCAL}`;
+      // A token-only account works on any machine, so it never waits for host-id (#2758).
+      if (account && !account.profile) {
+        const secret = await readSecret(account.id).catch(() => null);
+        if (secret) {
+          noteOwnLogin(threadId, false);
+          return claudeTokenEnv(secret.accessToken, account.plan, reason);
+        }
+        noteOwnLogin(threadId, await onAnotherMachine(context.hostId));
+        room.log.warn(`Claude account ${account.id}: its saved token can't be read`);
+        return [];
       }
-      // Another machine runs on its own login: the account's folder exists only on this computer (#531).
+      // Remote machines lack this computer's profile folders, so send the saved 1-year token instead.
       const remote = await onAnotherMachine(context.hostId);
-      noteOwnLogin(threadId, remote);
-      if (account?.profile && !remote) {
+      if (remote) {
+        const tokenId = account ? account.id : macCloudReady() ? LOCAL : null;
+        const secret = tokenId ? await readSecret(tokenId).catch(() => null) : null;
+        if (secret) {
+          noteOwnLogin(threadId, false);
+          return claudeTokenEnv(
+            secret.accessToken,
+            account ? account.plan : macCloud?.plan,
+            reason,
+          );
+        }
+        noteOwnLogin(threadId, true);
+        return [];
+      }
+      noteOwnLogin(threadId, false);
+      if (account?.profile) {
         const profile = profilePath(account.profile);
         await prepareProfile(profile).catch((error: unknown) =>
           room.log.warn(
@@ -2246,9 +2321,6 @@ export default async function plugin(room: RoomPluginApi) {
           { name: "ANTHROPIC_API_KEY", value: "", reason },
         ];
       }
-      // Otherwise this turn silently runs on this computer's own login, and only this plugin knows why (#1190).
-      if (account && !account.profile)
-        room.log.warn(`Claude account ${account.id}: its saved token can't be read`);
       return [];
     },
   );

@@ -8,7 +8,7 @@ import {
   makeTurnFailedEvent,
 } from "@cloudroom/plugin-sdk/testing";
 import plugin from "./server.js";
-import { AntigravityLogin } from "./src/antigravity.js";
+import { AntigravityLogin, readAgyLogin } from "./src/antigravity.js";
 
 const dirs: string[] = [];
 afterEach(() =>
@@ -59,10 +59,16 @@ it.each([
     limited: ["claude-code:a"],
   },
   {
-    name: "turn on another machine, which runs on its own login (#531)",
-    target: "machine",
+    name: "turn on another machine with no saved token, which runs on its own login (#531)",
+    target: "machine-own",
     ranOnA: true,
     limited: [],
+  },
+  {
+    name: "turn on another machine with a profile account that gets A's saved one-year token",
+    target: "machine",
+    ranOnA: true,
+    limited: ["claude-code:a"],
   },
   {
     name: "turn on another machine that got A's one-year token",
@@ -96,14 +102,15 @@ it.each([
     },
   });
   await fs.writeFile(path.join(dataDir, "host-id"), "h\n");
-  // A has a one-year token; on another machine it also has a folder, except in the token row.
+  // A has a saved one-year token except in the machine-own row; profile rows also have a local folder.
   const secrets = path.join(dataDir, "plugins", "accounts", "secrets");
   await fs.mkdir(secrets, { recursive: true });
-  await fs.writeFile(
-    path.join(secrets, "a.json"),
-    JSON.stringify({ accessToken: "t", refreshToken: "", expiresAt: null }),
-  );
-  const profile = ["machine", "machine-cloud"].includes(target) ? "pa" : null;
+  if (target !== "machine-own")
+    await fs.writeFile(
+      path.join(secrets, "a.json"),
+      JSON.stringify({ accessToken: "t", refreshToken: "", expiresAt: null }),
+    );
+  const profile = ["machine", "machine-own", "machine-cloud"].includes(target) ? "pa" : null;
   await bb.storage.kv.set("accounts:v1", [
     { ...account("a"), profile },
     account("b"),
@@ -145,6 +152,16 @@ it.each([
     limited,
   );
 });
+
+it(
+  "Antigravity rejects a malformed token file with many braces without hanging",
+  { timeout: 1_000 },
+  () => {
+    expect(() => readAgyLogin("}".repeat(1_000_000))).toThrow(
+      "saved Antigravity login can't be read",
+    );
+  },
+);
 
 // If agy's Keychain fallback or an SSH login overwrites ~/.gemini/antigravity-cli/antigravity-oauth-token while an
 // added account is active, Cloudroom backs it up, places the selected account back, and restores the backup on This Mac.
@@ -208,6 +225,13 @@ it("Antigravity self-heals when a foreign token overwrites the shared file and r
       provider: "acp-antigravity",
       id: "b",
     });
+    // agy rewrites in place, so two refreshes at once can leave a longer login's tail after this one (#3996): still
+    // ours, so cut clean for agy and never backed up as another login (the restore below gets This Mac's).
+    await fs.appendFile(file(dataDir), 'ken_email":"b@example.com"}');
+    await turn("after-tail");
+    expect(await fs.readFile(file(dataDir), "utf8")).toBe(
+      login("grant-b", "b@example.com"),
+    );
     // Simulate agy falling back from Keychain and overwriting the shared file with This Mac's token.
     await fs.writeFile(file(dataDir), login("grant-mac", "mac@example.com"));
     const env = await turn("after-clobber");
@@ -283,10 +307,31 @@ it("Antigravity fails closed with ProviderLoginError when the selected account l
     expect(thrown).toBeInstanceOf(Error);
     expect((thrown as Error).name).toBe("ProviderLoginError");
     expect((thrown as Error).message).toContain("b@example.com");
+    expect((thrown as Error).message).toContain("login can't be read");
     const listed = (await harness.callRpc("accounts.list", {
       provider: "acp-antigravity",
     })) as Array<{ id: string; error: string | null }>;
     expect(listed.find((entry) => entry.id === "b")?.error).toBeTruthy();
+    // A tail a longer login left after this one (agy rewrites in place) is cut off, in the account's own file too.
+    // A login that really is broken still says so plainly, never a JSON.parse position (#3996).
+    const turn = (threadId: string) =>
+      harness.resolveProviderEnv("acp-antigravity", {
+        threadId,
+        projectId: "p",
+        hostId: "h",
+      });
+    const token = ".gemini/antigravity-cli/antigravity-oauth-token";
+    const own = path.join(dataDir, "plugins/accounts/antigravity/b", token);
+    const login = JSON.stringify({
+      token: { access_token: "fake", refresh_token: "grant-b" },
+    });
+    await fs.mkdir(path.dirname(own), { recursive: true });
+    await fs.writeFile(own, `${login}ant-b"}}`);
+    await turn("t2");
+    expect(await fs.readFile(own, "utf8")).toBe(login);
+    expect(await fs.readFile(path.join(dataDir, token), "utf8")).toBe(login);
+    await fs.writeFile(own, login.slice(0, 30));
+    await expect(turn("t3")).rejects.toThrow("login can't be read");
   } finally {
     vi.unstubAllEnvs();
   }
@@ -1356,6 +1401,109 @@ it("This Mac's Codex bars read this computer's own login, never the saved accoun
     ]);
   } finally {
     await harness.dispose();
+    vi.unstubAllEnvs();
+  }
+});
+
+// Sign in again passes --email (falling back if the CLI rejects it), catches a wrong account right after Step 1
+// before opening Tab 2 (setup-token), and blocks overwriting a revoked legacy account that lacks a saved org.
+it("Claude Sign in again stops after Step 1 on wrong account, guards revoked legacy rows, and falls back if --email fails", async () => {
+  const dataDir = await fs.mkdtemp(path.join(os.tmpdir(), "accounts-test-"));
+  dirs.push(dataDir);
+  const bin = path.join(dataDir, "bin");
+  await fs.mkdir(bin, { recursive: true });
+  const argsLog = path.join(dataDir, "claude-args.log");
+  const rejectEmailFlag = path.join(dataDir, "reject-email");
+  const fakeClaude = path.join(bin, "claude");
+  await fs.writeFile(
+    fakeClaude,
+    `#!/bin/sh
+printf '%s\\n' "$*" >> "${argsLog}"
+if [ "$1" = "auth" ] && [ "$2" = "login" ]; then
+  if [ -f "${rejectEmailFlag}" ] && printf '%s' "$*" | grep -q -- '--email'; then
+    echo "error: unknown option '--email'" >&2
+    exit 1
+  fi
+  "$BROWSER" "https://claude.ai/oauth/authorize?code=true&state=test"
+  sleep 0.4
+  echo "Login successful"
+  exit 0
+fi
+if [ "$1" = "auth" ] && [ "$2" = "status" ]; then
+  printf '{"loggedIn":true,"email":"wrong@example.com","orgId":"org_wrong","subscriptionType":"max","planTier":"max_20x"}\\n'
+  exit 0
+fi
+if [ "$1" = "setup-token" ]; then
+  "$BROWSER" "https://claude.ai/oauth/authorize?code=true&step=2"
+  exit 0
+fi
+exit 0
+`,
+    { mode: 0o755 },
+  );
+  vi.stubEnv("PATH", `${bin}${path.delimiter}${process.env.PATH}`);
+  vi.stubEnv("HOME", dataDir);
+  vi.stubEnv("CLAUDE_CONFIG_DIR", path.join(dataDir, "native"));
+  const secrets = path.join(dataDir, "plugins", "accounts", "secrets");
+  await fs.mkdir(secrets, { recursive: true });
+  await fs.writeFile(
+    path.join(secrets, "legacy.json"),
+    JSON.stringify({ accessToken: "revoked", refreshToken: "", expiresAt: null }),
+  );
+  vi.stubGlobal("fetch", async () => new Response(null, { status: 401 }));
+  const { bb, harness } = createFakePluginHost({ pluginId: "accounts", dataDir });
+  await bb.storage.kv.set("accounts:v1", [
+    { ...account("modern"), email: "right@example.com", org: "org_right", profile: "p1" },
+    { ...account("legacy"), email: "legacy@example.com", org: null, profile: null },
+  ]);
+  await bb.storage.kv.set("order:v1", { "claude-code": ["modern", "legacy"] });
+  try {
+    await plugin(bb);
+    // 1. Modern account: --email passed, wrong account caught immediately after Step 1, setup-token never runs.
+    const modern = (await harness.callRpc("claude.start", { id: "modern" })) as {
+      sessionId: string;
+    };
+    let polled: { status: string; message: string | null; authorizeUrl?: string | null } = {
+      status: "pending",
+      message: null,
+    };
+    await vi.waitFor(async () => {
+      polled = (await harness.callRpc("claude.poll", {
+        sessionId: modern.sessionId,
+      })) as typeof polled;
+      expect(polled.status).toBe("error");
+    });
+    expect(polled.message).toContain("Signed in as wrong@example.com, expected right@example.com.");
+    expect(polled.authorizeUrl).toBeNull();
+    const firstLog = await fs.readFile(argsLog, "utf8");
+    expect(firstLog).toContain("auth login --claudeai --email right@example.com");
+    expect(firstLog).not.toContain("setup-token");
+
+    // 2. Legacy account with no saved org + revoked token + CLI rejecting --email: falls back cleanly AND blocks wrong email.
+    await fs.writeFile(rejectEmailFlag, "1");
+    const legacy = (await harness.callRpc("claude.start", { id: "legacy" })) as {
+      sessionId: string;
+    };
+    await vi.waitFor(async () => {
+      polled = (await harness.callRpc("claude.poll", {
+        sessionId: legacy.sessionId,
+      })) as typeof polled;
+      expect(polled.status).toBe("error");
+    });
+    expect(polled.message).toContain("Signed in as wrong@example.com, expected legacy@example.com.");
+    const fullLog = await fs.readFile(argsLog, "utf8");
+    expect(fullLog).toContain("auth login --claudeai --email legacy@example.com");
+    expect(fullLog).toContain("auth login --claudeai\n");
+    expect(fullLog).not.toContain("setup-token");
+    // Neither account was overwritten.
+    const saved = (await bb.storage.kv.get("accounts:v1")) as { id: string; email: string }[];
+    expect(saved.map((entry) => [entry.id, entry.email])).toEqual([
+      ["modern", "right@example.com"],
+      ["legacy", "legacy@example.com"],
+    ]);
+  } finally {
+    await harness.dispose();
+    vi.unstubAllGlobals();
     vi.unstubAllEnvs();
   }
 });

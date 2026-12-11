@@ -2,13 +2,88 @@
 
 Also on [cloudroom.dev/changelog](https://www.cloudroom.dev/changelog).
 
-## 193
+## 199
 
-Kimi and Ergo join Uncensored (2026-12-07)
+Full Computer Access on Windows (2026-12-10)
 
 ### Changes
 
-- Uncensored adds Kimi K3.1 Pro and Amazon Ergo abliterated models, and new models now appear without an app update.
+- Windows gets the same Computer Access as macOS, with Read and Ask modes and guided setup.
+- "Sign in again" on a Claude account shows which email to approve and catches the wrong account right away.
+- Hover an Uncensored model to see who made it, its size, and its context window.
+- A new top-right card suggests Loops built from your recent prompts.
+- Auto-compact is now one simple choice: the agent's default or your own limit.
+- Security fixes.
+
+## 198
+
+Cloud threads reconnect right away (2026-12-10)
+
+### Changes
+
+- Skills from your claude.ai synced plugins show in the / menu and run when you pick them.
+- Sleeping Cloud threads no longer get stuck on "Reconnecting", and Retry reconnects right away.
+- The model picker lists your most-used models first.
+- On Linux, one agent running out of memory no longer closes Cloudroom, and quitting on Windows stops local model servers.
+- Security fixes.
+
+## 197
+
+Add any GitHub repo by name (2026-12-09)
+
+### Changes
+
+- Star favorite models to list them first, and drag agents in the model picker to reorder them.
+- Archived threads still show their agent and repo, faintly, at the bottom left.
+- The project picker finds older GitHub repos, and you can add any repo by owner/name.
+- Agent installs show a live timer in Settings, and Codex sign-in adds Copy link and Cancel.
+- Files over 100 MB are refused right away, and an interrupted upload says so.
+- Security fixes.
+
+## 196
+
+Idle Local threads reply again (2026-12-09)
+
+### Changes
+
+- Local threads left idle since v194 open and reply normally again.
+- Local models through Pi are more reliable, and Pi sign-in works even when pi is not on your PATH.
+- Pi and npm no longer leave stray "exec" icons in the macOS Dock.
+- Uncensored sorts models by popularity and size, and shows each model's parameter count.
+- Security fixes.
+
+## 195
+
+No more hourly app reloads (2026-12-08)
+
+### Changes
+
+- The app no longer reloads itself every hour, and typing in the message box no longer freezes.
+- Huge code blocks render in the background, and long threads and app start-up load faster.
+- Codex no longer shows a running background command after a thread finishes, or crash-loops Linux sandboxes.
+- Loop starter templates pick a model your account can run, and a failed Local clone leaves no empty folders behind.
+- Security fixes.
+
+## 194
+
+Search runs in the background (2026-12-08)
+
+### Changes
+
+- Search and chat history move out of the main app database, so big accounts stay responsive.
+- The phone app shows a loading checklist instead of a black screen while it connects.
+- The Director has one Off, Learning, and Autonomous switch, new 30-minute and 2-hour wake-ups, and switches models when one fails.
+- A dropped connection to your computer no longer freezes the app, starts ghost turns, or sends a queued message twice.
+- New Cloud threads no longer show a false "Mac unavailable" error, and stopping a new worktree mid-setup no longer breaks the next send.
+- Security fixes.
+
+## 193
+
+Kimi K3.1 Pro joins Uncensored (2026-12-07)
+
+### Changes
+
+- Uncensored adds Kimi K3.1 Pro Abliterated, and new models now appear without an app update.
 - Hermes lists each local model once, and its picker drops a Standard/Fast switch that did nothing.
 - LM Studio models that keep part of their weights in a second file now load, and adapter files no longer show up as models.
 - Local Ollama models get their full context window, and the built-in engine starts on its own and restarts cleanly.

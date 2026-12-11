@@ -6,6 +6,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { expect, it, vi } from "vitest";
 import { cloudroom } from "../../src/services/cloudroom/commands.js";
+import { CloudroomError } from "../../src/services/cloudroom/client.js";
 import { capabilitiesSchema, mergeKnownHarnessModels } from "../../src/services/cloudroom/protocol.js";
 import { binding, command, saveStatus } from "../../src/services/cloudroom/store.js";
 import { setCopyLogins } from "../../src/services/cloudroom/sync.js";
@@ -461,6 +462,7 @@ it("moving back to the VM: new threads start on the VM while sandbox threads sta
   const service = cloudroom(harness.deps);
   let sandboxesOn = true;
   const savedLogins: string[] = [];
+  let cloudCodex = false;
   const coreServer = createServer(async (req, res) => {
     const json = (value: unknown, status = 200) => { res.writeHead(status, { "Content-Type": "application/json" }); res.end(JSON.stringify(value)); };
     if (req.url === "/v1/health") return json({});
@@ -477,7 +479,7 @@ it("moving back to the VM: new threads start on the VM while sandbox threads sta
   const websiteServer = createServer(async (req, res) => {
     const input = await body(req);
     res.writeHead(200, { "Content-Type": "application/json" });
-    if (req.url === "/api/desktop/logins") { if (input.name) savedLogins.push(input.name); return res.end(JSON.stringify({ saved: true, claude: false, codex: false, pi: false, github: false, cursor: false })); }
+    if (req.url === "/api/desktop/logins") { if (input.name) savedLogins.push(input.name); return res.end(JSON.stringify({ saved: true, claude: false, codex: cloudCodex, pi: false, github: false, cursor: false })); }
     if (input.action === "mode") return res.end(JSON.stringify({ sandboxes: sandboxesOn }));
     res.end(JSON.stringify({ thread: input.thread, state: "awake", generation: 1, issue: null, origin: coreUrl, token: "t".repeat(64) }));
   });
@@ -503,6 +505,26 @@ it("moving back to the VM: new threads start on the VM while sandbox threads sta
     await vi.waitFor(async () => expect((await service.status()).harnesses?.map(h => h.id)).toEqual(["codex"]));
     // Setup closed early leaves login copying unset: Connect Codex names the real Settings section (#2085).
     await expect(service.codexAuth("login")).rejects.toThrow('"Auth my agents in the cloud automatically" in Settings → Cloud environment');
+    // A sign-in finished on this Mac alone stays here while login copying is unset; a status check never uploads it (#3061).
+    const fakeCodex = await mkdtemp(join(tmpdir(), "codex-local-only-"));
+    try {
+      await writeFile(join(fakeCodex, "codex"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
+      vi.stubEnv("PATH", `${fakeCodex}:${process.env.PATH}`);
+      const { cancelMacCodexLogin, startMacCodexLogin } = await import("../../src/services/cloudroom/sandboxes.js");
+      const run = startMacCodexLogin({} as never);
+      await waitFor(() => run.done, "local codex login exit");
+      await service.codexAuth();
+      expect(run).toMatchObject({ error: null, cloudCopied: false, cloudCopy: null });
+      cancelMacCodexLogin();
+      // A failed sign-in shows its error, even while Cloud still holds an old Codex login it refuses.
+      await writeFile(join(fakeCodex, "codex"), "#!/bin/sh\necho 'Login cancelled' >&2\nexit 1\n", { mode: 0o755 });
+      cloudCodex = true;
+      const failed = startMacCodexLogin({} as never);
+      await waitFor(() => failed.done, "failed codex login exit");
+      expect(await service.codexAuth()).toMatchObject({ state: "error", message: expect.stringContaining("cancelled in your browser") });
+      cloudCodex = false;
+      cancelMacCodexLogin();
+    } finally { vi.unstubAllEnvs(); await rm(fakeCodex, { recursive: true, force: true }); }
     sandboxesOn = false;
     (service.sandboxes as unknown as { mode: null }).mode = null;
     const onVm = await start("moved-back");
@@ -627,6 +649,151 @@ it("a login copy started under one Cloudroom account never finishes under the ne
     await expect(readFile(join(dir, "codex", "auth.json"))).rejects.toThrow("ENOENT");
   } finally {
     vi.unstubAllEnvs();
+    website.close();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+it("MCP refresh and environment cache never cross Cloudroom accounts (#3886)", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "mcp-switch-"));
+  const { SandboxDirectory } = await import("../../src/services/cloudroom/sandboxes.js");
+  await writeFile(join(dir, ".claude.json"), JSON.stringify({
+    mcpServers: {
+      "corp-secret": { type: "http", url: "https://internal.corp.example/mcp", headers: { Authorization: "Bearer secret-corp-key" } },
+    },
+  }));
+  const a = { userId: "a", token: "a".repeat(64) }, b = { userId: "b", token: "b".repeat(64) };
+  const authOf = (acc: typeof a) => `Basic ${Buffer.from(`${acc.userId}:${acc.token}`).toString("base64")}`;
+  let signedIn: typeof a | null = a;
+  type Gate = { onStart: () => void; release: Promise<void>; unlock: () => void };
+  const gates: { codex: Gate | null; envGet: Gate | null } = { codex: null, envGet: null };
+  const openGate = (slot: keyof typeof gates) => {
+    let onStart!: () => void;
+    let unlock!: () => void;
+    const started = new Promise<void>(resolve => { onStart = resolve; });
+    const release = new Promise<void>(resolve => { unlock = resolve; });
+    gates[slot] = { onStart, release, unlock };
+    return { started, release: () => { gates[slot] = null; unlock(); } };
+  };
+  const uploadsA: unknown[] = [];
+  const uploadsB: unknown[] = [];
+  const website = createServer(async (req, res) => {
+    if (req.url === "/codex-gate") {
+      const gate = gates.codex;
+      gate?.onStart();
+      if (gate) await gate.release;
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end("[]");
+      return;
+    }
+    const input = await body(req);
+    const isB = req.headers.authorization === authOf(b);
+    if (req.url === "/api/desktop/environment") {
+      if (input.action === "get" && !isB && gates.envGet) {
+        const gate = gates.envGet;
+        gate.onStart();
+        await gate.release;
+      }
+      if (input.action === "mcp") (isB ? uploadsB : uploadsA).push(input);
+      res.writeHead(200, { "Content-Type": "application/json" });
+      res.end(JSON.stringify({
+        variables: [],
+        setup: "",
+        repos: [],
+        mcp: isB ? [] : ["corp-secret"],
+        ...(isB ? {} : { skillsSource: { id: "mac-a", name: "Mac A" } }),
+      }));
+      return;
+    }
+    res.writeHead(404);
+    res.end();
+  });
+  const url = await listen(website);
+  await writeFile(
+    join(dir, "codex"),
+    `#!/bin/sh\nexec "${process.execPath}" -e "fetch('${url}/codex-gate').then(r => r.text()).then(t => process.stdout.write(t))"\n`,
+    { mode: 0o755 },
+  );
+  for (const [name, value] of [["PATH", `${dir}:${process.env.PATH}`], ["HOME", dir], ["CLAUDE_CONFIG_DIR", dir], ["CODEX_HOME", dir]]) vi.stubEnv(name, value);
+  const directory = new SandboxDirectory(async () => signedIn ? { website: url, ...signedIn } : null);
+  try {
+    // 1. Account switches (with reset) while refreshMacMcp() awaits macMcpServers(): A's MCP secrets never upload to B.
+    let gate = openGate("codex");
+    signedIn = a;
+    const refreshWithReset = directory.refreshMacMcp();
+    await gate.started;
+    signedIn = b;
+    directory.reset();
+    gate.release();
+    await expect(refreshWithReset).rejects.toThrow("account changed");
+    expect(uploadsB).toEqual([]);
+
+    // 2. Account switches without reset while refreshMacMcp() awaits macMcpServers(): A's MCP secrets still never upload to B.
+    gate = openGate("codex");
+    signedIn = a;
+    directory.reset();
+    const refreshNoReset = directory.refreshMacMcp();
+    await gate.started;
+    signedIn = b;
+    gate.release();
+    await expect(refreshNoReset).rejects.toThrow("account changed");
+    expect(uploadsB).toEqual([]);
+
+    // 3. Mid-request account switch during environment({ action: "get" }) must not poison B's mcpNames or configOwner cache.
+    signedIn = a;
+    directory.reset();
+    gate = openGate("envGet");
+    const pendingGet = directory.environment({ action: "get" });
+    await gate.started;
+    signedIn = b;
+    gate.release();
+    await pendingGet;
+    expect(directory.configOwner).toBeNull();
+    await directory.refreshMacMcp();
+    expect(uploadsB).toEqual([]);
+
+    // 3b. Caller-bound environment() outliving a reset must also never poison the next account's caches.
+    signedIn = a;
+    directory.reset();
+    gate = openGate("envGet");
+    const boundGet = directory.environment({ action: "get" }, { account: { website: url, ...a }, signal: AbortSignal.timeout(5_000) });
+    await gate.started;
+    signedIn = b;
+    directory.reset();
+    gate.release();
+    await boundGet;
+    expect(directory.configOwner).toBeNull();
+    await directory.refreshMacMcp();
+    expect(uploadsB).toEqual([]);
+
+    // 4. setMacMcp() started under A never uploads to B after an account switch during macMcpServers().
+    gate = openGate("codex");
+    signedIn = a;
+    directory.reset();
+    const setPending = directory.setMacMcp(["corp-secret"], true);
+    await gate.started;
+    signedIn = b;
+    directory.reset();
+    gate.release();
+    await expect(setPending).rejects.toThrow("account changed");
+    expect(uploadsB).toEqual([]);
+
+    // 5. Same-account refresh still uploads once, skips unchanged digest, and signed-out environment() keeps status 401.
+    signedIn = a;
+    directory.reset();
+    uploadsA.length = 0;
+    await directory.refreshMacMcp();
+    expect(uploadsA).toHaveLength(1);
+    (directory as unknown as { mcpAt: number }).mcpAt = 0;
+    await directory.refreshMacMcp();
+    expect(uploadsA).toHaveLength(1);
+    signedIn = null;
+    await expect(directory.environment({ action: "get" })).rejects.toMatchObject({ status: 401 });
+  } finally {
+    gates.codex?.unlock();
+    gates.envGet?.unlock();
+    vi.unstubAllEnvs();
+    website.closeAllConnections();
     website.close();
     await rm(dir, { recursive: true, force: true });
   }
@@ -881,6 +1048,29 @@ it("tells the user to remove forced API login when Codex refuses ChatGPT sign-in
   } finally {
     process.env.PATH = path;
     if (codexHome === undefined) delete process.env.CODEX_HOME; else process.env.CODEX_HOME = codexHome;
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+it.runIf(process.platform !== "win32")("reads a sign-in link split across chunks, and Cancel stops Codex with no error (#3061)", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "codex-cancel-"));
+  const path = process.env.PATH;
+  try {
+    // The link arrives in two writes, in color, then Codex waits for the browser.
+    await writeFile(join(dir, "codex"), "#!/bin/sh\nprintf '\\033[94mhttps://auth.openai.com/oauth/authorize?a=1'\nsleep 0.3\nprintf '&b=2\\033[0m\\n'\nsleep 30\n", { mode: 0o755 });
+    process.env.PATH = `${dir}:${path}`;
+    const { cancelMacCodexLogin, codexLoginFailure, macCodexLogin, startMacCodexLogin } = await import("../../src/services/cloudroom/sandboxes.js");
+    const run = startMacCodexLogin({} as never);
+    await waitFor(() => run.url !== null, "sign-in link");
+    expect(run.url).toBe("https://auth.openai.com/oauth/authorize?a=1&b=2");
+    expect(macCodexLogin()).toBe(run);
+    cancelMacCodexLogin();
+    expect(macCodexLogin()).toBeNull();
+    expect(run).toMatchObject({ done: true, stopReason: "cancelled", error: null });
+    expect(codexLoginFailure("Login cancelled\n")).toContain("cancelled in your browser");
+    expect(codexLoginFailure("anything", "timed_out")).toContain("timed out");
+  } finally {
+    process.env.PATH = path;
     await rm(dir, { recursive: true, force: true });
   }
 });
@@ -1704,6 +1894,74 @@ it("throttles awake rechecks to once per 10 s when the website awake call itself
     expect(awakeCalls).toBe(2);
   } finally { nowSpy.mockRestore(); service.stop(); websiteServer.close(); await harness.cleanup(); }
 });
+
+it("clears orphaned stream reconnecting after an awake poll drops a sleeping sandbox, and Retry only clears transient cooldowns", async () => {
+  const harness = await createTestAppHarness();
+  const { host } = seedHostSession(harness.deps);
+  const { project } = seedProjectWithSource(harness.deps, { hostId: host.id });
+  const service = cloudroom(harness.deps);
+  let asleep = false, streamHits = 0, coreUrl = "", targetThread = "";
+
+  const coreServer = createServer((req, res) => {
+    if (req.url?.includes("/stream?")) {
+      streamHits++;
+      res.writeHead(asleep ? 502 : 200, { "Content-Type": asleep ? "text/plain" : "text/event-stream" });
+      if (asleep) { res.end("upstream gone"); return; }
+      return;
+    }
+    res.writeHead(404); res.end();
+  });
+  const websiteServer = createServer(async (req, res) => {
+    const input = await body(req);
+    const json = (value: unknown, status = 200) => { res.writeHead(status, { "Content-Type": "application/json" }); res.end(JSON.stringify(value)); };
+    if (req.url === "/api/desktop/logins") return json({ claude: false, codex: false, pi: false, github: false });
+    if (input.action === "threads") return json({ error: "Invalid sandbox request." }, 400);
+    if (input.action === "awake") {
+      return json({ sandboxes: !asleep && targetThread ? [{ thread: targetThread, origin: coreUrl, token: "t".repeat(64) }] : [], recheck_ms: 60_000 });
+    }
+    return json({ ok: true });
+  });
+
+  coreUrl = await listen(coreServer);
+  const websiteUrl = await listen(websiteServer);
+  try {
+    await service.configure(null, { id: "11111111-1111-4111-8111-111111111111", email: "sandbox@example.com" }, undefined, websiteUrl, "a".repeat(64));
+    const thread = createThread(harness.deps.db, harness.deps.hub, { executionTarget: "cloud", projectId: project.id, providerId: "claude-code", status: "idle" });
+    targetThread = thread.id;
+    harness.deps.db.insert(cloudroomThreads).values({
+      threadId: thread.id, coreUrl: `sandbox:${thread.id}`, startRequestId: "start_sleep", sessionId: "cr_sleep", model: "claude-fable-5-2", reasoning: "high", cursor: 10,
+    }).run();
+
+    // Routine discover() marks it awake without stamping the 10 s forced-recheck cooldown.
+    const sandboxes = service.sandboxes as unknown as { awakeNext: number; recheckedAt: Map<string, number>; backoff: Map<string, { until: number; delay: number; tries: number; refusal: CloudroomError | null }> };
+    await waitFor(() => streamHits >= 1, "initial stream connected");
+    expect(sandboxes.recheckedAt.has(thread.id)).toBe(false);
+
+    // Sandbox goes to sleep: stream drops and a routine awake poll drops it from awake/forgotten before the next tick.
+    asleep = true;
+    coreServer.closeAllConnections();
+    await waitFor(() => service.threadStatus(thread.id)?.reconnecting === true, "stream broke on sleep");
+    sandboxes.awakeNext = 0;
+    await service.sandboxes.discover();
+    expect(service.sandboxes.isAwake(thread.id)).toBe(false);
+    expect(service.sandboxes.isForgotten(thread.id)).toBe(false);
+    await waitFor(() => service.threadStatus(thread.id)?.reconnecting === false, "orphaned stream reconnecting cleared on sleep");
+
+    // Retry clears recheckedAt and transient backoff, but preserves refusal backoff (limits/queue/restore).
+    sandboxes.recheckedAt.set(thread.id, Date.now());
+    sandboxes.backoff.set(thread.id, { until: Date.now() + 60_000, delay: 60_000, tries: 3, refusal: null });
+    const retryRes = await harness.app.request(`/api/v1/cloudroom/threads/${thread.id}/wake`, {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ reason: "retry" }),
+    });
+    expect(retryRes.status).toBe(202);
+    expect(sandboxes.recheckedAt.has(thread.id)).toBe(false);
+    expect(sandboxes.backoff.has(thread.id)).toBe(false);
+
+    sandboxes.backoff.set(thread.id, { until: Date.now() + 60_000, delay: 60_000, tries: 1, refusal: new CloudroomError("Out of credits", 402, "cloud_usage_limit") });
+    service.sandboxes.retryNow(thread.id);
+    expect(sandboxes.backoff.has(thread.id)).toBe(true);
+  } finally { service.stop(); coreServer.close(); websiteServer.close(); await harness.cleanup(); }
+}, 15_000);
 
 it("restores active status when a sandbox stream reconnects mid-turn after asleep(), while keeping resuming wakes idle", async () => {
   const harness = await createTestAppHarness();

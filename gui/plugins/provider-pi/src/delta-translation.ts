@@ -1020,6 +1020,8 @@ function extractCustomMessageText(
  */
 const PI_NETWORK_ERROR =
   /^fetch failed$|\b(?:ENOTFOUND|EAI_AGAIN|ECONNRESET|ECONNREFUSED|ETIMEDOUT|ENETUNREACH|EHOSTUNREACH|ENETDOWN)\b/;
+const PI_LLAMACPP_DISCONNECTED =
+  /\bECONNREFUSED\b.*(?:127\.0\.0\.1|localhost|\[::1\]):9931\b/i;
 const PI_HTTP_STATUS_PREFIX = /^(?:HTTP\s+)?(\d{3})(?=[\s:]|$)/i;
 const PI_EMBEDDED_HTTP_STATUS = /\\?"code\\?"\s*:\s*(401|402|403|429|503|529)\b/;
 const PI_HTTP_STATUS_CATEGORY = {
@@ -1030,6 +1032,8 @@ const PI_HTTP_STATUS_CATEGORY = {
   503: "overloaded",
   529: "overloaded",
 } as const;
+const PI_CONTEXT_WINDOW_ERROR =
+  /exceed_context_size_error|context_length_exceeded|exceeds the available context (?:size|budget)|context size has been exceeded|(?:longer|greater) than the context length|maximum context length/i;
 const PI_BILLING_ERROR =
   /purchase pre-paid credits|insufficient (?:balance|credits?|funds?)|credit balance is too low|payment required/i;
 const PI_RATE_LIMIT_ERROR =
@@ -1052,20 +1056,25 @@ function piErrorInfo(detail: string) {
     statusCategory ??
     (PI_NETWORK_ERROR.test(trimmed)
       ? ("connection-failed" as const)
-      : PI_BILLING_ERROR.test(trimmed)
-        ? ("billing" as const)
-        : PI_RATE_LIMIT_ERROR.test(trimmed)
-          ? ("rate-limit" as const)
-          : PI_OVERLOADED_ERROR.test(trimmed)
-            ? ("overloaded" as const)
-            : PI_UNAUTHORIZED_ERROR.test(trimmed)
-              ? ("unauthorized" as const)
-              : null);
+      : PI_CONTEXT_WINDOW_ERROR.test(trimmed)
+        ? ("context-window-exceeded" as const)
+        : PI_BILLING_ERROR.test(trimmed)
+          ? ("billing" as const)
+          : PI_RATE_LIMIT_ERROR.test(trimmed)
+            ? ("rate-limit" as const)
+            : PI_OVERLOADED_ERROR.test(trimmed)
+              ? ("overloaded" as const)
+              : PI_UNAUTHORIZED_ERROR.test(trimmed)
+                ? ("unauthorized" as const)
+                : null);
   return category
     ? {
         errorInfo: {
           category,
-          providerCode: null,
+          providerCode:
+            category === "connection-failed" && PI_LLAMACPP_DISCONNECTED.test(trimmed)
+              ? "llamacpp_disconnected"
+              : null,
           httpStatusCode: statusCategory ? status : null,
         },
       }

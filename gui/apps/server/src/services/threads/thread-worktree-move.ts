@@ -447,9 +447,8 @@ function canAutoContinueAfterMove(deps: AppDeps, threadId: string): Thread | nul
     now: Date.now(),
     thread,
   });
-  return listQueuedThreadMessages(deps.db, threadId).some(isEligible)
-    ? null
-    : thread;
+  const rows = listQueuedThreadMessages(deps.db, threadId);
+  return rows.some((row) => isEligible(row, rows)) ? null : thread;
 }
 
 /** Wakes a thread that moved itself mid-turn so it finishes the user's request without waiting for "go". */
@@ -612,14 +611,20 @@ async function moveToNewWorktree(deps: AppDeps, threadId: string, carry: readonl
 }
 
 /** Drives the worktree provider until the folder exists, the same way a new thread's first start does. */
-async function createWorktree(
+export async function createWorktree(
   deps: AppDeps,
   record: NonNullable<ReturnType<typeof getEnvironmentProvider>>,
   context: Awaited<ReturnType<typeof resolveNewWorktreeOperationContext>>,
+  pathKey?: string,
 ): Promise<EnvironmentRow> {
   const deadline = Date.now() + SETUP_TIMEOUT_MS;
   for (;;) {
-    const decision = prepareProviderEnvironment(deps, record, context);
+    const decision = prepareProviderEnvironment(
+      deps,
+      record,
+      context,
+      pathKey === undefined ? {} : { pathKey },
+    );
     if (decision.action === "reject") throw new ApiError(409, "worktree_failed", decision.message);
     if (decision.action === "ready") return decision.environment;
     if (Date.now() > deadline) throw new Error("The worktree took too long to create.");

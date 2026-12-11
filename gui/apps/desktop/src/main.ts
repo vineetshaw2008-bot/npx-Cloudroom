@@ -51,7 +51,11 @@ import {
   type RoomDesktopVitals,
   type RoomDesktopWindowState,
 } from "@cloudroom/desktop-contract";
-import { installSocketTypeOfServiceGuard } from "@cloudroom/process-utils/socket-type-of-service";
+import { stopManagedLlamaServer } from "@cloudroom/process-utils/local-models";
+import {
+  installSocketTypeOfServiceGuard,
+  raiseAutoSelectFamilyAttemptTimeout,
+} from "@cloudroom/process-utils/socket-type-of-service";
 import {
   pluginSignalSchema,
   serverMessageLenientSchema,
@@ -168,7 +172,7 @@ import {
   type DesktopAboutFacts,
 } from "./desktop-about-panel.js";
 import { registerDesktopContextMenu } from "./desktop-context-menu.js";
-import { isSessionEnding, saveCrash, startCrashReports, startProcessMetricsLog, watchWindowCrashes } from "./desktop-crash-report.js";
+import { buildBackendCrashLogs, captureBackendLogStart, isSessionEnding, saveCrash, startCrashReports, startProcessMetricsLog, watchWindowCrashes } from "./desktop-crash-report.js";
 import {
   getDesktopVersion,
   resolveRoomDesktopPlatform,
@@ -310,6 +314,7 @@ import {
 } from "./types.js";
 
 installSocketTypeOfServiceGuard();
+raiseAutoSelectFamilyAttemptTimeout();
 
 const OWNED_RUNTIME_STOP_TIMEOUT_MS = 6_000;
 const OWNED_RUNTIME_KILL_TIMEOUT_MS = 1_000;
@@ -2101,16 +2106,20 @@ function getLoadingLogoSrc(): string {
   return loadingLogoSrc;
 }
 
+function createLoadingViewUrl(): string {
+  return createLocalViewUrl({
+    viewModel: {
+      kind: "loading",
+      logoSrc: getLoadingLogoSrc(),
+      title: "Opening Cloudroom",
+    },
+  });
+}
+
 async function loadLoadingView(): Promise<void> {
   roomAppLoaded = false;
   await loadWindowUrl({
-    url: createLocalViewUrl({
-      viewModel: {
-        kind: "loading",
-        logoSrc: getLoadingLogoSrc(),
-        title: "Opening Cloudroom",
-      },
-    }),
+    url: createLoadingViewUrl(),
   });
 }
 
@@ -2182,6 +2191,8 @@ async function stopOwnedRuntime(): Promise<void> {
     if (runtime.userDataPath !== null) {
       await clearOwnedRuntimePidFile({ userDataPath: runtime.userDataPath });
     }
+    // On Windows SIGTERM is TerminateProcess, so the server never stops the llama-server it started.
+    await stopManagedLlamaServer().catch(() => undefined);
   }
 }
 
@@ -2654,6 +2665,7 @@ async function startOwnedRuntime(
     ? join(process.resourcesPath, "app.asar.unpacked", "node_modules", "room-runtime", "server", "dist", "assets", "pi", "dist", "bundle", "cli.js")
     : join(app.getAppPath(), ".bundled-runtimes", "pi", "dist", "bundle", "cli.js");
   const bundledPiCli = existsSync(bundledPiCandidate) ? bundledPiCandidate : undefined;
+  const backendLogOffsets = captureBackendLogStart();
   const roomProcess = startRoomAppProcess({
     bridgePath: args.bridgePath,
     cwd: homedir(),
@@ -2696,7 +2708,7 @@ async function startOwnedRuntime(
       return;
     }
     setCurrentRuntime(null);
-    saveCrash({ what: "backend", reason: formatExitResult(exit), exit_code: exit.code, logs: roomProcess.logs.text().split("\n").slice(-50).join("\n"), attempt });
+    saveCrash({ what: "backend", reason: formatExitResult(exit), exit_code: exit.code, logs: buildBackendCrashLogs(roomProcess.logs.text(), { offsets: backendLogOffsets }), attempt });
     // Before it was ready, the start below shows the error or tries again.
     if (!ready) return;
     // A crash while windows still restore shows once they exist.
@@ -3035,7 +3047,22 @@ async function runDesktopApp(): Promise<void> {
 
   app.on("second-instance", (_event, argv) => {
     deliverArgvShareLink(argv);
-    if (desktopWindowFactory?.focusFirstWindow() === true) {
+    if (
+      desktopWindowFactory === null ||
+      updateInstallStarted ||
+      quitting ||
+      stoppingForQuit
+    ) {
+      return;
+    }
+    if (desktopWindowFactory.focusFirstWindow()) {
+      if (process.platform === "darwin" && !hideWindowsForTests) {
+        app.focus({ steal: true });
+      }
+      return;
+    }
+    // A window is already restoring or being created; avoid opening a duplicate.
+    if (desktopWindowFactory.hasOpenWindows()) {
       return;
     }
     void createApplicationWindow({
@@ -3047,7 +3074,16 @@ async function runDesktopApp(): Promise<void> {
   app.on("open-url", (event, url) => {
     event.preventDefault();
     if (url.startsWith("cloudroom://share/")) deliverOpenLink(url);
-    desktopWindowFactory?.focusFirstWindow();
+    if (updateInstallStarted || quitting || stoppingForQuit) {
+      return;
+    }
+    if (
+      desktopWindowFactory?.focusFirstWindow() === true &&
+      process.platform === "darwin" &&
+      !hideWindowsForTests
+    ) {
+      app.focus({ steal: true });
+    }
   });
   if (
     app.isPackaged &&
@@ -3096,7 +3132,12 @@ async function runDesktopApp(): Promise<void> {
     }
   });
   app.on("activate", () => {
-    if (desktopWindowFactory?.hasOpenWindows() === false) {
+    if (
+      !updateInstallStarted &&
+      !quitting &&
+      !stoppingForQuit &&
+      desktopWindowFactory?.hasOpenWindows() === false
+    ) {
       void createApplicationWindow({
         initialUrl: currentWindowUrl,
         stateKey: null,
@@ -3704,7 +3745,9 @@ async function runDesktopApp(): Promise<void> {
   installLogViewerIpcHandlers();
 
   refreshApplicationMenu();
-  await loadLoadingView();
+  roomAppLoaded = false;
+  startupRetryUrl = null;
+  currentWindowUrl = createLoadingViewUrl();
   const windowsReady = desktopWindowFactory.restoreSavedWindows({
     initialUrl: currentWindowUrl,
   });

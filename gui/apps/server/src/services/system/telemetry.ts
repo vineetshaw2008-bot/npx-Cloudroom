@@ -181,6 +181,12 @@ export type TelemetryEvent =
         started_by?: string;
         /** A Cloud prompt Cloud refused (auth-failure-telemetry.ts): Core's code, step, this computer's logins, and the default agent. */
         cloud_code?: string | null; cloud_step?: string | null; local_logins?: string; default_agent?: string;
+        /** `host-disconnected` (a new daemon instance replaced the host's, #2742): why, as far as the server can tell
+         *  (`daemon_died`, `computer_restarted`, `app_restarted`, or `daemon_replaced`: swapped while both stayed up), the
+         *  seconds since the old daemon's last heartbeat or close, and its WebSocket close code when the server saw one. */
+        disconnect_kind?: string;
+        daemon_gone_s?: number;
+        socket_close_code?: number;
         /** `host-disconnected` after the host daemon died (#2742): its exit code or signal, the reason it left
          *  (`uncaughtException`, `memory`, or its logged shutdown reason like `SIGTERM`), uptime, and free and total memory. */
         daemon_exit_code?: number | null;
@@ -198,7 +204,7 @@ export type TelemetryEvent =
     }
   /** The plan-limit card showed, once per limit per app run. Its clicks are `account_switch` (`where: limit_card`) and `harness_switched` (`resend`). */
   | { name: "limit_card"; properties: { provider: string; execution: TelemetryExecution; can_switch_account: boolean; other_agents: number } }
-  | { name: "upgrade_prompt"; properties: { where: (typeof UPGRADE_PROMPTS)[number]; action: "viewed" | "clicked" } }
+  | { name: "upgrade_prompt"; properties: { where: (typeof UPGRADE_PROMPTS)[number]; action: "viewed" | "clicked"; detail?: UpgradePromptDetail } }
   | { name: "activation_step"; properties: { step: ActivationStep; action: "clicked" | "done" | "hidden" } }
   | { name: "popup"; properties: { popup: Popup; action: "viewed" | "closed" | PopupDetail } }
   /** A card at the top right (docs/scopes/corner-cards.md). `viewed`: a new showing started. `key` names the showing; `variant` is its design. */
@@ -211,6 +217,8 @@ export type TelemetryEvent =
   | { name: "cloud_choice"; properties: { action: (typeof CLOUD_CHOICE_ACTIONS)[number]; reason: (typeof CLOUD_CHOICE_REASONS)[number] | null } }
   /** Hourly counts of composer & IDE feature use per execution target; numbers only, never text or names. */
   | { name: "feature_usage"; properties: { execution: FeatureUsageExecution } & Partial<Record<FeatureUsageKey, number>> }
+  /** Hourly app responsiveness per surface, added up from the window's reports (routes/ui-perf.ts); numbers only. */
+  | { name: "ui_health"; properties: UiHealthSample }
   /** A Local message the queue failed or dropped (services/threads/queue-drain-failure.ts). */
   | { name: "queue_delivery"; properties: { outcome: "failed" | "dropped"; message: string; waiting_on: string | null; thread_status: string | null; error: string | null; detail: string | null } };
 
@@ -222,6 +230,8 @@ export const WRAPPED_ACTIONS = ["viewed", "opened", "closed", "saved", "copied",
 export const CLOUD_CHOICE_ACTIONS = ["picked_local", "cloud_blocked", "forced_local", "switched_agent"] as const;
 export const CLOUD_CHOICE_REASONS = ["signed_out", "agent_unsupported", "agent_not_in_cloud", "claude_not_connected", "queue", "region"] as const;
 export const UPGRADE_PROMPTS = ["limit_notice", "queue", "queue_badge", "capacity_card", "capacity_badge", "limit_link", "plan_card", "free_tip", "auto_delete", "try_cloud", "new_thread_cloud", "limit_notice_pack", "mac_battery", "mac_cpu", "mac_memory", "mac_heat", "mac_disk", "mac_network", "moment_slept", "moment_quit", "moment_crowded", "one_click_scan", "account_menu", "account_menu_buy", "settings_account", "analytics_credits", "uncensored_gate"] as const;
+export const UPGRADE_PROMPT_DETAILS = ["ineligible", "confirm", "signed_out", "credits", "plan", "confirmed", "dismissed"] as const;
+export type UpgradePromptDetail = (typeof UPGRADE_PROMPT_DETAILS)[number];
 export const ACTIVATION_STEPS = ["cloud", "skill", "loop", "subagents", "phone"] as const;
 export type ActivationStep = (typeof ACTIVATION_STEPS)[number];
 export const POPUPS = ["credits", "star", "install", "star_card", "cloud_card"] as const;
@@ -231,7 +241,7 @@ export type PopupDetail = (typeof POPUP_DETAILS)[number];
 /** The cards at the top right, as the app's corner module lists them (packages/shared-ui/src/lib/corner.ts).
  *  `build` is the "build next" note on the chat input (docs/scopes/build-next.md): it never shows at the top right,
  *  and only keeps its showings and answers in the same record. Its `variant` is the bet the user ticked. */
-export const CORNER_CARDS = ["invite", "call", "checklist", "wrapped", "scan", "partner", "build"] as const;
+export const CORNER_CARDS = ["invite", "call", "checklist", "wrapped", "loop", "scan", "partner", "build"] as const;
 export type CornerCard = (typeof CORNER_CARDS)[number];
 export const CORNER_ANSWERS = ["opened", "closed"] as const;
 export type CornerAnswer = (typeof CORNER_ANSWERS)[number];
@@ -244,6 +254,12 @@ export const FEATURE_USAGE_KEYS = [
 export type FeatureUsageKey = (typeof FEATURE_USAGE_KEYS)[number];
 export const FEATURE_USAGE_EXECUTIONS = ["local", "cloud_sandbox", "cloud_vm", "app"] as const;
 export type FeatureUsageExecution = (typeof FEATURE_USAGE_EXECUTIONS)[number];
+/** `ui_health` keeps the hour's highest value of these, and adds up the rest. */
+const UI_HEALTH_PEAKS: readonly string[] = ["max_freeze_ms", "heap_mb", "dom_nodes", "thread_open_max_ms"];
+export type UiHealthKey =
+  | "minutes" | "freezes" | "freezes_1s" | "freeze_ms" | "jank_ms" | "page_loads" | "thread_opens" | "thread_open_ms"
+  | "max_freeze_ms" | "heap_mb" | "dom_nodes" | "thread_open_max_ms";
+export type UiHealthSample = Partial<Record<UiHealthKey, number>>;
 const PLANS = ["free", "pro", "super", "ultra"];
 
 export type PluginTelemetryProperties = Record<string, TelemetryValue>;
@@ -280,11 +296,14 @@ const BUILTIN_MODELS = new Set([
   "uncensored/e2ee-deepseek-v4-1-flash-1017-abliterated",
   "e2ee-deepseek-v4-1-flash-1017-abliterated",
   "DeepSeek V4.1 Flash Abliterated",
+  "uncensored/amazon-ergo-abliterated",
+  "amazon-ergo-abliterated",
+  "Amazon Ergo Abliterated",
 ]);
 const KILO_AUTO_MODES = new Set(["free", "frontier", "balanced", "efficient"]);
 const PUBLIC_MODEL_SUFFIX = /:(?:free|thinking|beta|exacto|nitro|floor|online|extended|high|medium|low|max|fast)$/i;
 const PUBLIC_MODEL_FAMILY =
-  /^(?:(?:claude|opus|sonnet|haiku|fable|gpt|chatgpt|codex|gemini|gemma|grok|kimi|moonshot|deepseek|qwen|qwq|llama|muse|mistral|mixtral|codestral|devstral|pixtral|ministral|magistral|glm|minimax|composer|nova|command|sonar|phi|nemotron|granite|trinity|mercury|doubao|seed|step|swe|devin|jamba|hermes|mimo|big-pickle)(?:$|[0-9._ -])|o[134](?:$|[- .]))/;
+  /^(?:(?:claude|opus|sonnet|haiku|fable|gpt|chatgpt|codex|gemini|gemma|grok|kimi|moonshot|deepseek|qwen|qwq|llama|muse|mistral|mixtral|codestral|devstral|pixtral|ministral|magistral|glm|minimax|composer|nova|command|sonar|phi|nemotron|granite|trinity|mercury|doubao|seed|step|swe|devin|jamba|hermes|mimo|big-pickle|tencent|hy4)(?:$|[0-9._ -])|o[134](?:$|[- .]))/;
 
 /** Allowlist for public model names (raw IDs or normalized display names). Anything else becomes "custom". */
 export function isPublicModel(raw: string): boolean {
@@ -354,20 +373,28 @@ function sanitizeTelemetryProperties(
   filter: TelemetryPrivacyFilter | null,
 ): Record<string, unknown> {
   let patched: Record<string, unknown> | null = null;
-  const set = (key: string, value: string): void => {
+  const set = (key: string, value: string | null): void => {
     patched ??= { ...eventProperties };
     patched[key] = value;
   };
   let privateProvider = false;
   if (filter) {
-    const providerKeys = name === "harness_switched" ? ["from", "to"] : ["provider", "default_agent"];
+    const providerKeys =
+      name === "harness_switched"
+        ? ["from", "to"]
+        : name === "cli_install"
+          ? ["cli"]
+          : ["provider", "default_agent"];
     for (const key of providerKeys) {
       const value = eventProperties[key];
       if (typeof value === "string" && filter.isPrivateProvider(value)) {
         set(key, "custom");
-        if (key === "provider") privateProvider = true;
+        if (key === "provider" || key === "cli") privateProvider = true;
       }
     }
+  }
+  if (privateProvider && name === "cli_install" && typeof eventProperties.message === "string") {
+    set("message", null);
   }
   const model = eventProperties.model;
   if (typeof model === "string" && model.trim().length > 0 && (privateProvider || (filter ? filter.isPrivateModel(model) : !isPublicModel(model)))) {
@@ -380,7 +407,9 @@ export interface TelemetryService {
   capture(event: TelemetryEvent): void;
   capturePlugin(pluginId: string, name: string, properties: PluginTelemetryProperties): void;
   recordFeatureUsage(execution: FeatureUsageExecution, counts: Partial<Record<FeatureUsageKey, number>>): void;
-  flushFeatureUsage(): void;
+  recordUiHealth(sample: UiHealthSample): void;
+  /** Sends the hour's `feature_usage` and `ui_health` counts now. */
+  flushHourly(): void;
   flush(): Promise<void>;
   isEnabled(): boolean;
   pendingCount(): number;
@@ -405,7 +434,8 @@ const noopTelemetryService: TelemetryService = {
   capture: () => {},
   capturePlugin: () => {},
   recordFeatureUsage: () => {},
-  flushFeatureUsage: () => {},
+  recordUiHealth: () => {},
+  flushHourly: () => {},
   flush: () => Promise.resolve(),
   isEnabled: () => false,
   pendingCount: () => 0,
@@ -453,6 +483,7 @@ export async function createTelemetryService(
   let targetSource: (() => Promise<TelemetryTarget>) | null = null;
   const queue: { id: string; name: string; at: string; properties: object }[] = [];
   const featureCounts = new Map<FeatureUsageExecution, Partial<Record<FeatureUsageKey, number>>>();
+  const uiHealth = new Map<RequestAppSurface, UiHealthSample>();
   let flushing: Promise<void> | null = null;
   let optOuts = 0;
   const sendBatches = async (): Promise<void> => {
@@ -505,16 +536,27 @@ export async function createTelemetryService(
     queue.push({ id: randomUUID(), name, at: timestamp, properties });
     if (queue.length >= BATCH_SIZE) void flush();
   };
-  const flushFeatureUsage = (): void => {
-    if (featureCounts.size === 0) return;
+  const flushHourly = (): void => {
     const pending = [...featureCounts.entries()];
     featureCounts.clear();
     for (const [execution, counts] of pending) send("feature_usage", { execution, ...counts });
+    const health = [...uiHealth.entries()];
+    uiHealth.clear();
+    for (const [surface, totals] of health) telemetryAppSurfaceStorage.run(surface, () => send("ui_health", totals));
   };
-  setInterval(flushFeatureUsage, FEATURE_FLUSH_MS).unref();
+  setInterval(flushHourly, FEATURE_FLUSH_MS).unref();
   return {
     flush,
-    flushFeatureUsage,
+    flushHourly,
+    recordUiHealth(sample): void {
+      if (!telemetryEnabled) return;
+      const surface = telemetryAppSurfaceStorage.getStore() ?? args.appSurface;
+      const totals = uiHealth.get(surface) ?? {};
+      for (const [key, value] of Object.entries(sample) as [UiHealthKey, number][]) {
+        totals[key] = UI_HEALTH_PEAKS.includes(key) ? Math.max(totals[key] ?? 0, value) : (totals[key] ?? 0) + value;
+      }
+      uiHealth.set(surface, totals);
+    },
     recordFeatureUsage(execution, counts): void {
       if (!telemetryEnabled) return;
       const bucket = featureCounts.get(execution) ?? {};
@@ -535,6 +577,7 @@ export async function createTelemetryService(
         optOuts += 1;
         queue.length = 0;
         featureCounts.clear();
+        uiHealth.clear();
       }
     },
     setPlanSource(source): void {

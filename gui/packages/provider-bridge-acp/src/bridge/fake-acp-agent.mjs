@@ -31,6 +31,8 @@
  *                              Hermes' own command for its default model
  * - FAKE_ACP_HANG_DEFAULT_MODEL=1
  *                            → never finish `<args> config get model`
+ * - FAKE_ACP_DELETE_LOG       → append the id from `<args> session delete <id>`,
+ *                              OpenCode's command for model discovery's probe session
  * - FAKE_ACP_THOUGHT_LEVEL_CONFIG=1
  *                            → advertise per-model effort configOptions
  * - FAKE_ACP_GLOBAL_EFFORT=<level>
@@ -75,6 +77,10 @@
  *                              id) in the same chunk as the session/new and
  *                              session/fork responses
  * - FAKE_ACP_IGNORE_CANCEL=1 → never answer a prompt after session/cancel
+ * - FAKE_ACP_EARLY_CANCEL_WEDGES=1
+ *                            → like Kimi 2.9, a prompt starts its turn (a thought) 200 ms in; a session/cancel before
+ *                              that leaves it open forever, even after another cancel, and later prompts fail as
+ *                              busy (#3843)
  * - FAKE_ACP_READY_FILE      → written once the agent process is up
  * - FAKE_ACP_SIGNAL_FILE     → written with "SIGTERM" when the agent is reaped
  * - FAKE_ACP_WRITE_PATH      → target path for the "write-file" prompt
@@ -150,6 +156,9 @@ const sessionNewDelayMs = Number(
 const updatesWithSessionResponse =
   process.env.FAKE_ACP_UPDATES_WITH_SESSION_RESPONSE === "1";
 const ignoreCancel = process.env.FAKE_ACP_IGNORE_CANCEL === "1";
+const earlyCancelWedges = process.env.FAKE_ACP_EARLY_CANCEL_WEDGES === "1";
+let promptStarting = false;
+let wedged = false;
 // `--list-models` is the agent's own model-list mode: the bridge derives its
 // list command from the launch spec's agent binary plus `modelCli.listArgs`,
 // so a list command can only ever be this binary.
@@ -159,6 +168,12 @@ if (process.argv.slice(-3).join(" ") === "config get model") {
     await new Promise(() => {});
   }
   process.stdout.write(`${process.env.FAKE_ACP_DEFAULT_MODEL ?? ""}\n`);
+  process.exit(0);
+}
+if (process.argv.slice(-3, -1).join(" ") === "session delete") {
+  if (process.env.FAKE_ACP_DELETE_LOG) {
+    appendFileSync(process.env.FAKE_ACP_DELETE_LOG, `${process.argv.at(-1)}\n`);
+  }
   process.exit(0);
 }
 if (process.argv.includes("--list-models")) {
@@ -523,6 +538,29 @@ async function handlePrompt(message) {
     );
   }
 
+  if (earlyCancelWedges) {
+    if (wedged) {
+      send({
+        jsonrpc: "2.0",
+        id: message.id,
+        error: {
+          code: -32600,
+          message: "Invalid request: another turn is already in progress",
+          data: { code: "turn.agent_busy" },
+        },
+      });
+      return;
+    }
+    promptStarting = true;
+    await sleep(200);
+    promptStarting = false;
+    if (wedged) return;
+    notifyUpdate({
+      sessionUpdate: "agent_thought_chunk",
+      content: { type: "text", text: "thinking" },
+    });
+  }
+
   if (closedStreamPrompts >= 0 && closedStreamPrompts++ > 0) {
     activePromptId = null;
     send({
@@ -647,6 +685,27 @@ async function handlePrompt(message) {
       options: [
         { optionId: "approve_once", name: "Approve once", kind: "allow_once" },
         { optionId: "reject", name: "Reject", kind: "reject_once" },
+      ],
+    }).catch(() => undefined);
+    notifyUpdate(messageChunk(`permission:${result?.outcome?.optionId}`));
+  } else if (text.includes("request-titled-permission")) {
+    // Cursor names a command only in its Markdown title, in code ticks (#3094).
+    const toolCall = {
+      toolCallId: "titled-call-1",
+      title: "`pnpm test`",
+      kind: "execute",
+    };
+    notifyUpdate({
+      sessionUpdate: "tool_call",
+      ...toolCall,
+      status: "pending",
+    });
+    const result = await requestClient("session/request_permission", {
+      sessionId: activeSessionId,
+      toolCall,
+      options: [
+        { optionId: "yes", name: "Allow", kind: "allow_once" },
+        { optionId: "no", name: "Deny", kind: "reject_once" },
       ],
     }).catch(() => undefined);
     notifyUpdate(messageChunk(`permission:${result?.outcome?.optionId}`));
@@ -1108,6 +1167,10 @@ async function handleMessage(message) {
       await handlePrompt(message);
       return;
     case "session/cancel":
+      if (promptStarting || wedged) {
+        wedged = true;
+        return;
+      }
       if (ignoreCancel) {
         // An agent that never settles a cancelled prompt.
         return;
