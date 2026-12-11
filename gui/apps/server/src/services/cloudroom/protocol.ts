@@ -11,6 +11,7 @@ import {
   type ReasoningLevel,
   type Thread,
 } from "@cloudroom/domain";
+import { isLocalProviderId } from "@cloudroom/process-utils/local-models";
 import type { SendMessageRequest } from "@cloudroom/server-contract";
 import { ApiError } from "../../errors.js";
 import { CloudroomConnectionError, CloudroomError, type CloudroomClient, type SessionRecord } from "./client.js";
@@ -31,6 +32,10 @@ export const CHILD_REPORTS = "cloudroom-child-reports.json";
 /** How a child the website started names its first request: `sub_` and a hash (web/lib/cloud-start.ts spawnChild).
  *  An agent switch or project move keeps the prefix on the new session's request (restartSession). */
 export const WEBSITE_CHILD = "sub_";
+/** Local Loop runs carry this plugin ID (the Loops plugin is still "automations" inside); Cloud ones get it here too. */
+export const LOOPS_PLUGIN_ID = "automations";
+/** A Loop run's first session: `cr_auto_`, the loop's ID and its due time (web/lib/automations.ts requestFor). */
+export const LOOP_RUN_SESSION = /^cr_auto_[0-9a-f]{32}_\d+$/;
 /** Prompts Core or a loop queues for itself, which a Teleport may leave behind: loop runs, Core's child notices and
  *  tasks, its own continue after a usage limit, and Teleport's handoff (core/src/session, web/lib/automations.ts). */
 export const CORE_OWN = /^(auto_|notice_|task_|continue_|teleport_)/;
@@ -357,6 +362,14 @@ export function promptPayload(input: PromptInput[], harness: string, attachments
   return { text, content: input, attachments };
 }
 
+export function assertCloudPiModel(harness: CloudProvider, model: string): void {
+  if (!isPi(harness)) return;
+  const slash = model.indexOf("/");
+  if (slash > 0 && isLocalProviderId(model.slice(0, slash))) {
+    throw new ApiError(400, "cloudroom_model", "Local models run on your computer only. Start a Local thread or teleport this thread to Local.");
+  }
+}
+
 export function coreModel(harness: CloudProvider, model: string, capabilities: Capabilities): { model: string; provider?: string } {
   const profile = harnessProfile(capabilities, harness);
   if (!profile) throw new ApiError(400, "cloudroom_harness", `Configure ${harness} on the cloud VM first.`);
@@ -365,12 +378,23 @@ export function coreModel(harness: CloudProvider, model: string, capabilities: C
   const separator = model.indexOf("/");
   const provider = model.slice(0, separator);
   if (separator <= 0 || separator === model.length - 1) throw new ApiError(400, "cloudroom_model", "Select a Pi provider and model.");
+  assertCloudPiModel(harness, model);
   if (!profile.provider_selection && provider !== profile.provider) throw new ApiError(400, "cloudroom_model", "Update the cloud core to use another Pi provider.");
   return { model: model.slice(separator + 1), ...(profile.provider_selection ? { provider } : {}) };
 }
 
 export function reasoningLevels(harness: string, model: string, capabilities: Capabilities): string[] | undefined {
   const profile = harnessProfile(capabilities, harness);
+  if (harness === "uncensored") {
+    // Core's `pi` harness advertises all Pi levels (including medium/xhigh), which Uncensored models reject (HTTP 409).
+    const modelId = model.includes("/") ? model.slice(model.indexOf("/") + 1) : model;
+    const allowed = modelId === "glm-5-3-flash-uncensored"
+      ? ["low", "high", "max"]
+      : ["none", "low", "high", "max"];
+    return profile?.reasoning_levels?.length
+      ? allowed.filter((level) => profile.reasoning_levels.includes(level))
+      : allowed;
+  }
   const resolved = isAcpProvider(harness) && model === "acp-default" ? "default" : model;
   if (harness === "acp-opencode" && (resolved === "default" || profile?.models === null)) return profile?.reasoning_levels;
   if (harness === "acp-antigravity") return profile?.models?.find((item) => item.model === resolved)?.reasoning_levels ?? profile?.reasoning_levels;
@@ -632,7 +656,8 @@ export function resolveSwitchTarget(capabilities: Capabilities, providerId: Clou
   if (!harnessProfile(capabilities, providerId)) throw new ApiError(400, "cloudroom_unsupported", `${HARNESS_NAMES[providerId]} isn't set up in Cloud yet.`);
   const resolved = coreModel(providerId, targetModel, capabilities);
   const levels = reasoningLevels(providerId, resolved.model, capabilities) as ReasoningLevel[] | undefined;
-  const reasoning = targetReasoning ?? (levels?.length ? reconcileReasoningLevel(currentReasoning as ReasoningLevel, levels) : currentReasoning);
+  const requested = (targetReasoning ?? currentReasoning) as ReasoningLevel;
+  const reasoning = levels?.length ? reconcileReasoningLevel(requested, levels) : requested;
   validateReasoning(providerId, resolved.model, reasoning, capabilities);
   return { ...resolved, reasoning };
 }

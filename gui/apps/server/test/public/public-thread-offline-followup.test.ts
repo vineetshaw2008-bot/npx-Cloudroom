@@ -5,9 +5,15 @@ import {
   hostDaemonSessions,
   listEvents,
   listQueuedThreadMessages,
+  updateQueuedThreadMessage,
 } from "@cloudroom/db";
 import { eq } from "drizzle-orm";
-import { queuedMessageWaitingOnSchema } from "@cloudroom/domain";
+import {
+  encodeClientTurnRequestIdNumber,
+  queuedMessageWaitingOnSchema,
+  turnScope,
+} from "@cloudroom/domain";
+import { groupHostDaemonEvents } from "@cloudroom/host-daemon-contract";
 import { sendMessageResponseSchema } from "@cloudroom/server-contract";
 import { describe, expect, it, vi } from "vitest";
 import { applyLoggedThreadLifecycleEvent } from "../../src/services/threads/lifecycle-outcome.js";
@@ -18,6 +24,8 @@ import {
   onDaemonSocketOpen,
 } from "../../src/ws/daemon-protocol.js";
 import {
+  createTestDaemonEventEnvelope,
+  internalAuthHeaders,
   listQueuedThreadCommands,
   registerTestHostRpcCapture,
   reportQueuedCommandSuccess,
@@ -27,6 +35,7 @@ import { readJson } from "../helpers/json.js";
 import {
   seedEnvironment,
   seedHost,
+  seedEvent,
   seedProjectWithSource,
   seedSession,
   seedThread,
@@ -297,10 +306,38 @@ describe("offline host follow-ups", () => {
         projectId: project.id,
         environmentId: environment.id,
       });
+      const queued = createQueuedThreadMessage(harness.db, harness.hub, {
+        threadId: thread.id,
+        content: [{ type: "text", text: "Queued work", mentions: [] }],
+        model: "claude-opus-5-5",
+        reasoningLevel: "max",
+        permissionMode: "full",
+        serviceTier: "default",
+        waitingOn: { kind: "thread-busy" },
+        sendAt: null,
+        payload: { kind: "inline" },
+        systemNotice: null,
+      });
+      // Queued on another agent, then the thread switched and ran here: it goes, and is held, on this agent's model (#4018).
+      seedEvent(harness.deps, {
+        threadId: thread.id,
+        sequence: 1,
+        type: "system/operation",
+        scope: { kind: "thread" },
+        createdAt: queued.createdAt + 1,
+        data: {
+          operation: "harness_switch",
+          operationId: "op-switch",
+          status: "completed",
+          message: "Switched",
+          metadata: { from: "claude-code", to: thread.providerId },
+        },
+      });
       seedThreadRuntimeState(harness.deps, {
         threadId: thread.id,
         environmentId: environment.id,
         providerThreadId: "provider-unconfirmed",
+        sequenceStart: 2,
       });
       const connect = () => {
         const session = seedSession(harness.deps, host.id);
@@ -323,18 +360,6 @@ describe("offline host follow-ups", () => {
           queueMicrotask(() => onDaemonSocketClose(harness.deps, session.id));
         }
       };
-      const queued = createQueuedThreadMessage(harness.db, harness.hub, {
-        threadId: thread.id,
-        content: [{ type: "text", text: "Queued work", mentions: [] }],
-        model: "gpt-5",
-        reasoningLevel: "medium",
-        permissionMode: "full",
-        serviceTier: "default",
-        waitingOn: { kind: "thread-busy" },
-        sendAt: null,
-        payload: { kind: "inline" },
-        systemNotice: null,
-      });
       const sendNow = await harness.app.request(
         `/api/v1/threads/${thread.id}/queued-messages/${queued.id}/send`,
         {
@@ -356,6 +381,8 @@ describe("offline host follow-ups", () => {
         payloadKind: "retry",
         sortKey: queued.sortKey,
         failureReason: expect.stringContaining("It may still arrive"),
+        model: "gpt-5",
+        reasoningLevel: "medium",
       });
       connect();
       await runQueuedMessageDispatch(harness.deps, {
@@ -429,6 +456,261 @@ describe("offline host follow-ups", () => {
         listQueuedThreadCommands(harness, "turn.submit", parent.id),
       ).toHaveLength(1);
       expect(listQueuedThreadMessages(harness.db, parent.id)).toEqual([]);
+    });
+  });
+
+  it("notifies only active host threads on daemon disconnect", async () => {
+    await withTestHarness(async (harness) => {
+      const host = seedHost(harness.deps, { id: "host-disconnect-scope" });
+      const { project } = seedProjectWithSource(harness.deps, {
+        hostId: host.id,
+      });
+      const environment = seedEnvironment(harness.deps, {
+        hostId: host.id,
+        projectId: project.id,
+        path: "/tmp/disconnect-scope",
+      });
+      const active = seedThread(harness.deps, {
+        projectId: project.id,
+        environmentId: environment.id,
+        status: "active",
+      });
+      seedThread(harness.deps, {
+        projectId: project.id,
+        environmentId: environment.id,
+        status: "idle",
+      });
+      const archived = seedThread(harness.deps, {
+        projectId: project.id,
+        environmentId: environment.id,
+        status: "idle",
+      });
+      archiveThread(harness.db, harness.hub, archived.id);
+
+      const session = seedSession(harness.deps, host.id);
+      const socket = registerTestHostRpcCapture(harness.deps, {
+        hostId: host.id,
+        sessionId: session.id,
+      });
+      onDaemonSocketOpen(harness.deps, {
+        hostId: host.id,
+        sessionId: session.id,
+        socket,
+      });
+
+      const notified: string[] = [];
+      const stopListening = harness.hub.onChangedMessage((message) => {
+        if (
+          message.entity === "thread" &&
+          message.changes.includes("status-changed")
+        ) {
+          notified.push(message.id);
+        }
+      });
+      try {
+        onDaemonSocketClose(harness.deps, session.id);
+      } finally {
+        stopListening();
+      }
+
+      expect(notified).toEqual([active.id]);
+    });
+  });
+
+  it("drops an unedited held retry on turn/input/accepted and keeps user edits (#2279)", async () => {
+    await withTestHarness(async (harness) => {
+      const host = seedHost(harness.deps, { id: "host-held-accept" });
+      const { project } = seedProjectWithSource(harness.deps, {
+        hostId: host.id,
+      });
+      const environment = seedEnvironment(harness.deps, {
+        hostId: host.id,
+        projectId: project.id,
+        path: "/tmp/held-accept",
+      });
+      const makeThread = (providerThreadId: string) => {
+        const thread = seedThread(harness.deps, {
+          projectId: project.id,
+          environmentId: environment.id,
+        });
+        seedThreadRuntimeState(harness.deps, {
+          threadId: thread.id,
+          environmentId: environment.id,
+          providerThreadId,
+        });
+        return thread;
+      };
+      const uneditedThread = makeThread("provider-unedited");
+      const editedThread = makeThread("provider-edited");
+
+      const connect = (dropOnSubmit: boolean) => {
+        const session = seedSession(harness.deps, host.id);
+        const socket = registerTestHostRpcCapture(harness.deps, {
+          hostId: host.id,
+          sessionId: session.id,
+        });
+        if (dropOnSubmit) {
+          const send = socket.send.bind(socket);
+          socket.send = (data) => {
+            send(data);
+            if (data.includes('"turn.submit"')) {
+              queueMicrotask(() =>
+                onDaemonSocketClose(harness.deps, session.id),
+              );
+            }
+          };
+        }
+        onDaemonSocketOpen(harness.deps, {
+          hostId: host.id,
+          sessionId: session.id,
+          socket,
+        });
+        return session;
+      };
+
+      const dispatchAndDrop = async (
+        threadId: string,
+        queuedId: string,
+      ): Promise<ReturnType<typeof encodeClientTurnRequestIdNumber>> => {
+        connect(true);
+        const res = await harness.app.request(
+          `/api/v1/threads/${threadId}/queued-messages/${queuedId}/send`,
+          {
+            method: "POST",
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ mode: "auto" }),
+          },
+        );
+        expect(res.status).toBe(200);
+        const cmd = await waitForQueuedCommand(
+          harness,
+          ({ command }) =>
+            command.type === "turn.submit" && command.threadId === threadId,
+        );
+        await new Promise<void>((resolve) => setTimeout(resolve, 20));
+        if (cmd.command.type !== "turn.submit") {
+          throw new Error("expected turn.submit");
+        }
+        return cmd.command.requestId;
+      };
+
+      // 2nd-attempt retry chain: retryOfTurnRequestId is attempt 1, accepted carries attempt 2.
+      const uneditedQueued = createQueuedThreadMessage(
+        harness.db,
+        harness.hub,
+        {
+          threadId: uneditedThread.id,
+          content: [
+            {
+              type: "text",
+              text: "Original prompt",
+              mentions: [],
+              visibility: "agent-only",
+            },
+          ],
+          model: "gpt-5",
+          reasoningLevel: "medium",
+          permissionMode: "full",
+          serviceTier: "default",
+          waitingOn: null,
+          sendAt: null,
+          payload: {
+            kind: "retry",
+            retryOfTurnRequestId: encodeClientTurnRequestIdNumber({
+              value: 999,
+            }),
+            attempt: 2,
+            reason: "Rate limited",
+          },
+          systemNotice: null,
+        },
+      );
+      const editedQueued = createQueuedThreadMessage(harness.db, harness.hub, {
+        threadId: editedThread.id,
+        content: [{ type: "text", text: "First draft", mentions: [] }],
+        model: "gpt-5",
+        reasoningLevel: "medium",
+        permissionMode: "full",
+        serviceTier: "default",
+        waitingOn: { kind: "thread-busy" },
+        sendAt: null,
+        payload: { kind: "inline" },
+        systemNotice: null,
+      });
+
+      const uneditedReqId = await dispatchAndDrop(
+        uneditedThread.id,
+        uneditedQueued.id,
+      );
+      const editedReqId = await dispatchAndDrop(
+        editedThread.id,
+        editedQueued.id,
+      );
+      const [editedHeld] = listQueuedThreadMessages(
+        harness.db,
+        editedThread.id,
+      );
+      updateQueuedThreadMessage(harness.db, harness.hub, {
+        id: editedHeld!.id,
+        threadId: editedThread.id,
+        content: [{ type: "text", text: "Edited follow-up", mentions: [] }],
+        expectedUpdatedAt: editedHeld!.updatedAt,
+      });
+
+      const reconnected = connect(false);
+      const acceptTurn = (
+        threadId: string,
+        providerThreadId: string,
+        turnId: string,
+        clientRequestId: ReturnType<typeof encodeClientTurnRequestIdNumber>,
+      ) => [
+        createTestDaemonEventEnvelope({
+          event: {
+            type: "turn/started",
+            threadId,
+            providerThreadId,
+            scope: turnScope(turnId),
+          },
+        }),
+        createTestDaemonEventEnvelope({
+          event: {
+            type: "turn/input/accepted",
+            threadId,
+            providerThreadId,
+            clientRequestId,
+            scope: turnScope(turnId),
+          },
+        }),
+      ];
+      const res = await harness.app.request("/internal/session/events", {
+        method: "POST",
+        headers: internalAuthHeaders(harness, { hostId: host.id }),
+        body: JSON.stringify({
+          sessionId: reconnected.id,
+          eventGroups: groupHostDaemonEvents([
+            ...acceptTurn(
+              uneditedThread.id,
+              "provider-unedited",
+              "turn-u",
+              uneditedReqId,
+            ),
+            ...acceptTurn(
+              editedThread.id,
+              "provider-edited",
+              "turn-e",
+              editedReqId,
+            ),
+          ]),
+        }),
+      });
+      expect(res.status).toBe(200);
+
+      expect(listQueuedThreadMessages(harness.db, uneditedThread.id)).toEqual(
+        [],
+      );
+      expect(
+        listQueuedThreadMessages(harness.db, editedThread.id),
+      ).toHaveLength(1);
     });
   });
 });

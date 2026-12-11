@@ -16,12 +16,11 @@ import type { WorkSessionDeps } from "../../types.js";
 import { requirePrimaryHostId } from "../hosts/primary-host.js";
 import { resolveBuiltinSkillsRootPath, resolveSharedBuiltinSkillsRootPath } from "../skills/builtin-skills-copy.js";
 import { hasSupportedFrontmatterDelimiter, parseFrontmatter } from "../skills/injected-skills.js";
-import { runProviderCliInstall } from "../system/provider-installations.js";
+import { reportProviderCliInstallResult, runProviderCliInstall } from "../system/provider-installations.js";
 import { macClaudeSignedIn } from "./claude-token.js";
 import { CloudroomConnectionError, CloudroomError, type SessionRecord } from "./client.js";
 import { macHarnessVersions } from "./harness-versions.js";
 import { cancelMcpSignIns, isRemoteMcp, mcpSignInKey, needsMcpSignIn, type McpSignIn, type RemoteMcpServer } from "./mcp-login.js";
-import { reportCliInstall } from "./setup-telemetry.js";
 
 export const SANDBOX_PREFIX = "sandbox:";
 export const sandboxThread = (coreUrl: string) => coreUrl.startsWith(SANDBOX_PREFIX) ? coreUrl.slice(SANDBOX_PREFIX.length) : null;
@@ -59,13 +58,15 @@ const awakeSchema = z.object({
 });
 export type SandboxAccount = { website: string; userId: string; token: string };
 export type AccountRequest = { account: SandboxAccount; signal: AbortSignal };
+type AccountKey = Pick<SandboxAccount, "website" | "userId">;
+const sameAccount = (a: AccountKey | null | undefined, b: AccountKey) => a?.userId === b.userId && a.website === b.website;
 const ACCOUNT_CHANGED = "The Cloudroom account changed. Try again.";
 /** Throws when a reset aborted `signal`; a caller's own timeout is left to fail as before. */
 const cancelled = (signal: AbortSignal) => { if (signal.reason instanceof CloudroomError) throw signal.reason; };
 /** Throws once a reset cancelled `only`, or `account`, just read, is not `only`'s. Call it after the last await before a write. */
 const check = (only: AccountRequest, account: SandboxAccount | null) => {
   cancelled(only.signal);
-  if (account?.userId !== only.account.userId || account.website !== only.account.website) throw new CloudroomError(ACCOUNT_CHANGED);
+  if (!sameAccount(account, only.account)) throw new CloudroomError(ACCOUNT_CHANGED);
 };
 export type SandboxConnection = { url: string; token: string };
 export type SandboxTrigger = "app_launch" | "app_activity" | "composer" | "thread_typing" | "thread_view" | "restore_retry" | "teleport_local";
@@ -227,24 +228,52 @@ function claudeVariables(value: string): Record<string, string> | null {
   return { CLAUDE_CODE_OAUTH_TOKEN: token, ...(typeof plan === "string" && plan ? { CLAUDE_CODE_SUBSCRIPTION_TYPE: plan } : {}) };
 }
 
-/** Why `codex login` failed: Codex's own last line, with a fix for `forced_login_method = "api"`, which blocks the ChatGPT sign-in Cloudroom needs. */
-export function codexLoginFailure(output: string): string {
-  if (!output.includes("ChatGPT login is disabled")) {
-    const last = output.replace(/\x1b\[[0-9;]*m/g, "").trim().split("\n").at(-1)?.trim().slice(0, 300);
-    return last ? `Codex sign-in failed: ${last}` : "Codex sign-in did not finish. Click Connect to try again.";
+type CodexLoginStopReason = "timed_out" | "cancelled";
+export type CodexLoginErrorCode = "timed_out" | "cancelled" | "login_failed";
+
+/** Why `codex login` failed: timeout, browser cancel, `forced_login_method = "api"`, or Codex's own last line. */
+export function codexLoginFailure(output: string, stopReason: CodexLoginStopReason | null = null): string {
+  if (stopReason === "timed_out") {
+    return "Codex sign-in timed out waiting for your browser. Click Connect to try again, or copy the link into another browser.";
   }
-  const config = join(process.env.CODEX_HOME || join(homedir(), ".codex"), "config.toml");
-  return `Codex on this ${COMPUTER} only allows API-key login, but Cloudroom needs ChatGPT sign-in. Remove \`forced_login_method = "api"\` from ${config}, then click Connect again. If the file is locked, run \`chflags nouchg ${config}\` first.`;
+  const clean = output.replace(/\x1b\[[0-9;]*m/g, "");
+  if (clean.includes("ChatGPT login is disabled")) {
+    const config = join(process.env.CODEX_HOME || join(homedir(), ".codex"), "config.toml");
+    return `Codex on this ${COMPUTER} only allows API-key login, but Cloudroom needs ChatGPT sign-in. Remove \`forced_login_method = "api"\` from ${config}, then click Connect again. If the file is locked, run \`chflags nouchg ${config}\` first.`;
+  }
+  if (clean.includes("Login cancelled")) {
+    return "Codex sign-in was cancelled in your browser. Click Connect to try again.";
+  }
+  const last = clean.trim().split("\n").at(-1)?.trim().slice(0, 300);
+  return last ? `Codex sign-in failed: ${last}` : "Codex sign-in did not finish. Click Connect to try again.";
 }
 
+const MAC_CODEX_LOGIN_TIMEOUT_MS = 10 * 60_000;
+const MAC_CODEX_INSTALL_STALE_MS = 20_000;
+const MAC_CODEX_FINISHED_TTL_MS = 2 * 60_000;
+
 /** `installingSince` is set while a missing Codex installs before sign-in, in ms since 1970. */
-type MacCodexLogin = { child: ChildProcess | null; url: string | null; error: string | null; done: boolean; installingSince: number | null };
+type MacCodexLogin = {
+  child: ChildProcess | null;
+  url: string | null;
+  error: string | null;
+  errorCode: CodexLoginErrorCode | null;
+  done: boolean;
+  installingSince: number | null;
+  startedAt: number;
+  lastSeenAt: number;
+  finishedAt: number | null;
+  stopReason: CodexLoginStopReason | null;
+  cloudCopied: boolean;
+  /** The upload of this login to Cloud while it runs, so other status checks wait for it. */
+  cloudCopy: Promise<void> | null;
+  reported: boolean;
+};
 let macCodexLoginRun: MacCodexLogin | null = null;
 // Most Windows PCs have no Node, so npm would fail there (#475).
 const codexInstallHint = () => process.platform === "win32" ? "Install it in PowerShell with `irm https://chatgpt.com/codex/install.ps1 | iex`" : "Install it with `npm i -g @openai/codex`";
 const codexMissing = () => `Codex is not installed on this ${COMPUTER}.${process.platform === "darwin" ? " Cloudroom never runs the copy inside Codex.app or ChatGPT.app." : ""} ${codexInstallHint()}, then click Connect again.`;
 
-type InstallEvents = Awaited<ReturnType<typeof runProviderCliInstall>>;
 let codexInstall: Promise<void> | null = null;
 /** Installs Codex on this Mac with the provider's own installer, the one Local threads use. A sign-in started after a
  *  cancel joins the install still running, instead of queueing a second one that fails once Codex is there. */
@@ -256,75 +285,117 @@ function installMacCodex(deps: WorkSessionDeps): Promise<void> {
 async function runMacCodexInstall(deps: WorkSessionDeps): Promise<void> {
   const started = Date.now();
   const events = await runProviderCliInstall(deps, { hostId: requirePrimaryHostId(deps), provider: "codex", actionKind: "install" });
-  const ok = events.some(event => event.type === "completed" && event.success);
-  const message = ok ? null : installFailure(events);
-  // A second "started" means the normal command failed and the official installer ran.
-  reportCliInstall("codex", events.filter(event => event.type === "started").length > 1 ? "repair" : "codex_connect", ok ? "ok" : "failed", Date.now() - started, message);
-  if (message) throw new Error(message);
-}
-
-/** Why an install failed: its error, else the last command's final output lines and exit, without colors or npm's spinner. */
-function installFailure(events: InstallEvents): string {
-  const error = events.filter(event => event.type === "error").at(-1);
-  if (error?.type === "error") return error.message;
-  const lastStart = events.map(event => event.type).lastIndexOf("started");
-  const tail = events.slice(lastStart + 1).map(event => event.type === "output" ? event.text : "").join("")
-    .replace(/\x1b\[[0-9;?]*[A-Za-z]|[⠀-⣿]/gu, "").split("\n").map(line => line.trim()).filter(Boolean).slice(-3).join(" ").slice(-300);
-  const done = events.filter(event => event.type === "completed").at(-1);
-  const exit = done?.type !== "completed" ? "it stopped early" : done.exitCode !== null ? `exit code ${done.exitCode}` : `signal ${done.signal ?? "unknown"}`;
-  return tail ? `${tail} (${exit})` : `The installer failed (${exit})`;
+  const summary = reportProviderCliInstallResult({
+    provider: "codex",
+    trigger: events.filter(event => event.type === "started").length > 1 ? "repair" : "codex_connect",
+    action: "install",
+    startedAt: started,
+    events,
+  });
+  if (!summary.ok) throw new Error(summary.message ?? "The installer failed");
 }
 
 /** Runs `codex login` on this Mac. Codex opens the default browser and saves the login itself; one run at a time, 10 minutes at most.
  *  No Codex found means not installed: a bare `codex` could reach the one inside Codex.app through PATH (#96). A missing Codex is
  *  installed first, and the run reports the install while it lasts, never a silent wait (ADR 20261111-123959). */
 export function startMacCodexLogin(deps: WorkSessionDeps): MacCodexLogin {
-  if (macCodexLoginRun && !macCodexLoginRun.done) return macCodexLoginRun;
-  const run: MacCodexLogin = { child: null, url: null, error: null, done: false, installingSince: null };
+  if (macCodexLoginRun && !macCodexLoginRun.done) {
+    macCodexLoginRun.lastSeenAt = Date.now();
+    return macCodexLoginRun;
+  }
+  const now = Date.now();
+  const run: MacCodexLogin = {
+    child: null, url: null, error: null, errorCode: null, done: false, installingSince: null,
+    startedAt: now, lastSeenAt: now, finishedAt: null, stopReason: null, cloudCopied: false, cloudCopy: null, reported: false,
+  };
   macCodexLoginRun = run;
   const codex = findCliExecutable("codex");
   if (codex) {
     runCodexLogin(run, codex);
     return run;
   }
-  run.installingSince = Date.now();
+  run.installingSince = now;
   installMacCodex(deps).then(() => {
     run.installingSince = null;
     // Cancelled while installing: the install stays, the sign-in doesn't start.
-    if (macCodexLoginRun !== run) return;
+    if (macCodexLoginRun !== run || run.stopReason !== null) return;
+    // No screen is still watching after a slow install: skip opening a stray browser tab.
+    if (Date.now() - run.lastSeenAt > MAC_CODEX_INSTALL_STALE_MS) {
+      Object.assign(run, { stopReason: "cancelled" as const, done: true, finishedAt: Date.now() });
+      return;
+    }
     const installed = findCliExecutable("codex");
     if (installed) runCodexLogin(run, installed);
-    else Object.assign(run, { done: true, error: codexMissing() });
+    else Object.assign(run, { done: true, finishedAt: Date.now(), errorCode: "login_failed" as const, error: codexMissing() });
   }, (error: unknown) => {
+    if (macCodexLoginRun !== run || run.stopReason !== null) return;
     const reason = (error instanceof Error ? error.message : String(error)).trim().replace(/[^.!?]$/, "$&.");
-    Object.assign(run, { installingSince: null, done: true, error: `Codex could not be installed on this ${COMPUTER}: ${reason} Try again.` });
+    Object.assign(run, { installingSince: null, done: true, finishedAt: Date.now(), errorCode: "login_failed" as const, error: `Codex could not be installed on this ${COMPUTER}: ${reason} Try again.` });
   });
   return run;
 }
 
 function runCodexLogin(run: MacCodexLogin, codex: string): void {
-  const child = spawnPortableProcess({ command: codex, args: ["login"], stdio: ["ignore", "pipe", "pipe"], timeout: 10 * 60_000, windowsHide: true });
+  // Own the timeout so Windows `taskkill` (exit code 1) records a timeout instead of dumping Codex's last stdout line.
+  const child = spawnPortableProcess({ command: codex, args: ["login"], stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
   run.child = child;
+  const timer = setTimeout(() => {
+    if (run.done || run.stopReason !== null) return;
+    run.stopReason = "timed_out";
+    void killPortableProcess(child, "SIGTERM");
+  }, MAC_CODEX_LOGIN_TIMEOUT_MS);
+  timer.unref?.();
   let output = "";
-  const read = (chunk: Buffer) => { output += chunk.toString(); run.url ??= output.match(/https:\/\/auth\.openai\.com\/\S+/)?.[0] ?? null; };
+  const read = (chunk: Buffer) => {
+    if (run.done || run.stopReason !== null) return;
+    output += chunk.toString();
+    const match = output.replace(/\x1b\[[0-9;]*m/g, "").match(/https:\/\/auth\.openai\.com\/\S+(?=\s)/);
+    if (match) run.url = match[0];
+  };
   child.stdout?.on("data", read);
   child.stderr?.on("data", read);
   child.on("error", (error: NodeJS.ErrnoException) => {
+    clearTimeout(timer);
+    if (run.stopReason === "cancelled") { run.done = true; run.finishedAt = Date.now(); return; }
     run.done = true;
+    run.finishedAt = Date.now();
+    run.errorCode = "login_failed";
     run.error = error.code === "ENOENT" ? codexMissing() : `Codex sign-in could not start: ${error.message}`;
   });
-  // A cancel or the 10-minute timeout kills Codex (code null); only a real exit has an error worth showing.
-  child.on("exit", code => { run.done = true; if (code !== 0) run.error ??= codexLoginFailure(code === null ? "" : output); });
+  child.on("exit", code => {
+    clearTimeout(timer);
+    run.done = true;
+    run.finishedAt = Date.now();
+    if (run.stopReason === "cancelled") return;
+    if (run.stopReason === "timed_out" || code !== 0) {
+      const timedOut = run.stopReason === "timed_out";
+      run.errorCode ??= timedOut ? "timed_out" : output.includes("Login cancelled") ? "cancelled" : "login_failed";
+      run.error ??= codexLoginFailure(code === null && !timedOut ? "" : output, run.stopReason);
+    }
+  });
 }
-/** The current `codex login` run; a finished run is returned once, then forgotten. */
+/** The current `codex login` run; finished runs stay readable briefly so concurrent pollers don't miss the result. */
 export function macCodexLogin(): MacCodexLogin | null {
   const run = macCodexLoginRun;
-  if (run?.done) macCodexLoginRun = null;
+  if (!run) return null;
+  if (!run.done) {
+    run.lastSeenAt = Date.now();
+    return run;
+  }
+  if (run.stopReason === "cancelled" || (run.finishedAt !== null && Date.now() - run.finishedAt > MAC_CODEX_FINISHED_TTL_MS)) {
+    macCodexLoginRun = null;
+    return null;
+  }
   return run;
 }
 export function cancelMacCodexLogin(): void {
-  if (macCodexLoginRun?.child) killPortableProcess(macCodexLoginRun.child, "SIGTERM");
+  const run = macCodexLoginRun;
+  if (!run) return;
+  run.stopReason = "cancelled";
+  run.done = true;
+  run.finishedAt = Date.now();
   macCodexLoginRun = null;
+  if (run.child) void killPortableProcess(run.child, "SIGTERM");
 }
 
 /** When the saved Codex access token stops working, in milliseconds, or null when the login has none. */
@@ -1074,6 +1145,8 @@ export class SandboxDirectory {
   private uploaded = new Map<string, string>();
   /** Gets the threads automations started, from each awake check; the app shows the ones it doesn't have yet. */
   onRuns: (runs: AutomationRun[]) => void = () => {};
+  /** Runs when an awake check discovers a newly-awake remote sandbox (Loop, subagent, phone), so the helper attaches now. */
+  onRemoteAwake: () => void = () => {};
   /** Gets the token the website refused as signed out, so the app signs out too and asks to sign in again. */
   onSignedOut: (token: string) => void = () => {};
   /** `woke` runs after each wake, so the Mac helper lists the new sandbox now instead of at its next minute check. */
@@ -1090,9 +1163,9 @@ export class SandboxDirectory {
   /** Aborted by each reset (#1940): requests sent before an account switch or sign-out never fill the next one's state. */
   private session = new AbortController();
   /** Binds login work to the account signed in now, or nowhere once `signal` is aborted (#1940). */
-  private async bind(signal = this.session.signal): Promise<AccountRequest> {
+  private async bind(signal = this.session.signal, status: number | null = null): Promise<AccountRequest> {
     const account = await this.account();
-    if (!account) throw new CloudroomError("Sign in to Cloudroom to use cloud sandboxes.");
+    if (!account) throw new CloudroomError("Sign in to Cloudroom to use cloud sandboxes.", status);
     cancelled(signal);
     return { account, signal };
   }
@@ -1348,36 +1421,46 @@ export class SandboxDirectory {
   /** Counts awake-list checks, failed ones too, so a thread found asleep is checked again after each one and a
    *  failed check shows on it as before. */
   awakeChecks = 0;
+  private awakeSeeded = false;
   private awakeNext = 0;
   private soonUntil = 0;
   private awakeEvery = 60_000;
   private awakeIssue: CloudroomError | null = null;
   private awakeCheck: Promise<void> | null = null;
+  private awakeForced = false;
   /** The account's awake sandboxes: one website call per app, at most every `recheck_ms`, however many threads it has.
    *  A failed check is retried within 10 s and keeps `awakeIssue`, so threads it can't place aren't taken for asleep. */
   private async awakeList(fresh = false): Promise<Map<string, { origin: string; token: string }>> {
     if (!fresh && Date.now() < this.awakeNext) return this.awake;
+    if (fresh && this.awakeCheck) this.awakeForced = true;
     if (!this.awakeCheck) {
       const checkedSeq = this.forgetSeq;
       const checked = [...this.forgotten.keys()];
       const startedAt = Date.now();
+      this.awakeForced = fresh;
       const check: Promise<void> = this.call({ action: "awake" }).then(value => awakeSchema.parse(value)).then(listed => {
         if (this.awakeCheck !== check) return;
-        const before = this.awake.size;
+        const prev = this.awake;
+        const seeded = this.awakeSeeded;
+        const before = prev.size;
         const now = Date.now();
         this.awake = new Map(listed.sandboxes.map(({ thread, origin, token }) => [thread, { origin, token }]));
+        this.awakeSeeded = true;
         for (const [thread, view] of this.views) {
           if (view.state === "awake" && !this.awake.has(thread) && !this.wakes.has(thread) && !this.preloads.has(thread) && (view.at ?? 0) < startedAt) this.views.delete(thread);
         }
-        this.recheckedAt = new Map(listed.sandboxes.map(({ thread }) => [thread, now]));
+        if (this.awakeForced) this.recheckedAt = new Map(listed.sandboxes.map(({ thread }) => [thread, now]));
+        else for (const thread of this.recheckedAt.keys()) if (!this.awake.has(thread)) this.recheckedAt.delete(thread);
         for (const [thread, seq] of this.forgotten) if (seq <= checkedSeq) this.forgotten.delete(thread);
         if (this.refused && (this.awake.has(this.refused.thread) || (this.refused.code === CONCURRENT_LIMIT && this.awake.size < before))) this.refused = null;
         if (this.awake.size < before) for (const [thread, waiting] of this.backoff) if (waiting.refusal?.code === CONCURRENT_LIMIT) this.backoff.delete(thread);
         this.awakeChecks++;
+        const remoteAwake = seeded && listed.sandboxes.some(({ thread }) => !prev.has(thread) && now - (this.wakeStarts.get(thread) ?? 0) >= 120_000);
         if (listed.runs.length) this.onRuns(listed.runs);
         this.awakeEvery = listed.recheck_ms;
         this.awakeIssue = null;
         this.awakeNext = now + (now < this.soonUntil ? SOON_MS : listed.recheck_ms);
+        if (remoteAwake) this.onRemoteAwake();
       }, (error: unknown) => {
         if (this.awakeCheck !== check) return;
         const now = Date.now();
@@ -1385,7 +1468,7 @@ export class SandboxDirectory {
         for (const thread of this.forgotten.keys()) this.recheckedAt.set(thread, now);
         this.awakeIssue = error instanceof CloudroomError ? error : new CloudroomError("The website's list of awake cloud sandboxes was unreadable.");
         this.awakeNext = now + Math.min(this.awakeEvery, 10_000);
-      }).finally(() => { if (this.awakeCheck === check) this.awakeCheck = null; });
+      }).finally(() => { if (this.awakeCheck === check) { this.awakeCheck = null; this.awakeForced = false; } });
       this.awakeCheck = check;
     }
     await this.awakeCheck;
@@ -1745,7 +1828,7 @@ export class SandboxDirectory {
     this.signIns = null;
     this.mcpNames = null;
     this.mcpAt = 0;
-    this.mcpDigest = "";
+    this.mcpDigest = null;
     this.deepapiNext = 0;
     this.deepapi = null;
     this.deepapiKey = null;
@@ -1753,11 +1836,13 @@ export class SandboxDirectory {
     this.burning.clear();
     this.coachBurning.clear();
     this.awake = new Map();
+    this.awakeSeeded = false;
     this.recheckedAt.clear();
     this.forgotten.clear();
     this.awakeNext = 0;
     this.awakeIssue = null;
     this.awakeCheck = null;
+    this.awakeForced = false;
     this.backoff.clear();
     this.restoreProgress.clear();
     this.stopTimers();
@@ -1792,6 +1877,12 @@ export class SandboxDirectory {
     this.views.delete(thread);
     this.awake.delete(thread);
     this.forgotten.set(thread, ++this.forgetSeq);
+  }
+  /** Clears retry cooldowns on user Retry without bypassing website refusals (limits, queue, restore). */
+  retryNow(thread: string): void {
+    this.recheckedAt.delete(thread);
+    if (this.awakeIssue) this.awakeNext = 0;
+    if (this.backoff.get(thread)?.refusal === null) this.backoff.delete(thread);
   }
   private drop(thread: string): void {
     this.views.delete(thread);
@@ -2034,11 +2125,15 @@ export class SandboxDirectory {
   }
 
   /** The account's Cloud environment, shared with the website: variables (names only), repos, and the setup script. */
-  async environment(request: CloudEnvironmentRequest | McpChange): Promise<CloudEnvironment> {
-    const environment = environmentSchema.parse(await this.call(request, "environment"));
-    const scoped = "envId" in request && Boolean(request.envId);
-    if (!scoped) this.mcpNames = environment.mcp;
-    if (environment.skillsSource) this.configOwner = environment.skillsSource;
+  async environment(request: CloudEnvironmentRequest | McpChange, only?: AccountRequest): Promise<CloudEnvironment> {
+    const session = this.session.signal;
+    const bound = only ?? await this.bind(session, 401);
+    const environment = environmentSchema.parse(await this.call(request, "environment", bound));
+    if (!session.aborted && sameAccount(await this.account().catch(() => null), bound.account) && !session.aborted) {
+      const scoped = "envId" in request && Boolean(request.envId);
+      if (!scoped) this.mcpNames = { website: bound.account.website, userId: bound.account.userId, names: environment.mcp };
+      if (environment.skillsSource) this.configOwner = environment.skillsSource;
+    }
     return environment;
   }
 
@@ -2194,50 +2289,66 @@ export class SandboxDirectory {
   }
 
   /** MCP servers in the cloud, as of the last Cloud environment answer. */
-  private mcpNames: string[] | null = null;
+  private mcpNames: { website: string; userId: string; names: string[] } | null = null;
   private mcpAt = 0;
-  private mcpDigest = "";
+  private mcpDigest: { website: string; userId: string; digest: string } | null = null;
+  private cachedMcpNames(account: SandboxAccount): string[] | null {
+    return this.mcpNames && sameAccount(this.mcpNames, account) ? this.mcpNames.names : null;
+  }
   /** Adds MCP servers from this Mac to the Cloud environment, or removes them. */
   async setMacMcp(names: string[], cloud: boolean, envId?: string | null): Promise<CloudEnvironment> {
     const target = envId ? { envId } : {};
     if (!cloud) return this.environment({ action: "mcp", ...target, servers: {}, remove: names });
+    const only = await this.bind(this.session.signal, 401);
     const servers = Object.fromEntries((await macMcpServers()).flatMap(({ name, server }) => server && names.includes(name) ? [[name, server]] : []));
+    cancelled(only.signal);
     if (!Object.keys(servers).length) throw new CloudroomError(`Those MCP servers only work on this ${COMPUTER}.`, 400);
-    return this.environment({ action: "mcp", ...target, servers, remove: [] });
+    return this.environment({ action: "mcp", ...target, servers, remove: [] }, only);
   }
   /** Copies edits to this Mac's MCP servers, such as a new key, to the ones already in the cloud. At most once a minute;
    *  never removes one, so a server missing for a moment stays in the cloud. */
   async refreshMacMcp(): Promise<void> {
     if (Date.now() - this.mcpAt < RECHECK_MS) return;
+    const session = this.session.signal;
     this.mcpAt = Date.now();
-    const names = this.mcpNames ?? (await this.environment({ action: "get" })).mcp;
+    const only = await this.bind(session, 401);
+    const names = this.cachedMcpNames(only.account) ?? (await this.environment({ action: "get" }, only)).mcp;
     if (!names.length) return;
     const servers = Object.fromEntries((await macMcpServers()).flatMap(({ name, server }) => server && names.includes(name) ? [[name, server]] : []));
+    cancelled(only.signal);
     const digest = createHash("sha256").update(JSON.stringify(servers)).digest("hex");
-    if (digest === this.mcpDigest || !Object.keys(servers).length) return;
-    await this.environment({ action: "mcp", servers, remove: [] });
-    this.mcpDigest = digest;
+    if ((this.mcpDigest && sameAccount(this.mcpDigest, only.account) && this.mcpDigest.digest === digest) || !Object.keys(servers).length) return;
+    await this.environment({ action: "mcp", servers, remove: [] }, only);
+    if (!session.aborted && sameAccount(await this.account().catch(() => null), only.account) && !session.aborted) {
+      this.mcpDigest = { website: only.account.website, userId: only.account.userId, digest };
+    }
   }
 
   /** The account's cloud MCP sign-ins: Claude Code's `mcpOAuth` records. Read from the website at most every 5 minutes. */
-  private signIns: { at: number; value: Promise<Record<string, unknown>> } | null = null;
+  private signIns: { website: string; userId: string; at: number; value: Promise<Record<string, unknown>> } | null = null;
   private cloudMcpSignIns(fresh = false, only?: AccountRequest): Promise<Record<string, unknown>> {
-    if (fresh || !this.signIns || Date.now() - this.signIns.at > 5 * 60_000) {
+    const match = this.signIns && (!only || sameAccount(this.signIns, only.account));
+    if (fresh || !match || Date.now() - this.signIns!.at > 5 * 60_000) {
+      const session = this.session.signal;
       const value = this.cloudLogin("mcp", only).then(text => {
         const saved = (text ? JSON.parse(text) : null) as { mcpOAuth?: unknown } | null;
         return saved?.mcpOAuth && typeof saved.mcpOAuth === "object" && !Array.isArray(saved.mcpOAuth) ? saved.mcpOAuth as Record<string, unknown> : {};
       });
-      value.catch(() => { this.signIns = null; });
-      this.signIns = { at: Date.now(), value };
+      if (fresh || !only) return value;
+      const entry = { website: only.account.website, userId: only.account.userId, at: Date.now(), value };
+      value.catch(() => { if (this.signIns === entry) this.signIns = null; });
+      if (!session.aborted) this.signIns = entry;
+      return value;
     }
-    return this.signIns.value;
+    return this.signIns!.value;
   }
   /** For each cloud MCP server that uses OAuth: whether the cloud has signed in to it yet. Others are left out. */
   async mcpSignIns(servers: MacMcpServer[]): Promise<Record<string, "needed" | "done">> {
-    const inCloud = this.mcpNames ?? (await this.environment({ action: "get" })).mcp;
+    const only = await this.bind(this.session.signal, 401);
+    const inCloud = this.cachedMcpNames(only.account) ?? (await this.environment({ action: "get" }, only)).mcp;
     const remote = servers.flatMap(({ name, server }) => inCloud.includes(name) && isRemoteMcp(server) ? [{ name, server }] : []);
     if (!remote.length) return {};
-    const saved = Object.values(await this.cloudMcpSignIns()) as Partial<McpSignIn>[];
+    const saved = Object.values(await this.cloudMcpSignIns(false, only)) as Partial<McpSignIn>[];
     const states = await Promise.all(remote.map(async ({ name, server }) =>
       saved.some(signIn => signIn?.serverName === name && (signIn.accessToken || signIn.refreshToken)) ? "done" as const
         : await needsMcpSignIn(server) ? "needed" as const : null));

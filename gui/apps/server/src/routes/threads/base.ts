@@ -1,3 +1,4 @@
+import { and, eq, isNotNull, isNull } from "drizzle-orm";
 import {
   THREAD_SEARCH_LIMIT_PER_GROUP_DEFAULT,
   THREAD_SEARCH_LIMIT_PER_GROUP_MAX,
@@ -7,10 +8,12 @@ import {
   getEnvironment,
   getThread,
   getThreadSectionById,
+  hydrateThreadSearchFromExternalMatches,
   listLatestEventTimesByThreadIds,
   listThreadMentionRowsByIds,
   listThreadsWithPendingInteractionState,
   searchThreadsWithPendingInteractionState,
+  threads as threadsTable,
   updateThread,
   type ThreadSearchResultGroup as DbThreadSearchResultGroup,
   type UpdateThreadInput,
@@ -67,6 +70,7 @@ import { assertValidParentThread } from "../../services/threads/thread-parent.js
 import { handleThreadOwnershipChange } from "../../services/threads/thread-ownership.js";
 import { applyThreadExecutionOverride } from "../../services/threads/thread-execution-override.js";
 import { cloudroom, isCloudThread } from "../../services/cloudroom/commands.js";
+import { normalizeCloudProvider } from "../../services/cloudroom/events.js";
 import { binding, cloudExecutions } from "../../services/cloudroom/store.js";
 import {
   requireSwitchableThread,
@@ -362,7 +366,7 @@ export function registerThreadBaseRoutes(app: Hono, deps: AppDeps): void {
     );
   });
 
-  get(routes.search, (context, query) => {
+  get(routes.search, async (context, query) => {
     const searchQuery = query.query.trim();
     if (countNonWhitespaceChars(searchQuery) < 2) {
       throw new ApiError(
@@ -375,14 +379,55 @@ export function registerThreadBaseRoutes(app: Hono, deps: AppDeps): void {
     if (query.projectId) {
       requirePublicProject(deps.db, query.projectId);
     }
+    const filterOpts = {
+      ...(query.projectId ? { projectId: query.projectId } : {}),
+      ...(query.hasParent ? { hasParent: query.hasParent === "true" } : {}),
+    };
+    const filterThreadIds =
+      deps.searchIndex &&
+      (query.projectId !== undefined || query.hasParent !== undefined)
+        ? deps.db
+            .select({ id: threadsTable.id })
+            .from(threadsTable)
+            .where(
+              and(
+                isNull(threadsTable.deletedAt),
+                eq(threadsTable.visibility, "visible"),
+                query.projectId
+                  ? eq(threadsTable.projectId, query.projectId)
+                  : undefined,
+                query.hasParent === "true"
+                  ? isNotNull(threadsTable.parentThreadId)
+                  : query.hasParent === "false"
+                    ? isNull(threadsTable.parentThreadId)
+                    : undefined,
+              ),
+            )
+            .all()
+            .map((row) => row.id)
+        : undefined;
+    const workerMatches = deps.searchIndex
+      ? await deps.searchIndex.search(searchQuery, {
+          filterThreadIds,
+          limitPerGroup,
+        })
+      : null;
+    const searchResults =
+      workerMatches !== null
+        ? hydrateThreadSearchFromExternalMatches(deps.db, {
+            limitPerGroup,
+            query: searchQuery,
+            rows: workerMatches,
+            ...filterOpts,
+          })
+        : searchThreadsWithPendingInteractionState(deps.db, {
+            query: searchQuery,
+            limitPerGroup,
+            ...filterOpts,
+          });
     return context.json(
       buildThreadSearchResponse(deps, {
-        ...searchThreadsWithPendingInteractionState(deps.db, {
-          query: searchQuery,
-          limitPerGroup,
-          ...(query.projectId ? { projectId: query.projectId } : {}),
-          ...(query.hasParent ? { hasParent: query.hasParent === "true" } : {}),
-        }),
+        ...searchResults,
       }) satisfies ThreadSearchResponse,
     );
   });
@@ -497,7 +542,10 @@ export function registerThreadBaseRoutes(app: Hono, deps: AppDeps): void {
 
     // Another harness, or a Cloud model change its Core can't make in the session, moves the thread in place (ADR 0211).
     // Cloud Claude changes models in the same session, as Local does: the pick is saved now and rides the next prompt.
-    const switchTo = payload.providerId ?? thread.providerId;
+    const providerId = payload.providerId ?? thread.providerId;
+    const switchTo = isCloudThread(thread)
+      ? (normalizeCloudProvider(providerId, payload.model) ?? providerId)
+      : providerId;
     const checkIdleSession = payload.idleSessionOnly ? () => {
       const current = requireSwitchableThread(deps, thread.id);
       if (current.providerId !== switchTo || current.executionTarget !== thread.executionTarget) {

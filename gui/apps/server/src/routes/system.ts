@@ -97,6 +97,7 @@ import { environmentProviderMachineAvailability } from "../services/environments
 import { machineProviderAcceptsEmptyInputs } from "../services/machines/provider-availability.js";
 import { requirePublicProject } from "../services/lib/entity-lookup.js";
 import { clearUnsentMinutes } from "../services/cloudroom/time-in-app.js";
+import { clearUnsentCrashes } from "../services/cloudroom/setup-telemetry.js";
 import { setMacCommandReview } from "../services/cloudroom/previews.js";
 
 const LEADING_ENVIRONMENT_PROVIDER_IDS: readonly string[] = [
@@ -314,13 +315,34 @@ export function registerSystemRoutes(
           ? showUnhandledProviderEvents
           : diagnosticValue,
     });
+    // A phone over Connect may turn these on, never off (#3550).
+    if (
+      getGateAuthKind(context) !== null &&
+      ((current.commandGuardEnabled && !updatedSettings.commandGuardEnabled) ||
+        (current.macCommandReviewEnabled && !updatedSettings.macCommandReviewEnabled))
+    )
+      throw new ApiError(
+        403,
+        "forbidden",
+        "Turn off Command Guard or Mac command review on the computer, not remotely",
+      );
     if (updatedSettings.macCommandReviewEnabled !== current.macCommandReviewEnabled) {
       await setMacCommandReview(deps, updatedSettings.macCommandReviewEnabled);
+    }
+    if (getGateAuthKind(context) !== null) {
+      // A desktop save may have turned them on during the await; never write off over it.
+      const latest = getAppSettings(deps.db);
+      updatedSettings.commandGuardEnabled ||= latest.commandGuardEnabled;
+      updatedSettings.macCommandReviewEnabled ||= latest.macCommandReviewEnabled;
     }
     setAppSettings(deps.db, updatedSettings);
     deps.telemetry.setEnabled(updatedSettings.telemetryEnabled);
     if (!updatedSettings.telemetryEnabled) {
       void clearUnsentMinutes(deps).catch(() => {});
+    }
+    if (!updatedSettings.telemetryEnabled || !current.telemetryEnabled) {
+      // Drop queued crashes recorded while telemetry was off (both when opting out and before turning back on).
+      void clearUnsentCrashes(deps.config.dataDir).catch(() => {});
     }
     deps.hub.notifySystem(["config-changed"]);
     if (current.providerAutoUpdate.some((id) => !updatedSettings.providerAutoUpdate.includes(id))) {

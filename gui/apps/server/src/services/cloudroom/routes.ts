@@ -37,7 +37,7 @@ import { importConductorExport, importNativeSessions, listConductorExport, listN
 import { conductorAppFound } from "./session-import-more.js";
 import { exportableChats, exportChats } from "./chat-export.js";
 import { copyToMac, openOnMac, teleportingToLocal, teleportToLocal } from "./teleport-local.js";
-import { cloudEnvironmentRequestSchema, macCodexLogin, macMcpServers, macSkills, macVariables, sandboxThread, startMacCodexLogin, type CloudEnvironmentRequest } from "./sandboxes.js";
+import { cancelMacCodexLogin, cloudEnvironmentRequestSchema, macCodexLogin, macMcpServers, macSkills, macVariables, sandboxThread, startMacCodexLogin, type CloudEnvironmentRequest } from "./sandboxes.js";
 import { CloudroomError } from "./client.js";
 import { projectLoopSettings } from "./project-loops.js";
 import { recentCloudRuns, tokenUsageSince, weightedRun, type CloudRun } from "./loop-usage.js";
@@ -65,7 +65,7 @@ import { connectAccount, registerConnect } from "./connect-relay.js";
 import { getGateAuthKind } from "../../request-context.js";
 import { noteActiveMinute, timeInApp } from "./time-in-app.js";
 import { starPrompt, starRepo } from "./star-prompt.js";
-import { callTicket, cardsLeft, confirmStrike, popupState, recordChecklistHide, recordCorner, recordPlanLoops, recordPopup } from "./popups.js";
+import { callTicket, cardsLeft, confirmLocalHandoff, confirmStrike, popupState, recordChecklistHide, recordCorner, recordPlanLoops, recordPopup } from "./popups.js";
 import { activation, noteSkillDone } from "./activation.js";
 import { copyMacGithub, disconnectGithub, githubAccount, githubAuth } from "./github-login.js";
 import { addGitlabRepo, addGithubRepo, projectBranches, macRepoSuggestions, repoSuggestions } from "./repo-suggestions.js";
@@ -75,7 +75,7 @@ import { skillSuggestion, skillSuggestionEvent } from "../threads/skill-suggesti
 import { readUiPreferences } from "../system/ui-preferences.js";
 import { readWrapped } from "../system/wrapped.js";
 import { forgetCloudAccountSwitch, noteCloudAccountSwitch } from "./account-switches.js";
-import { ACTIVATION_STEPS, CLOUD_CHOICE_ACTIONS, CLOUD_CHOICE_REASONS, CORNER_ANSWERS, CORNER_CARDS, FEATURE_USAGE_EXECUTIONS, FEATURE_USAGE_KEYS, POPUP_DETAILS, POPUPS, SETUP_ACTIONS, SETUP_AGENTS, SETUP_DETAILS, SETUP_STEPS, SHARE_CLICKS, UPGRADE_PROMPTS, WRAPPED_ACTIONS } from "../system/telemetry.js";
+import { ACTIVATION_STEPS, CLOUD_CHOICE_ACTIONS, CLOUD_CHOICE_REASONS, CORNER_ANSWERS, CORNER_CARDS, FEATURE_USAGE_EXECUTIONS, FEATURE_USAGE_KEYS, POPUP_DETAILS, POPUPS, SETUP_ACTIONS, SETUP_AGENTS, SETUP_DETAILS, SETUP_STEPS, SHARE_CLICKS, UPGRADE_PROMPT_DETAILS, UPGRADE_PROMPTS, WRAPPED_ACTIONS } from "../system/telemetry.js";
 
 const SAFE_SETTINGS_SEARCH = /^(?=.{2,40}$)\p{L}+(?: \p{L}+){0,3}$/u;
 // A Cloud loop run's request (auto_<loop>_<due>), the website's name for the run that starts its thread.
@@ -317,8 +317,9 @@ export function installCloudroomRoutes(app: Hono, deps: AppDeps, plugins: Plugin
     const state = await popupState(deps, context.req.query("fresh") === "1");
     return context.json(state && { ...state, cardsLeft: cardsLeft(state) });
   });
-  // "I understand" on the first-strike banner (docs/scopes/uncensored.md).
+  // "I understand" on the first-strike banner and dismissal of the Cloud-to-Local handoff band (docs/scopes/uncensored.md).
   app.post("/api/v1/cloudroom/strike", async (context) => context.json({ ok: await confirmStrike(deps).catch(() => false) }));
+  app.post("/api/v1/cloudroom/local-handoff", async (context) => context.json({ ok: await confirmLocalHandoff(deps).catch(() => false) }));
   app.post("/api/v1/cloudroom/popups", async (context) => {
     const input = z.object({ popup: z.enum(POPUPS), event: z.enum(["shown", "closed"]), detail: z.enum(POPUP_DETAILS).optional() }).strict().parse(await context.req.json());
     return context.json({ ok: await recordPopup(deps, input.popup, input.event, input.detail) });
@@ -378,10 +379,11 @@ export function installCloudroomRoutes(app: Hono, deps: AppDeps, plugins: Plugin
   });
   const viewedUpgradePrompts = new Set<string>();
   app.post("/api/v1/cloudroom/upgrade-prompt", async (context) => {
-    const parsed = z.object({ where: z.enum(UPGRADE_PROMPTS), action: z.enum(["viewed", "clicked"]) }).strict().safeParse(await context.req.json().catch(() => null));
+    const parsed = z.object({ where: z.enum(UPGRADE_PROMPTS), action: z.enum(["viewed", "clicked"]), detail: z.enum(UPGRADE_PROMPT_DETAILS).optional() }).strict().safeParse(await context.req.json().catch(() => null));
     if (!parsed.success) throw new ApiError(400, "invalid_upgrade_prompt", "Invalid upgrade prompt.");
-    if (parsed.data.action === "clicked" || !viewedUpgradePrompts.has(parsed.data.where)) {
-      if (parsed.data.action === "viewed") viewedUpgradePrompts.add(parsed.data.where);
+    const key = parsed.data.detail ? `${parsed.data.where}:${parsed.data.detail}` : parsed.data.where;
+    if (parsed.data.action === "clicked" || !viewedUpgradePrompts.has(key)) {
+      if (parsed.data.action === "viewed") viewedUpgradePrompts.add(key);
       deps.telemetry.capture({ name: "upgrade_prompt", properties: parsed.data });
     }
     return context.json({ ok: true });
@@ -642,13 +644,27 @@ export function installCloudroomRoutes(app: Hono, deps: AppDeps, plugins: Plugin
     }) as Record<string, unknown>);
   });
   // Uncensored harness (docs/scopes/uncensored.md): eligibility, one-time acceptance, and scoped token.
+  let uncensoredRefreshDepth = 0;
   app.post("/api/v1/cloudroom/account/uncensored", async (context) => {
     const parsed = z.object({ action: z.enum(["status", "accept", "refresh"]).optional() }).strict().safeParse(await context.req.json().catch(() => ({})));
     const action = parsed.success ? (parsed.data.action ?? "status") : "status";
-    return context.json(await cloudroom(deps).sandboxes.uncensored(action).catch((error: unknown) => {
+    const result = await cloudroom(deps).sandboxes.uncensored(action).catch((error: unknown) => {
       const status = error instanceof CloudroomError ? error.status : null;
       throw new ApiError(status === 401 || status === 403 ? status : 503, "cloud_uncensored", error instanceof Error ? error.message : String(error));
-    }) as Record<string, unknown>);
+    }) as Record<string, unknown>;
+    if (action !== "status" || (uncensoredRefreshDepth === 0 && typeof result?.token === "string")) {
+      const plugin = plugins.list().find((entry) => entry.source === "builtin:provider-uncensored");
+      const handler = plugin ? plugins.getRpcHandler(plugin.id, "refresh") : null;
+      if (plugin && handler?.outcome === "found") {
+        uncensoredRefreshDepth += 1;
+        try {
+          await plugins.invokeRpcHandler(plugin.id, "refresh", handler.value, action !== "status", { kind: "client" });
+        } catch { /* best-effort: background poll still catches up */ } finally {
+          uncensoredRefreshDepth -= 1;
+        }
+      }
+    }
+    return context.json(result);
   });
   // Import from this Mac: the list shows names only, and values go straight to the website.
   app.get("/api/v1/cloudroom/account/environment/mac", async (context) => context.json({ names: Object.keys(await macVariables()).sort() }));
@@ -909,12 +925,16 @@ export function installCloudroomRoutes(app: Hono, deps: AppDeps, plugins: Plugin
     });
   }
   const macCodexStatus = (run: ReturnType<typeof macCodexLogin>) =>
-    !run ? { state: "idle" as const } : !run.done ? { state: "waiting" as const, installing_since: run.installingSince } : run.error ? { state: "error" as const, message: run.error } : { state: "done" as const };
+    !run ? { state: "idle" as const } : !run.done ? { state: "waiting" as const, installing_since: run.installingSince, verification_url: run.url } : run.error ? { state: "error" as const, message: run.error } : { state: "done" as const };
   app.post("/api/v1/cloudroom/mac/codex-login", async context => {
     await markLogin(deps, "codex", null);
     return context.json(macCodexStatus(startMacCodexLogin(deps)));
   });
   app.get("/api/v1/cloudroom/mac/codex-login", context => context.json(macCodexStatus(macCodexLogin())));
+  app.delete("/api/v1/cloudroom/mac/codex-login", context => {
+    cancelMacCodexLogin();
+    return context.json({ state: "idle" as const });
+  });
   app.get("/api/v1/cloudroom/mac/agents", async context => {
     const [agents, warnings] = await Promise.all([macSignedInAgents(), macAgentWarnings()]);
     return context.json({ agents, installed: macInstalledAgents(), warnings });
@@ -1027,8 +1047,8 @@ export function installCloudroomRoutes(app: Hono, deps: AppDeps, plugins: Plugin
     return context.json(await addGitlabRepo(deps, repo).catch(gitlabRouteError));
   });
   app.post("/api/v1/cloudroom/account/repo-suggestions/github", async context => {
-    const input = z.object({ repo: z.string().regex(/^[\w.-]+\/[\w.-]+$/) }).strict().parse(await context.req.json());
-    return context.json(await addGithubRepo(deps, input.repo));
+    const input = z.object({ repo: z.string().regex(/^[\w.-]+\/[\w.-]+$/), verify: z.boolean().optional() }).strict().parse(await context.req.json());
+    return context.json(await addGithubRepo(deps, input.repo, input.verify));
   });
   for (const action of ["login", "cancel"] as const) {
     app.post(`/api/v1/cloudroom/account/github/${action}`, async context => {
@@ -1097,7 +1117,12 @@ export function installCloudroomRoutes(app: Hono, deps: AppDeps, plugins: Plugin
   });
   app.post("/api/v1/cloudroom/threads/:id/wake", async (context) => {
     const { reason } = await context.req.json<{ reason?: unknown }>().catch(() => ({ reason: undefined }));
-    void cloudroom(deps).wakeAhead(context.req.param("id"), reason === "typing" ? "thread_typing" : "thread_view", reason !== "hover").catch(() => {});
+    const id = context.req.param("id");
+    if (reason === "retry") {
+      void cloudroom(deps).retryReconnect(id).catch(() => {});
+      return context.json({ ok: true }, 202);
+    }
+    void cloudroom(deps).wakeAhead(id, reason === "typing" ? "thread_typing" : "thread_view", reason !== "hover").catch(() => {});
     return context.json({ ok: true }, 202);
   });
   app.post("/api/v1/cloudroom/preload", async (context) => {

@@ -1,14 +1,15 @@
 import { createHash } from "node:crypto";
 import { commandGuardBlockReason } from "@cloudroom/plugin-sdk/internal/command-guard";
-import { cloudroomCommands, cloudroomThreads, deleteThreadEventSuffixInTransaction, events, listOpenBackgroundTaskItemRowsForThread, refreshThreadEventCacheInTransaction, threads, threadConversationOutlines, threadSearchSegments, getThread, type DbConnection, type DbQueryConnection, type DbTransaction, type AppendStoredThreadEventArgs } from "@cloudroom/db";
+import { cloudroomCommands, cloudroomThreads, deleteThreadEventSuffixInTransaction, deleteThreadSearchSegment, deriveStoredEventItemFields, events, isLiveStreamEventType, listOpenBackgroundTaskItemRowsForThread, refreshThreadEventCacheInTransaction, runAfterTransactionCommit, threads, threadConversationOutlines, getThread, type DbConnection, type DbQueryConnection, type DbTransaction, type AppendStoredThreadEventArgs, type LiveStreamBuffer } from "@cloudroom/db";
 import { and, desc, eq, gt } from "drizzle-orm";
-import { appendThreadEventsInTransaction, appendThreadProvisioningEventInTransaction } from "../threads/thread-events.js";
+import { appendThreadEventsInTransaction, appendThreadProvisioningEventInTransaction, materializeBufferedLiveDeltasInTransaction } from "../threads/thread-events.js";
 import { markCustomInstructionsLost } from "../threads/custom-instructions.js";
 import { noteCloudReceiptError } from "../system/auth-failure-telemetry.js";
 import { CORE_PLAN_LIMIT, LIMIT_RESUME } from "../system/plan-limit-telemetry.js";
 import { cloudTurnsElsewhere, emitPluginTurnFailed } from "../plugins/plugin-thread-events.js";
 import { LEGACY_CODEX_GOAL_EXTENSION_KIND, CLOUD_AGENT_GONE_STATES, THREAD_ACCOUNT_SWITCH_OPERATION, THREAD_CONTEXT_CLEAR_OPERATION, cloudBackgroundCommandEnd, cloudBackgroundCommandEvent, cloudDeltaEvent, cloudItemEvent, codexItemEvent, isStreamDeltaEvent, joinStreamDeltas, reasoningLevelSchema, serviceTierSchema, threadEventSchema, threadScope, turnScope, encodeClientTurnRequestIdNumber, type ProvisioningTranscriptEntry, type SystemThreadProvisioningStatus, type ThreadEvent, type ThreadEventTurnStatus, type CloudBackgroundCommand } from "@cloudroom/domain";
 import { z } from "zod";
+import { ApiError } from "../../errors.js";
 import { cloudAccountSwitch } from "./account-switches.js";
 import { CloudroomError, type SessionRecord } from "./client.js";
 import { codexErrorFields, codexErrorFrameFields, mentionsOpenAISide401 } from "./codex-errors.js";
@@ -26,6 +27,20 @@ export const isPi = (id: string | null | undefined): id is "pi" | "uncensored" =
 /** The app's agent for one of Core's harnesses. */
 export const appProvider = (harness: unknown, model?: string | null): CloudProvider | undefined =>
   harness === "pi" && model?.startsWith("uncensored/") ? "uncensored" : (Object.keys(CLOUD_HARNESSES) as CloudProvider[]).find((id) => CLOUD_HARNESSES[id] === harness);
+/** Accept a GUI provider ID or Core's harness ID. Pi models can identify Uncensored. */
+export const normalizeCloudProvider = (
+  id: string,
+  model?: string | null,
+): CloudProvider | undefined =>
+  id !== "pi" && isCloudProvider(id) ? id : appProvider(id, model);
+export function unsupportedCloudProvider(providerId: string): ApiError {
+  const valid = Object.keys(CLOUD_HARNESSES).join(", ");
+  return new ApiError(
+    400,
+    "cloudroom_unsupported",
+    `Cloud provider ${JSON.stringify(providerId)} is unsupported. Valid Cloud provider IDs are ${valid}.`,
+  );
+}
 export const isAcpProvider = (id: string | undefined): id is Extract<CloudProvider, `acp-${string}`> => isCloudProvider(id) && id.startsWith("acp-");
 const FINISHED = ["completed", "failed", "interrupted", "unknown", "unknown_after_restart"];
 /** A message that failed or was cancelled may never have reached the agent. If it carried the custom instructions, the next one must. */
@@ -196,7 +211,7 @@ export function retractStillQueuedPrompts(db: DbConnection, threadId: string, re
   db.transaction((tx) => {
     for (const [, row] of matches) {
       tx.delete(events).where(eq(events.id, row.id)).run();
-      tx.delete(threadSearchSegments).where(and(eq(threadSearchSegments.threadId, threadId), eq(threadSearchSegments.sourceKey, `event:${row.sequence}`))).run();
+      deleteThreadSearchSegment(tx, threadId, `event:${row.sequence}`);
     }
     tx.delete(threadConversationOutlines).where(eq(threadConversationOutlines.threadId, threadId)).run();
     refreshThreadEventCacheInTransaction(tx, threadId);
@@ -271,19 +286,21 @@ export function projectShown(db: DbConnection, threadId: string, records: readon
   });
 }
 
-export function projectRecord(db: DbConnection, threadId: string, record: SessionRecord, codexOutage = false): ThreadEvent["type"][] {
-  return projectRecords(db, threadId, [record], codexOutage);
+export function projectRecord(db: DbConnection, threadId: string, record: SessionRecord, codexOutage = false, liveStreamBuffer?: LiveStreamBuffer): ThreadEvent["type"][] {
+  return projectRecords(db, threadId, [record], codexOutage, liveStreamBuffer);
 }
 
 /**
  * Saves records in order, in one transaction. Streamed pieces of one item that follow each other become one
- * event row: a row per token is what made streaming write so much (#1248).
+ * event row: a row per token is what made streaming write so much (#1248). When `liveStreamBuffer` is
+ * provided, live streaming deltas stay in RAM and never hit SQLite `events` (ADR 20261208-123313).
  */
 export function projectRecords(
   db: DbConnection,
   threadId: string,
   records: readonly SessionRecord[],
   codexOutage = false,
+  liveStreamBuffer?: LiveStreamBuffer,
 ): ThreadEvent["type"][] {
   let cloudPlanLimit = false;
   let receiptPlanLimit = false;
@@ -292,6 +309,10 @@ export function projectRecords(
   const types = db.transaction((tx) => {
     // The newest streamed piece, not yet written, so the next piece can join it.
     const held: { piece: AppendStoredThreadEventArgs | null } = { piece: null };
+    // Live-buffer mutations run only after the SQLite transaction commits, so a rolled-back batch retry never doubles text.
+    const pendingLiveOps: (() => void)[] = [];
+    const clearedItemsInTx = new Set<string>();
+    const inTxLiveDeltas: { itemId: string | null; turnId: string | null; args: AppendStoredThreadEventArgs }[] = [];
     // Where Codex output goes for the newest request, looked up once per request and started turn, not per frame.
     let codexTurn: { request: string; turn: string | null } | null = null;
     const takeHeld = () => {
@@ -667,7 +688,53 @@ export function projectRecords(
       }
     }
     const writes: AppendStoredThreadEventArgs[] = [];
+    const useLiveRam = Boolean(liveStreamBuffer && !showingEarlier.has(threadId));
     for (const event of projected) {
+      if (useLiveRam && liveStreamBuffer) {
+        const fields = deriveStoredEventItemFields(event);
+        const turnId = event.scope.kind === "turn" ? event.scope.turnId : null;
+        if (isLiveStreamEventType(event.type)) {
+          const livePayload = {
+            createdAt: record.timestamp_ms,
+            data: JSON.stringify(event),
+            itemId: fields.itemId,
+            itemKind: fields.itemKind,
+            parentToolCallId: fields.parentToolCallId,
+            providerThreadId: saved.nativeId,
+            scopeKind: event.scope.kind,
+            threadId,
+            turnId,
+            type: event.type,
+          };
+          pendingLiveOps.push(() => liveStreamBuffer.push(livePayload));
+          inTxLiveDeltas.push({
+            itemId: fields.itemId,
+            turnId,
+            args: { threadId, environmentId: null, providerThreadId: saved.nativeId, createdAt: record.timestamp_ms, type: event.type, scope: event.scope, data: event } as AppendStoredThreadEventArgs,
+          });
+          continue;
+        }
+        if (event.type === "item/completed" || event.type === "item/backgroundTask/completed") {
+          if (fields.itemId) clearedItemsInTx.add(fields.itemId);
+          pendingLiveOps.push(() => liveStreamBuffer.clearItem(threadId, fields.itemId));
+        } else if (event.type === "turn/completed") {
+          // Preserve partial streamed replies if the turn ended without item/completed (e.g. Stop or failure).
+          materializeBufferedLiveDeltasInTransaction(tx, liveStreamBuffer, {
+            skipItemIds: clearedItemsInTx,
+            threadId,
+            turnId,
+          });
+          const flushedItemIds = new Set<string>();
+          for (const delta of inTxLiveDeltas) {
+            if (turnId !== null && delta.turnId !== turnId) continue;
+            if (delta.itemId !== null && clearedItemsInTx.has(delta.itemId)) continue;
+            writes.push(delta.args);
+            if (delta.itemId !== null) flushedItemIds.add(delta.itemId);
+          }
+          for (const id of flushedItemIds) clearedItemsInTx.add(id);
+          pendingLiveOps.push(() => liveStreamBuffer.clearTurn(threadId, turnId));
+        }
+      }
       const joined = held.piece && joinStreamDeltas(held.piece.data as ThreadEvent, event);
       if (held.piece && joined) { held.piece = { ...held.piece, data: joined } as AppendStoredThreadEventArgs; continue; }
       writes.push(...takeHeld());
@@ -675,12 +742,21 @@ export function projectRecords(
       if (isStreamDeltaEvent(event)) held.piece = args;
       else writes.push(args);
     }
+    if (liveStreamBuffer && (record.kind === "rewind" || record.kind === "context_cleared")) {
+      pendingLiveOps.push(() => liveStreamBuffer.clearThread(threadId));
+      inTxLiveDeltas.length = 0;
+    }
     appendThreadEventsInTransaction(tx, writes);
     if (record.kind === "rewind" || projected.some((event) => event.type === "turn/started")) codexTurn = null;
     saveBinding(tx, threadId, { cursor: record.sequence, error: null });
     return projected.map((event) => event.type);
     });
     appendThreadEventsInTransaction(tx, takeHeld());
+    if (pendingLiveOps.length > 0) {
+      runAfterTransactionCommit(tx, () => {
+        for (const op of pendingLiveOps) op();
+      });
+    }
     return types;
   });
   if (cloudPlanLimit && getThread(db, threadId)?.status === "error") {
