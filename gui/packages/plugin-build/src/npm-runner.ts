@@ -21,6 +21,8 @@ export interface PackageToolRunRequest {
   env?: NodeJS.ProcessEnv;
   timeoutMs?: number;
   maxOutputBytes?: number;
+  /** With `maxOutputBytes`, fail and kill the child instead of keeping the tail. */
+  failOnOutputOverflow?: boolean;
 }
 
 export interface PackageToolRunResult {
@@ -28,6 +30,8 @@ export interface PackageToolRunResult {
   stdout: string;
   stderr: string;
   reason?: PackageToolRunFailureReason;
+  /** True when `failOnOutputOverflow` stopped the run. */
+  overflowed?: boolean;
 }
 
 export interface PackageToolInvocation {
@@ -63,7 +67,8 @@ export function packageToolInvocation(
 }
 
 interface BoundedOutput {
-  push(chunk: Buffer): void;
+  /** Returns true when this chunk took the stream over its byte cap. */
+  push(chunk: Buffer): boolean;
   text(): string;
 }
 
@@ -75,14 +80,15 @@ function boundedOutput(maxBytes: number | undefined): BoundedOutput {
       if (maxBytes === undefined) {
         chunks.push(chunk);
         size += chunk.length;
-        return;
+        return false;
       }
-      if (maxBytes <= 0) return;
+      if (maxBytes <= 0) return chunk.length > 0;
       chunks.push(chunk);
       size += chunk.length;
+      const overflowed = size > maxBytes;
       while (size > maxBytes) {
         const first = chunks[0];
-        if (first === undefined) return;
+        if (first === undefined) return overflowed;
         const excess = size - maxBytes;
         if (first.length <= excess) {
           chunks.shift();
@@ -92,6 +98,7 @@ function boundedOutput(maxBytes: number | undefined): BoundedOutput {
           size -= excess;
         }
       }
+      return overflowed;
     },
     text() {
       return Buffer.concat(chunks).toString("utf8");
@@ -135,6 +142,7 @@ function runAttempt(
     }
 
     let timedOut = false;
+    let overflowed = false;
     let settled = false;
     const finish = (attempt: SpawnAttempt): void => {
       if (settled) return;
@@ -161,7 +169,14 @@ function runAttempt(
     timer?.unref?.();
 
     child.stdout.on("data", (chunk: Buffer | string) => {
-      stdout.push(Buffer.from(chunk));
+      if (
+        stdout.push(Buffer.from(chunk)) &&
+        request.failOnOutputOverflow &&
+        !overflowed
+      ) {
+        overflowed = true;
+        killProcessGroup({ child, signal: "SIGKILL" });
+      }
     });
     child.stderr.on("data", (chunk: Buffer | string) => {
       stderr.push(Buffer.from(chunk));
@@ -190,6 +205,19 @@ function runAttempt(
       });
     });
     child.once("close", (code) => {
+      if (overflowed) {
+        finish({
+          enoent: false,
+          result: {
+            ok: false,
+            overflowed: true,
+            stdout: stdout.text(),
+            stderr: stderr.text(),
+            reason: "failed",
+          },
+        });
+        return;
+      }
       if (timedOut) {
         const detail = stderr.text();
         const timeoutMessage = `${request.tool} timed out after ${request.timeoutMs ?? 0}ms`;

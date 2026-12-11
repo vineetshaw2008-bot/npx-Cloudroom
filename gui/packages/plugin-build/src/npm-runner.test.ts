@@ -175,6 +175,28 @@ describe("package tool runner", () => {
     expect(result.stderr).toBe("b".repeat(10));
   });
 
+  it("kills and reports overflow when a hard output cap is exceeded", async () => {
+    const resolve = await bundledScript(
+      "process.stdout.write('a'.repeat(100)); setInterval(() => {}, 1000)",
+    );
+    const run = createPackageToolRunner({ resolve: () => resolve });
+
+    const result = await run({
+      tool: "npm",
+      args: [],
+      failOnOutputOverflow: true,
+      maxOutputBytes: 10,
+    });
+
+    expect(result).toEqual({
+      ok: false,
+      overflowed: true,
+      stdout: "a".repeat(10),
+      stderr: "",
+      reason: "failed",
+    });
+  });
+
   it("scrubs npm script-policy env before spawning", async () => {
     const resolve = await bundledScript(
       "process.stdout.write(JSON.stringify({ keep: process.env.KEEP, allow: process.env.npm_config_allow_scripts ?? null, ignore: process.env.NPM_CONFIG_IGNORE_SCRIPTS ?? null, foreground: process.env.npm_config_foreground_scripts ?? null }))",

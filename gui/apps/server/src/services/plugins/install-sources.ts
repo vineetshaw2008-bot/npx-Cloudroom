@@ -637,12 +637,19 @@ export async function runInstallCommand(
 ): Promise<string> {
   const timeoutMs = 5 * 60_000;
   if (command === "npm") {
+    const limit = options?.maxStdoutBytes;
     const result = await runPackageTool({
       tool: "npm",
       args,
       timeoutMs,
-      maxOutputBytes: 8192,
+      maxOutputBytes: limit ?? 8192,
+      failOnOutputOverflow: limit !== undefined,
     });
+    if (result.overflowed && limit !== undefined) {
+      throw new Error(
+        `npm ${args[0]} produced more than ${limit} bytes of output`,
+      );
+    }
     if (result.ok) return result.stdout.trim();
     if (result.reason === "missing") {
       throw new Error(
