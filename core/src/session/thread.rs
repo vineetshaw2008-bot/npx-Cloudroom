@@ -32,7 +32,7 @@ room-cli thread move --self --project PROJECT
 room-cli thread teleport --self [--to local]
 room-cli thread stop --self
 room-cli thread compact --self|CHILD_ID [--then TEXT|--no-then]
-room-cli thread spawn --provider codex|claude-code|cursor|pi|opencode|hermes|devin|droid|kimi|antigravity|fx|openclaw|agent-zero [--model MODEL] [--reasoning-level LEVEL] [--service-tier default|fast] [--title TITLE] [--pin] [--shared-sandbox|--top-level] --prompt TEXT|--prompt-file PATH
+room-cli thread spawn --provider codex|claude-code|cursor|pi|opencode|hermes|devin|droid|kimi|antigravity|fx|openclaw|agent-zero [--model MODEL] [--reasoning-level LEVEL] [--service-tier default|fast] [--title TITLE] [--project ID_OR_NAME] [--pin] [--shared-sandbox|--top-level] --prompt TEXT|--prompt-file PATH
 room-cli thread fork [--provider codex|claude-code|cursor|pi|opencode|hermes|devin|droid|kimi|antigravity|fx|openclaw|agent-zero] [--model MODEL] [--reasoning-level LEVEL] [--title TITLE] --prompt TEXT|--prompt-file PATH
 room-cli thread list [--include-archived]
 room-cli thread search WORDS [--include-archived]
@@ -123,6 +123,10 @@ const CHILD_WAIT: Duration = Duration::from_secs(100);
 /// How long a read or message for a Local thread waits for the user's Cloudroom app, which alone holds Local threads
 /// (ADR 0286), and how long `thread search` waits for their titles. Each stays well under Claude Code's 2-minute limit.
 const LOCAL_WAIT: Duration = Duration::from_secs(20);
+/// The website's answer for a Cloud row with no agent session (web/lib/mobile.ts `noSession`). A Local thread whose
+/// Teleport to Cloud was checked or started but never finished keeps such a row, so a read or message for it also
+/// asks the user's computer, which holds the thread (#3994).
+const NO_SESSION: &str = "It has no agent session yet: its setup is still running, or it failed.";
 const LOCAL_SEARCH_WAIT: Duration = Duration::from_secs(8);
 /// How long a child request's outcome is remembered, so a retried spawn or a repeated app answer gets the same one.
 const OUTCOME_KEPT: Duration = Duration::from_secs(3600);
@@ -206,6 +210,9 @@ pub struct SpawnBody {
     /// Pin the new thread in each Mac's sidebar once created (`room-cli thread spawn --pin`).
     #[serde(default)]
     pin: bool,
+    /// Target project ID, name, or `owner/repo` slug when spawning into another project.
+    #[serde(default)]
+    project: Option<String>,
     service_tier: Option<String>,
 }
 
@@ -298,12 +305,31 @@ pub(crate) fn agent_routes() -> Router<Arc<Manager>> {
 /// The session whose harness process sent this `cloudroom <command>` request.
 pub(crate) fn caller(m: &Manager, peer: Peer, command: &str) -> Result<String, Failure> {
     agent(m, peer, command)?;
-    peer.1
-        .and_then(|pid| m.harness_session(&crate::secrets::ancestors(pid)))
-        .ok_or(fail(
+    let (pids, complete) = peer.1.map(crate::secrets::ancestry).unwrap_or_default();
+    let gateways = [
+        crate::runtime::openclaw_gateway_pid(),
+        crate::runtime::hermes_gateway_pid(),
+    ];
+    m.harness_session(&pids).ok_or_else(|| {
+        fail(
             StatusCode::CONFLICT,
-            &format!("Run room-cli {command} from a Cloudroom cloud thread"),
-        ))
+            &refusal(command, &pids, complete, &gateways),
+        )
+    })
+}
+
+/// Main's refusal. A caller under no harness and no OpenClaw or Hermes gateway is detached from the agent, such as a
+/// background script whose harness has since restarted (#3980): it also hears what to do, within the loop runner's
+/// 200-character error line (web automations.ts). An unknown PID, a walk that stopped before init (`complete`), or a
+/// gateway matching several sessions keeps main's.
+fn refusal(command: &str, pids: &[u32], complete: bool, gateways: &[Option<u32>]) -> String {
+    let refused = format!("Run room-cli {command} from a Cloudroom cloud thread");
+    if pids.is_empty() || !complete || gateways.iter().flatten().any(|g| pids.contains(g)) {
+        return refused;
+    }
+    format!(
+        "{refused}. Detached process: run it from the agent's own shell, or restart the job from this turn."
+    )
 }
 
 /// Only the VM agent account, from a thread or not (say, its terminal).
@@ -528,7 +554,8 @@ pub(super) fn session_failure(error: super::Error) -> Failure {
         super::Error::Conflict(_)
         | super::Error::Refused(_)
         | super::Error::NeverStarted(_)
-        | super::Error::Effort(_) => StatusCode::CONFLICT,
+        | super::Error::Effort(_)
+        | super::Error::Model(_) => StatusCode::CONFLICT,
         super::Error::Storage(_) => StatusCode::SERVICE_UNAVAILABLE,
     };
     fail(status, &error.message())
@@ -564,6 +591,13 @@ async fn spawn(
     {
         return Err(bad("Use --service-tier default or fast"));
     }
+    if let Some(project) = input.project.as_deref() {
+        let project = project.trim();
+        if !valid(project) {
+            return Err(bad("Name a project by its ID or name (1-200 characters)"));
+        }
+        input.project = Some(project.to_owned());
+    }
     pi_model(&m, &parent, harness, input.model.as_deref())?;
     let key = request_key(input.request_id.clone())?;
     if input.top_level {
@@ -576,6 +610,11 @@ async fn spawn(
     }
     if !input.shared {
         return own_child(&m, &parent, key, harness, input).await;
+    }
+    if input.project.is_some() {
+        return Err(bad(
+            "A --shared-sandbox child runs in this thread's project. Omit --shared-sandbox or --project.",
+        ));
     }
     let spawn = super::Spawn {
         harness,
@@ -613,6 +652,9 @@ async fn launch(
     let mut body = json!({"request_id":key,"session":session,"prompt":input.prompt,"title":input.title,"harness":input.provider,"model":input.model,"reasoning":input.reasoning,"service_tier":input.service_tier});
     if input.pin {
         body["pin"] = json!(true);
+    }
+    if let Some(project) = input.project {
+        body["project"] = json!(project);
     }
     let started = Instant::now();
     let task = tokio::spawn(async move {
@@ -696,6 +738,9 @@ async fn own_child(
         let mut body = json!({"request_id":key,"session":parent,"prompt":input.prompt,"title":title,"harness":input.provider,"model":input.model,"reasoning":reasoning,"service_tier":input.service_tier});
         if input.pin {
             body["pin"] = json!(true);
+        }
+        if let Some(project) = input.project {
+            body["project"] = json!(project);
         }
         let _ = record(
             m,
@@ -1242,14 +1287,21 @@ async fn output(
         let all = if query.all { "1" } else { "0" };
         let failed = start_error(&m, &parent, &id);
         let read = api.get("chat", &[("thread", &id), ("all", all)]).await;
+        // A row with no agent may be a Local thread's (`NO_SESSION`).
+        let unstarted =
+            matches!(&read, Err(super::history::ApiError::Status(409, said)) if said == NO_SESSION);
         // Not a Cloud thread the website knows: it may be one of the user's Local threads (ADR 0286).
-        if matches!(read, Err(super::history::ApiError::Status(404, _)))
+        if (unstarted || matches!(read, Err(super::history::ApiError::Status(404, _))))
             && failed.is_none()
             && !known_child(&m, &parent, &id)
             && !starting(&m, &parent, true).contains(&id)
         {
-            let read = json!({"action":"read","thread":id,"all":query.all});
-            return ask_local(&m, &parent, read, LOCAL_WAIT).await;
+            let ask = json!({"action":"read","thread":id,"all":query.all});
+            if unstarted {
+                let refused = fail(StatusCode::CONFLICT, NO_SESSION);
+                return local_too(&m, &parent, ask, LOCAL_WAIT, refused, None).await;
+            }
+            return ask_local(&m, &parent, ask, LOCAL_WAIT).await;
         }
         return match read {
             // The website may not know a child that just started yet, or has no chat of it yet (#317).
@@ -1363,6 +1415,16 @@ pub(super) async fn send_tell(
             {
                 let tell = json!({"action":"tell","thread":id,"text":text,"key":key});
                 ask_local(m, &sender, tell, LOCAL_WAIT).await
+            }
+            // A row with no agent may be a Local thread's (`NO_SESSION`).
+            Err(failure)
+                if failure.1.0["error"] == NO_SESSION
+                    && !to_parent
+                    && id != "parent"
+                    && !known_child(m, &sender, &id) =>
+            {
+                let tell = json!({"action":"tell","thread":id,"text":text,"key":key});
+                local_too(m, &sender, tell, LOCAL_WAIT, failure, Some(&key)).await
             }
             answer => answer.map_err(|failure| resend(failure, &key)),
         };
@@ -1492,6 +1554,24 @@ async fn ask_local(
             StatusCode::SERVICE_UNAVAILABLE,
             "Cloudroom's website doesn't have this thread, so it is a Local thread, a subagent sharing its parent's sandbox, or not one of the user's. Those are reachable only while the user's computer is on with an up-to-date Cloudroom app open, and it didn't answer.",
         )),
+    }
+}
+
+/// A request for a thread whose Cloud row has no agent (`NO_SESSION`): the user's computer's answer, or the website's
+/// `refused` once that computer refused or confirmed it lacks the thread. A tell (`key`) the computer may have taken
+/// without its answer arriving says so with its request ID instead, so a retry under it is delivered once.
+async fn local_too(
+    m: &Manager,
+    caller: &str,
+    data: Value,
+    wait: Duration,
+    refused: Failure,
+    key: Option<&str>,
+) -> Result<Json<Value>, Failure> {
+    match (ask_local(m, caller, data, wait).await, key) {
+        (Err(failure), Some(key)) if failure.0 != StatusCode::CONFLICT => Err(resend(failure, key)),
+        (Err(_), _) => Err(refused),
+        (answer, _) => answer,
     }
 }
 
@@ -1815,8 +1895,8 @@ fn flag<'a>(words: &[&'a str], name: &str) -> Option<&'a str> {
         .and_then(|i| words.get(i + 1).copied())
 }
 
-/// Flags `room-cli thread spawn` takes with a value. `--project` (this thread's own, from the agent instructions)
-/// and `--base-branch` (a Local habit: children copy this thread's code, see [`base_note`]) are accepted and ignored.
+/// Flags `room-cli thread spawn` takes with a value. `--base-branch` (a Local habit: children copy this thread's
+/// code, see [`base_note`]) is accepted and ignored with a note.
 const SPAWN_VALUES: [&str; 12] = [
     "--provider",
     "--model",
@@ -1919,10 +1999,14 @@ async fn spawn_cli(words: &[&str]) -> io::Result<i32> {
         );
         return Ok(2);
     }
-    // A child starts in this thread's project. Another project's ID would be silently ignored, so it is refused.
     let own = std::env::var("ROOM_PROJECT_ID").unwrap_or_default();
-    if flag(words, "--project").is_some_and(|p| !p.is_empty() && p != own) {
-        eprintln!("Cloud children start in this thread's project. Omit --project.");
+    let project = flag(words, "--project")
+        .map(str::trim)
+        .filter(|p| !p.is_empty() && (own.is_empty() || *p != own));
+    if project.is_some() && words.contains(&"--shared-sandbox") {
+        eprintln!(
+            "A --shared-sandbox child runs in this thread's project. Omit --shared-sandbox or --project."
+        );
         return Ok(2);
     }
     // A child gets a sandbox of its own unless --shared-sandbox (ADR 0229); `--machine cloud` is a harmless Local habit.
@@ -1984,6 +2068,9 @@ async fn spawn_cli(words: &[&str]) -> io::Result<i32> {
             body[key] = json!(value);
         }
     }
+    if let Some(project) = project {
+        body["project"] = json!(project);
+    }
     // Every start has its ID, so one Core answers too late for can be checked and continued, never doubled (#1977).
     if body["request_id"].is_null() {
         body["request_id"] = json!(random_key()?);
@@ -2007,8 +2094,12 @@ fn base_note(words: &[&str]) -> Option<&'static str> {
     if !flag(words, "--base-branch").is_some_and(|b| !b.is_empty()) {
         return None;
     }
-    Some(if words.contains(&"--top-level") {
-        "--base-branch is ignored on Cloud threads. A top-level thread starts from the project's GitHub repo."
+    let own = std::env::var("ROOM_PROJECT_ID").unwrap_or_default();
+    let other_project = flag(words, "--project")
+        .map(str::trim)
+        .is_some_and(|p| !p.is_empty() && (own.is_empty() || p != own));
+    Some(if words.contains(&"--top-level") || other_project {
+        "--base-branch is ignored on Cloud threads. The new thread starts from the project's GitHub repo."
     } else {
         "--base-branch is ignored on Cloud threads. The child copies this thread's code as it is now, so check out the revision you want first."
     })
@@ -2608,6 +2699,39 @@ mod tests {
         }
     }
 
+    // #3980: a gateway matching several sessions is no detached caller, so it keeps main's refusal exactly.
+    #[test]
+    fn a_gateway_caller_keeps_mains_refusal() {
+        let main = "Run room-cli thread spawn from a Cloudroom cloud thread";
+        assert_eq!(
+            super::refusal("thread spawn", &[9, 4, 1], true, &[None, Some(4)]),
+            main
+        );
+        assert_eq!(
+            super::refusal("thread spawn", &[], true, &[None, None]),
+            main
+        );
+    }
+
+    // #3980: a walk cut short (64 PIDs, a failed /proc read) may have missed the harness, so main's refusal stands.
+    #[test]
+    fn an_unfinished_ancestry_walk_keeps_mains_refusal() {
+        let said = super::refusal("thread spawn", &[9, 8], false, &[None, None]);
+        assert_eq!(
+            said,
+            "Run room-cli thread spawn from a Cloudroom cloud thread"
+        );
+    }
+
+    // #3980: a detached caller hears what to do, within the loop runner's 200-character error line.
+    #[test]
+    fn a_detached_caller_hears_what_to_do_within_the_loop_cap() {
+        let said = super::refusal("thread teleport", &[9, 1], true, &[None, Some(4)]);
+        let main =
+            "Run room-cli thread teleport from a Cloudroom cloud thread. Detached process: run it";
+        assert!(said.starts_with(main) && said.ends_with("this turn.") && said.len() <= 200);
+    }
+
     // #2565: a child's tell to a parent that lost its agent printed Core's internal refusal.
     #[test]
     fn a_tell_to_an_agent_that_isnt_running_says_so() {
@@ -3031,6 +3155,105 @@ mod tests {
         assert!(shown(&m), "a reopen may undo its refusal");
         assert_eq!(spawn("n2908").await.unwrap().0["id"], "thr_named");
         assert!(told("start_n2908_1").await);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // #3994: a Local thread a Teleport to Cloud left a sessionless row for got the website's 409 and was never asked
+    // for on the user's computer. Now it is: that computer's answer wins, and its refusal leaves the website's.
+    #[tokio::test]
+    async fn a_tell_to_a_local_thread_with_an_unstarted_cloud_row_reaches_the_computer() {
+        use super::{CHILDREN, NO_SESSION, answer_child, fail, local_too, send_tell};
+        use axum::{Json, Router, extract::Path, http::StatusCode, routing::post};
+        use std::time::Duration;
+        let site = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", site.local_addr().unwrap());
+        let refuse = || async { (StatusCode::CONFLICT, Json(json!({"error":NO_SESSION}))) };
+        tokio::spawn(async move {
+            axum::serve(site, Router::new().route("/relay", post(refuse))).await
+        });
+        let dir = std::env::temp_dir().join(format!("cloudroom-3994-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = crate::config::Config {
+            listen: "127.0.0.1:0".parse().unwrap(),
+            token: String::new(),
+            state_dir: dir.clone(),
+            repository: dir.clone(),
+            api_url: Some(url),
+            store: "test".into(),
+            instance: None,
+            account_home: dir.clone(),
+            default_harness: crate::runtime::Kind::Codex,
+            harnesses: Default::default(),
+            storage: None,
+            rpc_timeout: Duration::from_secs(30),
+            diagnostic_upload: Duration::from_secs(1),
+            previous_exit_wait: Duration::ZERO,
+        };
+        let m = super::Manager::open(config).unwrap();
+        let start = json!({"request_id":"s","command":"start","state":"completed","input":{}});
+        m.note("p3994", "receipt", start).unwrap();
+        // The user's computer answers the request Core records for it.
+        let computer = |answer: serde_json::Value| async move {
+            for _ in 0..100 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+                let asked = CHILDREN
+                    .lock()
+                    .unwrap()
+                    .keys()
+                    .find_map(|k| k.strip_prefix("p3994/").map(str::to_owned));
+                if let Some(id) = asked {
+                    let answer = serde_json::from_value(answer).unwrap();
+                    return answer_child(Path(("p3994".into(), id)), Json(answer))
+                        .await
+                        .is_ok();
+                }
+            }
+            false
+        };
+        let tell = |key: &str| {
+            send_tell(
+                &m,
+                "p3994".into(),
+                "thr_local".into(),
+                "hi".into(),
+                key.into(),
+                true,
+            )
+        };
+        let sent = json!({"id":"thr_local","state":"queued"});
+        let (told, _) = tokio::join!(tell("k1"), computer(json!({ "output": sent })));
+        assert_eq!(told.unwrap().0, sent);
+        let (told, _) = tokio::join!(
+            tell("k2"),
+            computer(json!({"error":"No Local or Cloud thread of this user has this ID."}))
+        );
+        let (status, said) = told.unwrap_err();
+        assert_eq!(
+            (status, said.0["error"].as_str()),
+            (StatusCode::CONFLICT, Some(NO_SESSION))
+        );
+        // A tell whose answer never arrives may have been delivered: it names its request ID, never the website's 409.
+        let ask =
+            |action: &str| json!({"action":action,"thread":"thr_local","text":"hi","key":"k3"});
+        let refused = || fail(StatusCode::CONFLICT, NO_SESSION);
+        let quick = Duration::from_millis(100);
+        let lost = local_too(&m, "p3994", ask("tell"), quick, refused(), Some("k3")).await;
+        let (status, said) = lost.unwrap_err();
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(
+            said.0["error"]
+                .as_str()
+                .unwrap()
+                .contains("--request-id k3")
+        );
+        // `thread output`: the computer's chat, else the website's 409, as before.
+        let chat = json!({"id":"thr_local","reply":"Done"});
+        let read = local_too(&m, "p3994", ask("read"), super::LOCAL_WAIT, refused(), None);
+        let (read, _) = tokio::join!(read, computer(json!({ "output": chat })));
+        assert_eq!(read.unwrap().0, chat);
+        let missed = local_too(&m, "p3994", ask("read"), quick, refused(), None).await;
+        assert_eq!(missed.unwrap_err().1.0, refused().1.0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

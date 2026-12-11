@@ -1,6 +1,7 @@
 """Browser-facing preview regressions. Real HTTP/Unix sockets; no SSH or production access."""
 import concurrent.futures
 import contextlib
+import hashlib
 from http.server import BaseHTTPRequestHandler
 import http.client
 import importlib.util
@@ -654,6 +655,46 @@ class MacJobTests(unittest.TestCase):
         # The marks that let the helper end everything the command starts (end).
         self.assertIn('(deny mach-lookup (global-name "helper.read-only") (global-name "helper.read-only.job"))', profile)
 
+    @unittest.skipIf(os.name == 'nt', 'Links and FIFOs')
+    def test_review_never_reads_hidden_files_through_links(self):
+        # Security fix (#4098): a Read-only command could link /tmp/cloudroom.x.sh to a hidden key file, and the
+        # unsandboxed review read it and sent it to the website.
+        with tempfile.TemporaryDirectory() as home:
+            home = Path(home).resolve()
+            data, temp = home / '.gui-cloudroom', home / 'tmp'
+            (data / 'history').mkdir(parents=True)
+            temp.mkdir()
+            (data / 'env.json').write_text('{"KEY": "fake-secret"}')
+            (data / 'history' / 'chat.js').write_text('fake private chat')
+            (temp / 'cloudroom.x.sh').symlink_to(data / 'env.json')
+            (temp / 'cloudroom.d').symlink_to(data)
+            os.link(data / 'env.json', temp / 'cloudroom.h.sh')
+            os.mkfifo(temp / 'cloudroom.f.sh')
+            (temp / 'run.sh').write_text('echo hi')
+            with mock.patch.dict(os.environ, {'HOME': str(home)}):
+                read = lambda name: preview.script_of({'command': f'cat a; true {temp / name}'}, data)
+                for name in ('cloudroom.x.sh', 'cloudroom.d/history/chat.js', 'cloudroom.h.sh', 'cloudroom.f.sh'):
+                    self.assertIsNone(read(name), name)
+                self.assertEqual(read('run.sh'), 'echo hi')
+                (temp / 'lib.js').mkdir()  # A folder named like a script is skipped, as before.
+                self.assertEqual(read(f'lib.js {temp / "run.sh"}'), 'echo hi')
+                if sys.platform != 'darwin':
+                    self.assertFalse(preview.local_disk(-1, '/Network/share/run.sh'))
+            # A read thread that can't start frees the one-read lock, so later reviews still attach scripts.
+            class Thread(threading.Thread):
+                def start(self):
+                    if self._target.__name__ != 'send':
+                        raise RuntimeError("can't start new thread")
+                    self.run()
+            core = SimpleNamespace(url='http://core', config={'connectionFile': str(home / 'gone' / 'cloudroom.json')}, thread=None,
+                                   connection={'account': {'id': 'a'}, 'sandboxToken': 't', 'websiteUrl': 'http://127.0.0.1:9'})
+            sent = []
+            with (mock.patch.dict(preview.REVIEWS, sent={}), mock.patch.object(preview.threading, 'Thread', Thread),
+                  mock.patch.object(preview, 'control', lambda _, body, *__: sent.append(body))):
+                preview.review(core, {'command': f'true {temp / "run.sh"}'}, 'read-only', True)
+            self.assertEqual([body['script'] for body in sent], [None])
+            self.assertFalse(preview.REVIEWS['read'].locked())
+
     @unittest.skipIf(os.name == 'nt', 'Mac access runs on macOS and Linux')
     def test_read_only_command_leaves_nothing_running(self):
         # Security fix: a process a Read-only command started kept running after the command, its thread and sandbox, and
@@ -898,6 +939,7 @@ class MacJobTests(unittest.TestCase):
                                            'stdin': data.hex(), 'copy': {'name': name, 'to': to, 'staged': staged}})
                 out = bytes.fromhex(results[-1]['stdout']).decode().strip()
                 return results[-1]['code'], out.splitlines()[-1] if out else '', bytes.fromhex(results[-1]['stderr']).decode()
+            sha = lambda data: hashlib.sha256(data).hexdigest().encode()  # A staged push's input.
             with mock.patch.dict(os.environ, {'HOME': str(home)}), mock.patch.object(preview, 'review', lambda *_: None):
                 # Other files, a hard link that carries data, and a file through a link: none of it lands.
                 self.assertEqual(sorted(push(archive(('notes.txt', b'mine'), ('.zshrc', b'x'), ('Library/LaunchAgents/x.plist', b'x')), 'notes.txt', '~')[2]
@@ -935,11 +977,47 @@ class MacJobTests(unittest.TestCase):
                 data = archive(('proj', None), ('proj/a', b'new'), ('proj/b', b'b', 0o600))
                 (staged / '00000').write_bytes(data[:50])
                 (staged / '00001').write_bytes(data[50:])
-                self.assertEqual(push(b'', 'proj', '~/', str(staged))[:2], (0, f'{home}/proj'))
+                (staged / '0').write_bytes(archive(('proj', None), ('proj/x', b'x')))  # Not a piece, so never read.
+                self.assertEqual(push(sha(data), 'proj', '~/', str(staged))[:2], (0, f'{home}/proj'))
                 self.assertEqual({path.name: path.read_text() for path in (home / 'proj').iterdir()}, {'a': 'new', 'b': 'b', 'keep': 'keep'})
                 # A replaced file keeps its private modes; a new one gets the Mac's, not the sandbox's; the folder keeps all.
                 self.assertEqual([(home / 'proj' / name).stat().st_mode & 0o7777 for name in ('a', 'b', '')], [0o600, 0o644, 0o1744])
                 self.assertFalse(staged.exists())
+                # Security fix: read-only commands from any sandbox may change a staged copy after its sandbox checked it, so
+                # the Mac reads the pieces itself and unpacks only what still matches. A piece rewritten, swapped for a link
+                # even to the same bytes, a FIFO, hard-linked, or missing, a SHA-256 not in lowercase hex, or over the size
+                # limit places nothing.
+                payload = os.urandom(300_000)  # Over a pipe's buffer, so the helper's feed waits for the unpack.
+                data = archive(('big', None), ('big/a', payload))
+                (folder / 'same').write_bytes(data)
+                for change, sent, limit in ((lambda: (staged / '00000').write_bytes(archive(('big', None), ('big/a', b'b'))), sha(data), None),
+                                            (lambda: ((staged / '00000').unlink(), (staged / '00000').symlink_to(folder / 'same')), sha(data), None),
+                                            (lambda: os.mkfifo(staged / '00001'), sha(data), None),
+                                            (lambda: os.link(staged / '00000', staged / '.link'), sha(data), None),
+                                            (lambda: (staged / '00000').rename(staged / '00001'), sha(data), None),
+                                            (lambda: None, sha(data).upper(), None), (lambda: None, sha(data), len(data) - 1)):
+                    staged.mkdir()
+                    (staged / '00000').write_bytes(data)
+                    change()
+                    with mock.patch.object(preview, 'STAGED_MAX', limit or preview.STAGED_MAX):
+                        self.assertEqual(push(sent, 'big', '~/', str(staged))[::2], (126, preview.STAGED_CHANGED))
+                    shutil.rmtree(staged)  # As the sandbox's room-cli does after a refusal.
+                # The unpack gets the helper's own unnamed copy, which no later change to the staging reaches.
+                staged.mkdir()
+                (staged / '00000').write_bytes(data)
+                with preview.staged_archive(str(staged), sha(data).hex(), str(folder)) as copied:
+                    (staged / '00000').write_bytes(b'changed')
+                    self.assertEqual((copied.read(), list(folder.glob('.staged.*'))), (data, []))
+                # An older room-cli sends no SHA-256: refused at Ask first before its popup, and still placed at Full.
+                preview.save(folder / 'config.json', {'macAccess': 'ask'})
+                with mock.patch.object(preview.sys, 'platform', 'darwin'), mock.patch.object(jobs, 'approve', return_value=False) as approve:
+                    ask = lambda sent: jobs.refusal(core, {'id': 'ask', 'stdin': sent, 'copy': {'name': 'big', 'to': '~/', 'staged': str(staged)}})
+                    self.assertEqual((ask(''), approve.call_count), (preview.STAGED_UNCHECKED, 0))
+                    self.assertEqual((ask(sha(data).hex())[:34], approve.call_count), ('The user did not approve this comm', 1))
+                preview.save(folder / 'config.json', {'macAccess': 'full'})
+                (staged / '00000').write_bytes(data)
+                self.assertEqual(push(b'', 'big', '~/', str(staged))[:2], (0, f'{home}/big'))
+                self.assertEqual(((home / 'big/a').read_bytes() == payload, staged.exists(), list(folder.glob('.staged.*'))), (True, False, []))
                 # Also when one hard-linked file replaces both, so the private one can't turn public through the link.
                 self.assertEqual(push(archive(('proj', None), ('proj/b', b'new'), ('proj/a', b'', (tarfile.LNKTYPE, 'proj/b'))), 'proj', '~')[0], 0)
                 self.assertEqual([(home / 'proj' / name).stat().st_mode & 0o777 for name in ('a', 'b')], [0o600, 0o644])
