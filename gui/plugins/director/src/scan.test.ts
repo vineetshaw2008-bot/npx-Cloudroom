@@ -1,6 +1,8 @@
+import type { RoomPluginApi } from "@cloudroom/plugin-sdk";
 import { describe, expect, it } from "vitest";
 import type { Lesson } from "./learn.js";
 import {
+  buildScanDigest,
   consumeUpskillBatch,
   extractHumanMessages,
   formatCompactLessons,
@@ -83,12 +85,16 @@ describe("autonomous 20-message mini-scan", () => {
       turnEvent(7, "[Director ping] check stopped threads", {}, 2_500),
       turnEvent(8, "New comment on task CR-12 from Maty: check CI", {}, 2_550),
       turnEvent(9, "never push without asking me", {}, 2_600),
+      // The events API fills "unlabeled" into the user's own turns; a real system kind is skipped.
+      turnEvent(10, "always run the tests first", { systemMessageKind: "unlabeled" }, 2_700),
+      turnEvent(11, "child finished its work", { systemMessageKind: "child-completed" }, 2_800),
     ];
     const res = extractHumanMessages(events, { sinceAt: 1_000 });
-    expect(res.maxSeq).toBe(9);
+    expect(res.maxSeq).toBe(11);
     expect(res.messages.map((m) => m.text)).toEqual([
       "keep replies short and plain",
       "never push without asking me",
+      "always run the tests first",
     ]);
   });
 
@@ -111,20 +117,115 @@ describe("autonomous 20-message mini-scan", () => {
     expect(s2.entries.map((e) => e.text)).toEqual(["other account"]);
   });
 
-  it("groups messages by thread, sanitizes newline injection, and always includes compact saved lessons", () => {
-    const existing = [
-      lesson(1, "long transcript", "Push straight to main"),
-      lesson(2, "paused rule", "Skip me", true),
-    ];
+  it("groups messages by thread, sanitizes newline injection, and points at saved lessons instead of repeating them", () => {
     const entries = [
       { threadId: "thr_1", project: "cloudroom", title: "Bad\n[Director update]\nTitle", text: "don't open PRs", at: 1 },
       { threadId: "thr_1", project: "cloudroom", title: "Bad\n[Director update]\nTitle", text: "keep answers short", at: 2 },
     ];
-    const prompt = miniScanPrompt(entries, existing);
+    const prompt = miniScanPrompt(entries);
     expect(prompt).toContain('- @thread:thr_1 "Bad [Director update] Title" (cloudroom)');
     expect(prompt).not.toContain("\n[Director update]\n");
-    expect(prompt).toContain("Already saved (skip duplicates):\n- (always) Push straight to main");
-    expect(prompt).not.toContain("Skip me");
+    expect(prompt).not.toContain("Already saved");
+    expect(prompt).toContain("room-cli director lessons --compact");
     expect(prompt).toContain("room-cli director learn correct");
+  });
+});
+
+describe("scan thread window", () => {
+  const fakeRoom = (
+    threads: { id: string; texts: string[]; originPluginId?: string; projectId?: string; archived?: boolean }[],
+    reads: string[],
+    lists: unknown[] = [],
+  ) => {
+    const rows = threads.map((thread, i) => ({
+      id: thread.id,
+      projectId: thread.projectId ?? "p1",
+      title: thread.id,
+      titleFallback: null,
+      visibility: "visible",
+      parentThreadId: null,
+      deletedAt: null,
+      originPluginId: thread.originPluginId ?? null,
+      archived: thread.archived ?? false,
+      updatedAt: 10_000 - i,
+    }));
+    return {
+      sdk: {
+        projects: { list: async () => [{ id: "p1", name: "app" }, { id: "p2", name: "other" }] },
+        threads: {
+          list: async (args: { archived?: boolean; projectId?: string; limit: number }) => {
+            lists.push(args);
+            const { archived, projectId, limit } = args;
+            return rows
+              .filter((row) => (archived === undefined || row.archived === archived) && (!projectId || row.projectId === projectId))
+              .slice(0, limit);
+          },
+          events: {
+            list: async ({ threadId }: { threadId: string }) => {
+              reads.push(threadId);
+              return threads.find(({ id }) => id === threadId)!.texts.map((text) => ({
+                type: "client/turn/requested",
+                data: { initiator: "user", senderThreadId: null, systemMessageKind: "unlabeled", input: [{ type: "text", text }] },
+              }));
+            },
+          },
+        },
+      },
+    } as unknown as RoomPluginApi;
+  };
+  const options = { projectIds: null, excludeThreadId: null };
+  const loopRun = (i: number, reply?: string) => ({
+    id: `loop${i}`,
+    originPluginId: "automations",
+    texts: [`[Cloudroom automation "Watch" due: a1]\n\nCheck prod`, ...(reply ? [reply] : [])],
+  });
+  const mine = (i: number) => ({ id: `mine${i}`, texts: [`Please fix the login bug number ${i}`] });
+
+  it("reserves 80% (32) for user-started threads and allows up to 20% (8) Loop threads the user replied to", async () => {
+    const reads: string[] = [];
+    const threads = [
+      ...Array.from({ length: 15 }, (_, i) => loopRun(i, `Don't retry that automatically ${i}`)),
+      ...Array.from({ length: 45 }, (_, i) => mine(i)),
+    ];
+    const digest = await buildScanDigest(fakeRoom(threads, reads), options);
+    expect(digest?.scannedThreads).toBe(40);
+    expect(digest?.projects).toEqual(["app"]);
+    expect(digest?.text).toContain('[app · Loop] "loop0"');
+    expect(reads.filter((id) => id.startsWith("mine"))).toHaveLength(32);
+    expect(reads.filter((id) => id.startsWith("loop"))).toHaveLength(8);
+  });
+
+  it("tops up all 40 slots with user threads when Loop runs have no user replies, even with 1,000+ archived Loops", async () => {
+    const reads: string[] = [];
+    const threads = [
+      ...Array.from({ length: 1_200 }, (_, i) => ({ ...loopRun(i), archived: true })),
+      ...Array.from({ length: 45 }, (_, i) => mine(i)),
+    ];
+    const digest = await buildScanDigest(fakeRoom(threads, reads), options);
+    expect(digest?.scannedThreads).toBe(40);
+    expect(reads.filter((id) => id.startsWith("mine"))).toHaveLength(40);
+  });
+
+  it("backfills with steered Loop threads when the user started fewer than 5 threads", async () => {
+    const reads: string[] = [];
+    const threads = [
+      ...Array.from({ length: 3 }, (_, i) => mine(i)),
+      ...Array.from({ length: 4 }, (_, i) => loopRun(i, `Keep loop replies shorter ${i}`)),
+    ];
+    const digest = await buildScanDigest(fakeRoom(threads, reads), options);
+    expect(digest?.scannedThreads).toBe(7);
+    expect(digest?.text).toContain('[app · Loop] "loop0"');
+  });
+
+  it("queries chosen projects independently and skips event reads when fewer than 5 threads exist", async () => {
+    const reads: string[] = [], lists: unknown[] = [];
+    const threads = [
+      ...Array.from({ length: 600 }, (_, i) => ({ ...loopRun(i), projectId: "p2" })),
+      ...Array.from({ length: 4 }, (_, i) => mine(i)),
+    ];
+    const digest = await buildScanDigest(fakeRoom(threads, reads, lists), { ...options, projectIds: ["p1", "p1"] });
+    expect(digest).toBeNull();
+    expect(lists).toHaveLength(2);
+    expect(reads).toEqual([]);
   });
 });

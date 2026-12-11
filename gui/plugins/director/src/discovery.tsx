@@ -3,7 +3,7 @@ import { createPortal } from "react-dom";
 import { useRealtime, useRoomContext } from "@cloudroom/plugin-sdk/app";
 import { Icon } from "@cloudroom/shared-ui/icon";
 import type { MOVED as MovedChannel } from "../server.js";
-import { Glyph, message, useDirector } from "./parts.js";
+import { Glyph, message, observeSlots, useDirector } from "./parts.js";
 
 const MOVED: typeof MovedChannel = "moved";
 /** The app marks the end of each thread's timeline; the plugin never targets the timeline's own classes. */
@@ -76,15 +76,16 @@ export function Discovery() {
       return;
     }
     let current: Element | null = null;
-    const find = () => {
-      if (current?.isConnected) return;
-      current = document.querySelector(slotOf(target));
-      setSlot(current);
-    };
-    find();
-    const observer = new MutationObserver(find);
-    observer.observe(document.body, { childList: true, subtree: true });
-    return () => observer.disconnect();
+    const selector = slotOf(target);
+    return observeSlots(() => {
+      if (current?.isConnected) return true;
+      const next = document.querySelector(selector);
+      if (next !== current) {
+        current = next;
+        setSlot(next);
+      }
+      return current !== null;
+    });
   }, [target]);
 
   if (slot === null || view === null || (offer === null && sent === null)) return null;
@@ -113,7 +114,8 @@ export function Discovery() {
 /** The line itself. `rule: null` is the quiet state after Delegate. */
 export function OfferLine({ rule, icon, color, busy, error, onDelegate }: { rule: string | null; icon: string; color: string; busy: boolean; error: string | null; onDelegate(): void }) {
   const tint = color || "var(--primary)";
-  const line = "h-px min-w-4 flex-1 from-transparent to-border";
+  // Neutral hairline: the default theme tints `--border` with electric lime.
+  const line = "h-px min-w-4 flex-1 from-transparent to-foreground/18";
   return (
     <div data-director-offer="" data-room-plugin="director" role="separator" aria-label={rule === null ? "Delegated to the Director" : "The Director can handle this thread"} className="mt-3 px-2" style={{ "--director-tint": tint } as CSSProperties}>
       <style>{OFFER_CSS}</style>

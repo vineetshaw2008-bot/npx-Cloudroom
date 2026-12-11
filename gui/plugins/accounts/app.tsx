@@ -1,4 +1,4 @@
-import { COMPUTER, COMPUTER_TITLE } from "@cloudroom/domain/computer-name";
+import { computerName } from "@cloudroom/domain/computer-name";
 import {
   useCallback,
   useEffect,
@@ -47,6 +47,8 @@ import {
 } from "./src/contract.js";
 
 type Rpc = ReturnType<typeof useRpc<typeof accountsRpcContract>>;
+// What the rows call the computer Cloudroom runs on, by its own OS.
+type Computer = ReturnType<typeof computerName>;
 
 // Agents Cloudroom can Disconnect (ADR 0327). Their last account is removed that way.
 const SIGNS_OUT: ReadonlySet<Provider> = new Set(["claude-code", "codex", "acp-cursor"]);
@@ -131,9 +133,13 @@ function Meter({ label, usedPercent, resetsAt, checkedAt }: Limit) {
   );
 }
 
-function fallbackName(account: AccountView, index: number): string {
+function fallbackName(
+  account: AccountView,
+  index: number,
+  computer: Computer,
+): string {
   return account.id === LOCAL
-    ? `This ${COMPUTER_TITLE}`
+    ? `This ${computer.title}`
     : (account.email ?? `Account ${index + 1}`);
 }
 
@@ -141,6 +147,7 @@ function AccountRow({
   account: loaded,
   limits,
   index,
+  computer,
   picking,
   locked,
   onUse,
@@ -153,6 +160,7 @@ function AccountRow({
   // The limits every row of this agent shows, in order, each as it looks when the account doesn't report it.
   limits: Limit[];
   index: number;
+  computer: Computer;
   // This row is being switched to.
   picking: boolean;
   // A switch is running: no row can be picked.
@@ -206,8 +214,8 @@ function AccountRow({
   // A name belongs to a login, so "This Mac" needs one to be named.
   const renamable = !local || account.email !== null;
   // Privacy mode hides emails. A name the user wrote stays.
-  const real = account.name ?? fallbackName(account, index);
-  const fallback = hideEmail(fallbackName(account, index), privacy);
+  const real = account.name ?? fallbackName(account, index, computer);
+  const fallback = hideEmail(fallbackName(account, index, computer), privacy);
   const name = hideEmail(real, privacy);
   const detail = [
     real === account.email ? null : hideEmail(account.email ?? "", privacy),
@@ -424,16 +432,39 @@ function AccountRow({
   );
 }
 
+const EMAIL_PART = /([\w.+-]+@[\w-]+(?:\.[\w-]+)+)/g;
+const EMAIL_PILL =
+  "mx-0.5 inline-block rounded bg-foreground/[0.10] px-1.5 py-px font-medium text-foreground";
+
+// Splits an error message on email addresses so each email stands out in a subtle pill and still respects Privacy mode.
+function EmailPills({ text, privacy }: { text: string; privacy: boolean }) {
+  return text.split(EMAIL_PART).map((part, index) =>
+    index % 2 === 1 ? (
+      <span key={index} className={EMAIL_PILL}>
+        {hideEmail(part, privacy)}
+      </span>
+    ) : (
+      part
+    ),
+  );
+}
+
 function SignInRow({
   provider,
   mac,
+  computer,
   id,
+  email,
+  onRetry,
   rpc,
   close,
 }: {
   provider: Provider;
   mac: boolean;
+  computer: Computer;
   id: string | null;
+  email?: string | null;
+  onRetry?: () => void;
   rpc: Rpc;
   close: () => void;
 }) {
@@ -447,10 +478,6 @@ function SignInRow({
   const [error, setError] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
   const [privacy] = usePrivacyMode();
-  // Privacy mode hides any email in the message ("<email> is already added"), not the whole message.
-  const shown = error?.replace(/[\w.+-]+@[\w-]+(\.[\w-]+)+/g, (email) =>
-    hideEmail(email, privacy),
-  );
 
   useEffect(() => {
     let cancelled = false;
@@ -511,11 +538,11 @@ function SignInRow({
   };
 
   return (
-    <div className="flex items-center gap-3 py-2.5 text-sm">
+    <div className={cn("flex gap-3 py-2.5 text-sm", error && onRetry ? "items-start" : "items-center")}>
       {error ? (
         <Icon
           name="AlertCircle"
-          className="size-4 shrink-0 text-destructive-text"
+          className={cn("size-4 shrink-0 text-destructive-text", onRetry && "mt-0.5")}
         />
       ) : (
         <Icon
@@ -531,9 +558,25 @@ function SignInRow({
         )}
       >
         {error ? (
-          <span className="text-destructive-text">
-            {shown}
-          </span>
+          <div className="space-y-2">
+            <span className="leading-relaxed text-destructive-text">
+              <EmailPills text={error} privacy={privacy} />
+            </span>
+            {onRetry ? (
+              <div>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  className="h-6 gap-1 px-2 text-xs [&_[data-icon-root]]:size-3"
+                  onClick={onRetry}
+                >
+                  <Icon name="RotateCcw" />
+                  Try again
+                </Button>
+              </div>
+            ) : null}
+          </div>
         ) : step === null ? (
           "Starting sign-in…"
         ) : (
@@ -547,7 +590,25 @@ function SignInRow({
               </>
             ) : provider === "claude-code" ? (
               mac ? (
-                "Approve this Mac's account for Cloud"
+                `Approve this ${computer.name}'s account for Cloud`
+              ) : email ? (
+                step.second ? (
+                  <>
+                    Approve{" "}
+                    <span className="font-medium text-foreground">
+                      {hideEmail(email, privacy)}
+                    </span>{" "}
+                    for Cloud · 2 of 2
+                  </>
+                ) : (
+                  <>
+                    Sign in as{" "}
+                    <span className="font-medium text-foreground">
+                      {hideEmail(email, privacy)}
+                    </span>{" "}
+                    · 1 of 2
+                  </>
+                )
               ) : step.second ? (
                 "Approve once more, for Cloud · 2 of 2"
               ) : (
@@ -648,8 +709,19 @@ function KeyRow({ rpc, close }: { rpc: Rpc; close: () => void }) {
 }
 
 /** Antigravity accounts sign in with Google like Cloud does: the link opens, and Google shows a code to paste back. */
-function CodeRow({ rpc, mac, close }: { rpc: Rpc; mac?: boolean; close: () => void }) {
+function CodeRow({
+  rpc,
+  mac,
+  computer,
+  close,
+}: {
+  rpc: Rpc;
+  mac?: boolean;
+  computer: Computer;
+  close: () => void;
+}) {
   const navigate = useRoomNavigate();
+  const [privacy] = usePrivacyMode();
   const [session, setSession] = useState<{ id: string; url: string } | null>(null);
   const [code, setCode] = useState("");
   const [busy, setBusy] = useState(false);
@@ -732,11 +804,13 @@ function CodeRow({ rpc, mac, close }: { rpc: Rpc; mac?: boolean; close: () => vo
       </div>
       <p className="text-xs text-muted-foreground">
         {error ? (
-          <span className="text-destructive-text">{error}</span>
+          <span className="leading-relaxed text-destructive-text">
+            <EmailPills text={error} privacy={privacy} />
+          </span>
         ) : session ? (
           <>
             {mac
-              ? `Approve this ${COMPUTER}'s Google account for Cloud, then paste the code here.`
+              ? `Approve this ${computer.name}'s Google account for Cloud, then paste the code here.`
               : "Sign in with another Google account, then paste the code here."}{" "}
             <button
               type="button"
@@ -757,6 +831,7 @@ function CodeRow({ rpc, mac, close }: { rpc: Rpc; mac?: boolean; close: () => vo
 function AccountsSection({
   provider,
   name,
+  computer,
   hideWhenEmpty = false,
   style,
   lifted,
@@ -764,6 +839,7 @@ function AccountsSection({
 }: {
   provider: Provider;
   name: string;
+  computer: Computer;
   hideWhenEmpty?: boolean;
   // Dragging the grip next to the name moves the section: where it is drawn, whether it is the one held, and the grab.
   style: CSSProperties | undefined;
@@ -780,6 +856,7 @@ function AccountsSection({
   const [adding, setAdding] = useState<{
     mac: boolean;
     id: string | null;
+    attempt?: number;
   } | null>(null);
   const [error, setError] = useState<string | null>(null);
   // The account being switched to, and the one a finished switch names for a few seconds.
@@ -973,6 +1050,7 @@ function AccountsSection({
                 account={account}
                 limits={limits}
                 index={index}
+                computer={computer}
                 picking={account.id === picking}
                 locked={picking !== null}
                 onUse={() =>
@@ -981,7 +1059,7 @@ function AccountsSection({
                     ? setAdding({ mac: true, id: null })
                     : void use(
                         account.id,
-                        account.name ?? fallbackName(account, index),
+                        account.name ?? fallbackName(account, index, computer),
                       )
                 }
                 onRename={(name) =>
@@ -998,7 +1076,11 @@ function AccountsSection({
                   account.id === LOCAL || (accounts.length === 1 && SIGNS_OUT.has(provider))
                     ? () =>
                         setConfirming({
-                          name: hideEmail(account.name ?? fallbackName(account, index), privacy),
+                          name: hideEmail(
+                            account.name ??
+                              fallbackName(account, index, computer),
+                            privacy,
+                          ),
                           last: accounts.length === 1 && SIGNS_OUT.has(provider),
                           alone: accounts.length === 1,
                           inUse: account.inUse,
@@ -1033,6 +1115,7 @@ function AccountsSection({
             <CodeRow
               rpc={rpc}
               mac={adding.mac}
+              computer={computer}
               close={() => {
                 setAdding(null);
                 load();
@@ -1040,9 +1123,17 @@ function AccountsSection({
             />
           ) : (
             <SignInRow
+              key={`${adding.id ?? "new"}-${adding.attempt ?? 0}`}
               provider={provider}
               mac={adding.mac}
+              computer={computer}
               id={adding.id}
+              email={accounts?.find((entry) => entry.id === adding.id)?.email ?? null}
+              onRetry={() =>
+                setAdding((prev) =>
+                  prev ? { ...prev, attempt: (prev.attempt ?? 0) + 1 } : null,
+                )
+              }
               rpc={rpc}
               close={() => {
                 setAdding(null);
@@ -1064,10 +1155,10 @@ function AccountsSection({
             <DialogTitle>Remove {confirming?.name}?</DialogTitle>
             <DialogDescription>
               {confirming?.last
-                ? `It's your last ${name} account, so this signs ${name} out on this ${COMPUTER}, including in Terminal, and removes its Cloud login. Sign in again anytime.`
+                ? `It's your last ${name} account, so this signs ${name} out on this ${computer.name}, including in Terminal, and removes its Cloud login. Sign in again anytime.`
                 : confirming?.alone
-                  ? `Signs ${name} out on this ${COMPUTER}, including in Terminal. Cloud keeps its own ${name} login. Sign in again anytime.`
-                  : `Signs ${name} out on this ${COMPUTER}, including in Terminal. Your other accounts stay${
+                  ? `Signs ${name} out on this ${computer.name}, including in Terminal. Cloud keeps its own ${name} login. Sign in again anytime.`
+                  : `Signs ${name} out on this ${computer.name}, including in Terminal. Your other accounts stay${
                       confirming?.inUse ? ", and the next one takes over" : ""
                     }. Sign in again anytime.`}
             </DialogDescription>
@@ -1128,6 +1219,18 @@ function AccountsPage() {
     return () => window.clearInterval(timer);
   }, []);
   const [privacy, setPrivacy] = usePrivacyMode();
+  // Rows name the computer Cloudroom runs on by its own OS, not this browser's: a Mac can show a Windows PC's page.
+  // A failed read keeps this browser's guess; the next visit asks again.
+  const sdk = useSdk();
+  const [computer, setComputer] = useState(() => computerName(null));
+  useEffect(() => {
+    const abort = new AbortController();
+    sdk.system.config({ signal: abort.signal }).then(
+      (config) => setComputer(computerName(config.primaryHostPlatform)),
+      () => {},
+    );
+    return () => abort.abort();
+  }, [sdk]);
   // The user's own order of the harnesses, kept in the app's storage like Privacy mode.
   const [order, setOrder] = useState<string[]>(() => {
     try {
@@ -1196,6 +1299,7 @@ function AccountsPage() {
           <AccountsSection
             key={agent.provider}
             {...agent}
+            computer={computer}
             style={
               drag
                 ? {

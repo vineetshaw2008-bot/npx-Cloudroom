@@ -1,7 +1,7 @@
 import { useState } from "react";
 import type { PluginMessageDirectiveProps } from "@cloudroom/plugin-sdk/app";
 import { Icon } from "@cloudroom/shared-ui/icon";
-import { DEFAULT_GOAL, isAutonomous } from "./learn.js";
+import { DEFAULT_GOAL, directorState } from "./learn.js";
 import { Glyph, message, useDirector } from "./parts.js";
 
 const DEFAULT_TINT = "#a78bfa";
@@ -37,8 +37,9 @@ export function DirectorModeCard({ attributes }: PluginMessageDirectiveProps) {
   const goal = learned?.goal ?? DEFAULT_GOAL;
   const done = learned?.reviewed ?? 0;
   const lessonCount = learned?.lessons.filter((l) => !l.disabled).length ?? 0;
-  const alreadyAutonomous = isAutonomous(view.config, learned);
-  const progressText = done < goal ? `${done} / ${goal}` : `${lessonCount} learning${lessonCount === 1 ? "" : "s"}`;
+  const alreadyAutonomous = directorState(view.config, learned) === "autonomous";
+  const ready = done >= goal;
+  const progressText = !ready ? `${done} / ${goal}` : `${lessonCount} learning${lessonCount === 1 ? "" : "s"}`;
   const dismissed = localDismissed || view.modeDismissed.includes(cardKey);
 
   const onGraduate = () => {
@@ -72,7 +73,7 @@ export function DirectorModeCard({ attributes }: PluginMessageDirectiveProps) {
           <strong className="font-medium tabular-nums text-foreground">
             {progressText}
           </strong>
-          ). Ask anytime if you want me to act on my own early.
+          ). {ready ? "Switch to Autonomous anytime in settings." : "Ask anytime if you want me to act on my own early."}
         </span>
       </div>
     );
@@ -142,7 +143,7 @@ export function DirectorModeCard({ attributes }: PluginMessageDirectiveProps) {
             </span>
           ) : (
             <span>
-              Graduating early at{" "}
+              {ready ? "Ready with " : "Graduating early at "}
               <strong className="font-medium tabular-nums text-foreground">
                 {progressText}
               </strong>{" "}

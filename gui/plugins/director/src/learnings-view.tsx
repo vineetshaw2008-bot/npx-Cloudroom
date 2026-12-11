@@ -1,6 +1,6 @@
 // Fullscreen learnings viewer & editor inside the Director modal (Option 1 — Fullscreen Rule Stream).
 import { useEffect, useMemo, useRef, useState } from "react";
-import { Dialog, DialogContent, DialogDescription, DialogTitle } from "@cloudroom/shared-ui/dialog";
+import { DialogDescription, DialogTitle } from "@cloudroom/shared-ui/dialog";
 import { Icon } from "@cloudroom/shared-ui/icon";
 import { Switch } from "@cloudroom/shared-ui/switch";
 import { Textarea } from "@cloudroom/shared-ui/textarea";
@@ -11,8 +11,16 @@ import { Tile, type LessonCreate, type LessonUpdate, type View } from "./parts.j
 const QUIET_SWITCH =
   "data-[state=checked]:border-transparent data-[state=checked]:bg-foreground/28 [&>span[data-state=checked]]:bg-foreground data-[state=unchecked]:bg-state-active [&>span[data-state=unchecked]]:bg-muted-foreground/65";
 
-export const FULLSCREEN_DIALOG =
-  "max-w-[calc(100vw-40px)] flex-col md:h-[calc(100dvh-40px)] md:max-h-[calc(100dvh-40px)] md:overflow-hidden max-md:h-[85dvh] max-md:max-h-[85dvh] max-md:overflow-hidden max-md:p-0";
+const FULLSCREEN_BASE = "max-w-[calc(100vw-40px)] flex-col md:overflow-hidden max-md:h-[85dvh] max-md:max-h-[85dvh] max-md:overflow-hidden max-md:p-0";
+// The macOS app draws its window buttons over the page's top-left corner, so the
+// dialog starts 48px down (below them) instead of 20px; the bottom gap stays 20px.
+const isMacosDesktop = () => {
+  if (typeof window === "undefined") return false;
+  return (window as { roomDesktop?: { platform?: unknown } }).roomDesktop?.platform === "macos";
+};
+export const FULLSCREEN_DIALOG = isMacosDesktop()
+  ? `${FULLSCREEN_BASE} md:mt-[14px] md:h-[calc(100dvh-68px)] md:max-h-[calc(100dvh-68px)]`
+  : `${FULLSCREEN_BASE} md:h-[calc(100dvh-40px)] md:max-h-[calc(100dvh-40px)]`;
 
 export function lessonsCount(lessons: readonly Lesson[] | undefined): string {
   const total = lessons?.length ?? 0;
@@ -20,7 +28,7 @@ export function lessonsCount(lessons: readonly Lesson[] | undefined): string {
   return active === total ? String(total) : `${active}/${total}`;
 }
 
-type Filter = "all" | "active" | "off" | "general" | "project" | "thread";
+type Filter = "all" | "active" | "off" | "auto" | "general" | "project" | "thread";
 
 export interface DirectorLearningsViewProps {
   view: View;
@@ -189,6 +197,7 @@ export function DirectorLearningsView({ view, onBack, backLabel = "Settings", on
       all: lessons.length,
       active: lessons.filter((l) => !l.disabled).length,
       off: lessons.filter((l) => l.disabled).length,
+      auto: lessons.filter((l) => l.auto).length,
       general: lessons.filter((l) => l.scope === "general").length,
       project: lessons.filter((l) => l.scope === "project").length,
       thread: lessons.filter((l) => l.scope === "thread").length,
@@ -200,6 +209,7 @@ export function DirectorLearningsView({ view, onBack, backLabel = "Settings", on
     return lessons.filter((l) => {
       if (filter === "active" && l.disabled) return false;
       if (filter === "off" && !l.disabled) return false;
+      if (filter === "auto" && !l.auto) return false;
       if ((filter === "general" || filter === "project" || filter === "thread") && l.scope !== filter) return false;
       return !q || l.meaning.toLowerCase().includes(q) || l.words.toLowerCase().includes(q) || (l.target?.toLowerCase().includes(q) ?? false);
     });
@@ -215,6 +225,7 @@ export function DirectorLearningsView({ view, onBack, backLabel = "Settings", on
     ["all", "All", counts.all],
     ["active", "Active", counts.active],
     ["off", "Off", counts.off],
+    ...(counts.auto > 0 || filter === "auto" ? ([["auto", "Auto", counts.auto]] as Array<[Filter, string, number]>) : []),
     ["general", "Always", counts.general],
     ["project", "Projects", counts.project],
     ...(counts.thread > 0 || filter === "thread" ? ([["thread", "Threads", counts.thread]] as Array<[Filter, string, number]>) : []),
@@ -292,7 +303,7 @@ export function DirectorLearningsView({ view, onBack, backLabel = "Settings", on
         <div className="mx-auto w-full max-w-[840px]">
           {!canManage ? (
             <p className="py-16 text-center text-sm text-muted-foreground">
-              {view.config.learning ? "Sign in to Cloudroom to view and edit learnings." : "Turn Learning back on in Settings to manage rules."}
+              {view.config.learning ? "Sign in to Cloudroom to view and edit learnings." : "Learning is off. Run `room-cli director set learning on` to manage rules."}
             </p>
           ) : (
             <>
@@ -361,6 +372,7 @@ export function DirectorLearningsView({ view, onBack, backLabel = "Settings", on
                         </p>
                         <div className="flex shrink-0 items-center gap-1.5 pt-0.5">
                           {lesson.disabled ? <span className="rounded-full bg-state-active px-2 py-0.5 text-[11px] text-muted-foreground">Off</span> : null}
+                          {lesson.auto ? <span className="rounded-full bg-state-active px-2 py-0.5 text-[11px] text-muted-foreground" title="The Director saved this from your messages">Auto</span> : null}
                           {lesson.scope === "general" ? (
                             <span className="px-1 text-[11.5px] text-subtle-foreground">always</span>
                           ) : lesson.scope === "project" ? (
@@ -395,22 +407,5 @@ export function DirectorLearningsView({ view, onBack, backLabel = "Settings", on
         </div>
       ) : null}
     </div>
-  );
-}
-
-/** Standalone fullscreen dialog hosting `DirectorLearningsView` (used from Settings → Plugins → Director). */
-export function LearningsDialog({ onClose, ...props }: Omit<DirectorLearningsViewProps, "onBack" | "backLabel" | "cancelInlineRef"> & { onClose(): void }) {
-  const cancelInlineRef = useRef<(() => void) | null>(null);
-  return (
-    <Dialog open onOpenChange={(open) => { if (!open) onClose(); }}>
-      <DialogContent
-        hideCloseButton
-        onPointerDownOutside={(e) => { if (cancelInlineRef.current) e.preventDefault(); }}
-        onEscapeKeyDown={(e) => { if (cancelInlineRef.current) { e.preventDefault(); cancelInlineRef.current(); } }}
-        className={`flex gap-0 border-0 bg-composer p-0 shadow-message sm:rounded-2xl ${FULLSCREEN_DIALOG}`}
-      >
-        <DirectorLearningsView {...props} backLabel="Close" onBack={onClose} cancelInlineRef={cancelInlineRef} />
-      </DialogContent>
-    </Dialog>
   );
 }

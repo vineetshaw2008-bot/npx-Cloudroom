@@ -1,28 +1,28 @@
 export const DRIVER = {
-  version: "0.73.1",
-  releaseUrl: "https://github.com/trycua/cua/releases/download/cua-driver-rs-v0.73.1",
+  version: "0.73.4",
+  releaseUrl: "https://github.com/trycua/cua/releases/download/cua-driver-rs-v0.73.4",
   macTeamId: "YCK386LBJ7",
   windowsPublisher: "Cua AI, Inc.",
   assets: {
     darwin: {
-      file: "cua-driver-rs-0.73.1-darwin-universal-binary.tar.gz",
-      sha256: "f0a9e8fbce21c20f05337408b54861b9172656ae299a68b4ac8984d856f1efa3",
+      file: "cua-driver-rs-0.73.4-darwin-universal-binary.tar.gz",
+      sha256: "3090a658bc5cf700c446b56bd7075949b25ed1d4a3789c68e37a34a3025aa389",
     },
     "linux-x64": {
-      file: "cua-driver-rs-0.73.1-linux-x86_64-binary.tar.gz",
-      sha256: "b0be52942719d9a06bf7cd62aded31cef4874a83ef0805685e132bc56e31f925",
+      file: "cua-driver-rs-0.73.4-linux-x86_64-binary.tar.gz",
+      sha256: "173d5d473374457231f88721dd50781495e7cd297ab3f4c417c4713932e5435e",
     },
     "linux-arm64": {
-      file: "cua-driver-rs-0.73.1-linux-arm64-binary.tar.gz",
-      sha256: "e6839364751f5e49dc38fe0e9644175b567d74f1a5de82a75dc7b830b27f09f6",
+      file: "cua-driver-rs-0.73.4-linux-arm64-binary.tar.gz",
+      sha256: "021f21a412e7a56bb59f5f84503457ef7735597028395f8f0588f02da6e4939c",
     },
     "win32-x64": {
-      file: "cua-driver-rs-0.73.1-windows-x86_64-binary.zip",
-      sha256: "7a8ce0f05b86f4af8d5e13daa266acd7da3f7a926c88541187fe8937e1428ad9",
+      file: "cua-driver-rs-0.73.4-windows-x86_64-binary.zip",
+      sha256: "dea8db7dc813c263534418a0b4896a7b3fd5b9df3378b028a755c5fd3720759d",
     },
     "win32-arm64": {
-      file: "cua-driver-rs-0.73.1-windows-arm64-binary.zip",
-      sha256: "4e808b230086d2bf74c6efb5abadf24b4d770ae8f477a774547ecd09f3c5af33",
+      file: "cua-driver-rs-0.73.4-windows-arm64-binary.zip",
+      sha256: "8579426eaca970237194a04930d472159b0244d603ec0a7f8914aede75e3990f",
     },
   },
 } as const;
@@ -36,18 +36,23 @@ export function assetFor(platform: string, arch: string) {
   return null;
 }
 
-// The driver lets kill_app stop only apps launch_app started in the same session (#1950).
+// Tools that act on or read this thread's screenshots, apps, cursor or recording. One label per thread keeps
+// screenshots valid for zoom and parse_visual_regions (#3799), and kill_app to its own launches (#1950).
+// list_apps, list_windows, get_accessibility_tree, get_config, health_report and check_permissions need no
+// session, so they go without one: an ended label would refuse them.
 export const SESSION_TOOLS = new Set([
-  "browser_click", "browser_dialog", "browser_download", "browser_motion_policy",
+  "bring_to_front", "browser_click", "browser_dialog", "browser_download", "browser_motion_policy",
   "browser_navigate", "browser_pointer", "browser_prepare", "browser_select",
   "browser_set_input_files", "browser_type", "click", "clipboard_read",
-  "clipboard_write", "double_click", "drag", "end_session", "get_agent_cursor_state",
-  "get_browser_state", "get_cursor_position", "get_desktop_state", "get_guide",
-  "get_screen_size", "get_session", "get_window_state", "hotkey", "invoke_menu",
-  "kill_app", "launch_app", "move_cursor", "press_key", "right_click", "scroll",
+  "clipboard_write", "double_click", "drag", "end_session",
+  "get_agent_cursor_state", "get_browser_state", "get_cursor_position",
+  "get_desktop_state", "get_guide", "get_recording_state", "get_screen_size", "get_session",
+  "get_window_state", "hotkey", "invoke_menu", "kill_app", "launch_app",
+  "mouse_button_down", "mouse_button_up", "mouse_drag", "move_cursor",
+  "page", "parallel_mouse_drag", "parse_visual_regions", "press_key", "right_click", "scroll",
   "set_agent_cursor_badge", "set_agent_cursor_enabled", "set_agent_cursor_motion", "set_agent_cursor_theme",
-  "set_value", "set_window_frame", "start_recording", "start_session",
-  "type_text", "verify_state",
+  "set_value", "set_window_frame", "start_recording", "start_session", "stop_recording",
+  "type_text", "verify_state", "zoom",
 ]);
 
 export const PID_REQUIRED_TOOLS = new Set([

@@ -19,6 +19,8 @@ import type { PluginCliRegistration } from "@cloudroom/plugin-sdk";
 import { beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import {
   claimAutomationScheduledRun,
+  claimAutomationScriptTick,
+  finishAutomationScriptTick,
   closeAutomationRun,
   closeRunForSignIn,
   createAutomation,
@@ -40,6 +42,7 @@ import {
   setAutomationRunThread,
   updateAutomation,
   retryPausedAutomations,
+  recoverFailedRun,
   AUTOMATION_RETRY_DELAYS_MS,
   getAutomationScriptSource,
   type Db,
@@ -109,6 +112,33 @@ function createScheduledAutomation(
     createdByThreadId: null,
     nextRunAt,
   });
+}
+
+/** A loop's run at `slotAt` and its 1-minute retry both fail; returns the 15-minute retry's time. */
+function failTwice(db: Db, slotAt: number, cron = "0 * * * *"): number {
+  createScheduledAutomation(db, slotAt, "auto_test", cron);
+  let due = slotAt;
+  for (let failure = 1; failure <= 2; failure += 1) {
+    const claim = claimAutomationScheduledRun(db, {
+      automationId: "auto_test",
+      expectedNextRunAt: due,
+      newNextRunAt: computeNextScheduledTime({
+        cron,
+        timezone: "UTC",
+        now: due,
+      }),
+      now: due,
+    });
+    if (!claim.advanced) throw new Error(`claim ${failure} failed`);
+    closeAutomationRun(db, {
+      runId: claim.run.id,
+      status: "failed",
+      error: "bad model",
+      now: due + 1,
+    });
+    due = getAutomation(db, "auto_test")!.nextRunAt!;
+  }
+  return due;
 }
 
 function createOnceAutomation(db: Db, nextRunAt: number, id = "auto_once") {
@@ -665,6 +695,60 @@ describe("automation data access", () => {
     expect(restored?.runCount).toBe(1);
     expect(restored?.consecutiveFailures).toBe(1);
     expect(restored?.lastRunStatus).toBe("failed");
+  });
+
+  it("a quiet script tick that works clears the loop's failed status (#4042)", () => {
+    const db = createTestDb();
+    const at = failTwice(db, Date.UTC(2026, 0, 1, 9));
+    const tick = claimAutomationScriptTick(db, { automationId: "auto_test", expectedNextRunAt: at, newNextRunAt: at + 1, now: at })!;
+    expect(finishAutomationScriptTick(db, { runId: tick.runId, status: "skipped", now: at }).notify).toBe(true);
+    expect(getAutomation(db, "auto_test")?.lastRunStatus).toBe("skipped");
+  });
+
+  it("a run that ends the failure streak cancels the waiting retry, back to the schedule (#3793)", () => {
+    const db = createTestDb();
+    const slot = Date.UTC(2026, 0, 1, 11);
+    const retry = failTwice(db, slot - 60 * 60_000);
+    const manual = (
+      db: Db,
+      endAt: number,
+      status: "succeeded" | "skipped" = "succeeded",
+      keepFailureStreak?: boolean,
+    ) => {
+      const { run } = createManualRun(db, {
+        automationId: "auto_test",
+        runMode: "agent",
+        now: endAt - 5 * 60_000,
+      });
+      closeAutomationRun(db, {
+        runId: run.id,
+        status,
+        keepFailureStreak,
+        now: endAt,
+      });
+      return getAutomation(db, "auto_test")!;
+    };
+    // A stopped Run now says nothing about the loop's health; one that works sends it back to its 11:00 slot.
+    expect(manual(db, slot - 45 * 60_000, "skipped", true).nextRunAt).toBe(
+      retry,
+    );
+    expect(manual(db, slot - 45 * 60_000)).toMatchObject({
+      nextRunAt: slot,
+      consecutiveFailures: 0,
+    });
+    // A time set another way, such as by a --next report, is not the retry, so it stays.
+    updateAutomation(db, {
+      projectId: "proj_test",
+      automationId: "auto_test",
+      patch: { nextRunAt: retry + 1 },
+    });
+    expect(manual(db, slot - 40 * 60_000).nextRunAt).toBe(retry + 1);
+    // A 5-minute loop whose 11:05 slot passed during the Run now goes on at 11:15, not again at once.
+    const short = createTestDb();
+    failTwice(short, slot, "*/5 * * * *");
+    expect(manual(short, slot + 12 * 60_000).nextRunAt).toBe(
+      slot + 15 * 60_000,
+    );
   });
 
   it("settles a running automation exactly once", () => {
@@ -1829,6 +1913,111 @@ describe("automation service", () => {
     expect(listAutomationsForProject(db, "proj_test")).toHaveLength(7);
   });
 
+  it("refuses a new loop model its provider doesn't list, but keeps a stored one (#3815)", async () => {
+    const db = createTestDb();
+    const queries: unknown[] = [];
+    let streamerMode = false;
+    let duringCheck = () => {};
+    const room = {
+      ...createAutomationServiceRoom(),
+      sdk: {
+        ...createAutomationServiceRoom().sdk,
+        system: {
+          config: async () => ({ generalSettings: { streamerMode } }),
+          executionOptions: async (query: unknown) => {
+            queries.push(query);
+            duringCheck();
+            return {
+              models: [{ model: "gpt-5" }, { model: "gpt-5-mini" }],
+              selectedOnlyModels: [],
+              modelLoadError: null,
+            };
+          },
+        },
+      },
+    } as never;
+    const service = createAutomationService({
+      bb: room,
+      db,
+      pluginDataDir: "/tmp",
+      serverUrl: "",
+    });
+    const create = (
+      model: string,
+      environment: object = { type: "project-default" },
+    ) =>
+      service.create({
+        projectId: "proj_test",
+        name: "Wake",
+        enabled: true,
+        trigger: {
+          triggerType: "schedule",
+          cron: "0 * * * *",
+          timezone: "UTC",
+        },
+        execution: {
+          mode: "agent",
+          prompt: "Continue.",
+          providerId: "codex",
+          model,
+          reasoningLevel: "medium",
+          permissionMode: "full",
+          environment,
+          ifChanged: {},
+        },
+        origin: "agent",
+      } as never);
+    await expect(create("openai/gpt-5")).rejects.toThrow(
+      'Did you mean "gpt-5"?',
+    );
+    // Streamer mode hides config.json's custom models from this listing, and it can't list an unmanaged folder.
+    streamerMode = true;
+    await expect(create("my-custom")).resolves.toBeDefined();
+    streamerMode = false;
+    const host = (workspace: object) => ({
+      type: "host",
+      hostId: "host_a",
+      workspace,
+    });
+    await expect(
+      create("gpt-6", host({ type: "unmanaged", path: "/elsewhere" })),
+    ).resolves.toBeDefined();
+    // A personal workspace lists with no project folder, as thread create does.
+    queries.length = 0;
+    await create("gpt-5", host({ type: "personal" }));
+    expect(queries).toEqual([{ hostId: "host_a", providerId: "codex" }]);
+
+    const { id } = await create("gpt-5");
+    const update = (agent: { model?: string; prompt?: string }) =>
+      service.update({ projectId: "proj_test", automationId: id, agent });
+    await expect(update({ model: "gpt-6" })).rejects.toThrow(
+      "not offered by codex",
+    );
+    // A commit a run saves during the check is kept.
+    const sha = "a".repeat(40);
+    duringCheck = () =>
+      db
+        .prepare(
+          `UPDATE automations SET execution = json_set(execution, '$.ifChanged.lastSha', '${sha}') WHERE id = ?`,
+        )
+        .run(id);
+    await update({ model: "gpt-5-mini" });
+    expect(JSON.parse(getAutomation(db, id)!.execution)).toMatchObject({
+      model: "gpt-5-mini",
+      ifChanged: { lastSha: sha },
+    });
+    // A loop saved before this check keeps its model through other edits.
+    db.prepare(
+      "UPDATE automations SET execution = json_set(execution, '$.model', 'gpt-6')",
+    ).run();
+    await expect(update({ prompt: "Again." })).resolves.toMatchObject({ id });
+    // A same-thread loop or wake sends without a model, so it isn't checked.
+    db.prepare(
+      "UPDATE automations SET target_thread_id = 'thr_loop', execution = json_set(execution, '$.targetThreadId', 'thr_loop')",
+    ).run();
+    await expect(update({ model: "gpt-7" })).resolves.toMatchObject({ id });
+  });
+
   it("rejects a Personal project loop in a folder thread creation would reject", async () => {
     const db = createTestDb();
     const room = createAutomationServiceRoom();
@@ -1981,6 +2170,23 @@ describe("automation service", () => {
     }
   });
 
+  it("an edit keeps the waiting failure retry, so it runs with the fix (#3793)", async () => {
+    const db = createTestDb();
+    const retry = failTwice(db, Date.UTC(2026, 0, 1, 9), "0 9 * * *");
+    const service = createAutomationService({
+      bb: createAutomationServiceRoom(),
+      db,
+      pluginDataDir: "/unused",
+      serverUrl: "http://127.0.0.1:38886",
+    });
+    await service.update({
+      projectId: "proj_test",
+      automationId: "auto_test",
+      agent: { model: "gpt-5.1" },
+    });
+    expect(getAutomation(db, "auto_test")?.nextRunAt).toBe(retry);
+  });
+
   it("finds a past run's Loop note behind a later reply (#3563)", async () => {
     const db = createTestDb();
     const automation = createScheduledAutomation(db, 1000);
@@ -2093,6 +2299,110 @@ describe("automation service", () => {
       closeAutomationRun(db, { runId: next.id, status: "succeeded", now: 3 });
       await expect(report()).rejects.toThrow("Nothing to report");
     }
+  });
+
+  it("a Run now whose thread start failed, but whose thread ran and reported done, shows as succeeded (#4020)", async () => {
+    const db = createTestDb();
+    const automation = createScheduledAutomation(db, Date.now() + 3_600_000, "auto_test", "0 9 * * *");
+    const base = createAutomationServiceRoom();
+    const cloudroom = { automations: async () => ({ reports: [] }), status: async () => ({ signedOut: false }) };
+    // Core links the thread it made, then its start fails, like a Claude Code CLI the first check didn't find.
+    const spawn = async (input: { requestId: string }) => {
+      service.linkThread({ runId: input.requestId, threadId: "thr_run" });
+      throw new Error("Command thread.start failed: could not find the Claude Code CLI");
+    };
+    const bb = { ...base, sdk: { ...base.sdk, cloudroom, threads: { ...base.sdk.threads, spawn } } } as never;
+    const service = createAutomationService({ bb, db, pluginDataDir: "/tmp", serverUrl: "" });
+    const { run } = await service.run({ projectId: "proj_test", automationId: automation.id });
+    await vi.waitFor(() => expect(getAutomationRun(db, run.id)?.status).toBe("failed"));
+    await service.report({ threadId: "thr_run", outcome: "done", confidence: "high", reason: "ok", actions: [] });
+    expect(getAutomationRun(db, run.id)).toMatchObject({ status: "succeeded", error: null, failureKind: null });
+    expect(getAutomation(db, automation.id)).toMatchObject({ lastRunStatus: "succeeded", lastError: null, consecutiveFailures: 0, nextRunAt: automation.nextRunAt });
+  });
+
+  it("a Run now that recovers cancels an older scheduled run's waiting retry (#4020)", () => {
+    const db = createTestDb();
+    const automation = createScheduledAutomation(db, 1000, "auto_test", "0 9 * * *");
+    const claim = claimAutomationScheduledRun(db, { automationId: automation.id, expectedNextRunAt: 1000, newNextRunAt: 9 * 3_600_000, now: 1000 });
+    closeAutomationRun(db, { runId: (claim as { run: { id: string } }).run.id, status: "failed", error: "x", now: 2000 });
+    const { run } = createManualRun(db, { automationId: automation.id, runMode: "agent", now: 3000 });
+    closeAutomationRun(db, { runId: run.id, status: "failed", error: "Command thread.start failed", now: 4000 });
+    expect(getAutomation(db, automation.id)?.nextRunAt).toBe(62_000);
+    expect(recoverFailedRun(db, run.id, 5000)).toBe(true);
+    expect(getAutomation(db, automation.id)?.nextRunAt).toBe(9 * 3_600_000);
+  });
+
+  it("a run that fails while its done report uploads still recovers (#4020)", async () => {
+    const db = createTestDb();
+    const automation = createScheduledAutomation(db, Date.now() + 3_600_000, "auto_test", "0 9 * * *");
+    const { run } = createManualRun(db, { automationId: automation.id, runMode: "agent", now: 1 });
+    setAutomationRunThread(db, { runId: run.id, threadId: "thr_run" });
+    const automations = async (input: { action: string }) => {
+      if (input.action === "report") closeAutomationRun(db, { runId: run.id, status: "failed", error: "Command thread.start failed", now: 2 });
+      return { reports: [] };
+    };
+    const base = createAutomationServiceRoom();
+    const cloudroom = { automations, status: async () => ({ signedOut: false }) };
+    const service = createAutomationService({ bb: { ...base, sdk: { ...base.sdk, cloudroom } } as never, db, pluginDataDir: "/tmp", serverUrl: "" });
+    await service.report({ threadId: "thr_run", outcome: "done", confidence: "high", reason: "ok", actions: [] });
+    expect(getAutomationRun(db, run.id)?.status).toBe("succeeded");
+  });
+
+  it("a scheduled run that fails while its report with --next uploads keeps that --next time (#4020)", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(Date.UTC(2026, 0, 1, 10));
+    onTestFinished(() => void vi.useRealTimers());
+    const db = createTestDb();
+    const now = Date.now();
+    const automation = createScheduledAutomation(db, now, "auto_test", "0 9 * * *");
+    const claim = claimAutomationScheduledRun(db, { automationId: automation.id, expectedNextRunAt: now, newNextRunAt: now + 23 * 3_600_000, now });
+    const runId = (claim as { run: { id: string } }).run.id;
+    setAutomationRunThread(db, { runId, threadId: "thr_run" });
+    const automations = async (input: { action: string }) => {
+      if (input.action === "report") closeAutomationRun(db, { runId, status: "failed", error: "Command thread.start failed", now });
+      return { reports: [] };
+    };
+    const base = createAutomationServiceRoom();
+    const cloudroom = { automations, status: async () => ({ signedOut: false }) };
+    const service = createAutomationService({ bb: { ...base, sdk: { ...base.sdk, cloudroom } } as never, db, pluginDataDir: "/tmp", serverUrl: "" });
+    const result = await service.report({ threadId: "thr_run", outcome: "done", confidence: "high", reason: "ok", actions: [], nextMs: 2 * 3_600_000 });
+    expect(result.nextRunAt).toBe(now + 2 * 3_600_000);
+    expect(getAutomation(db, automation.id)?.nextRunAt).toBe(now + 2 * 3_600_000);
+    expect(getAutomationRun(db, runId)?.status).toBe("succeeded");
+  });
+
+  it("a done report that overlaps a failed one for the same run leaves the run failed (#4020)", async () => {
+    const db = createTestDb();
+    const automation = createScheduledAutomation(db, Date.now() + 3_600_000, "auto_test", "0 9 * * *");
+    const { run } = createManualRun(db, { automationId: automation.id, runMode: "agent", now: 1 });
+    setAutomationRunThread(db, { runId: run.id, threadId: "thr_run" });
+    const saves: (() => void)[] = [];
+    const automations = (input: { action: string }) =>
+      input.action === "report" ? new Promise((resolve) => saves.push(() => resolve({ reported: true }))) : Promise.resolve({ reports: [] });
+    const base = createAutomationServiceRoom();
+    const cloudroom = { automations, status: async () => ({ signedOut: false }) };
+    const service = createAutomationService({ bb: { ...base, sdk: { ...base.sdk, cloudroom } } as never, db, pluginDataDir: "/tmp", serverUrl: "" });
+    const report = (outcome: "done" | "failed") => service.report({ threadId: "thr_run", outcome, confidence: "high", reason: "ok", actions: [] });
+    const done = report("done");
+    const failed = report("failed");
+    await vi.waitFor(() => expect(saves).toHaveLength(2));
+    closeAutomationRun(db, { runId: run.id, status: "failed", error: "Command thread.start failed", now: 2 });
+    saves[0]!();
+    await done;
+    saves[1]!();
+    await failed;
+    expect(getAutomationRun(db, run.id)?.status).toBe("failed");
+  });
+
+  it("the scheduler's recovery leaves a failed run alone once its loop paused (#4020)", () => {
+    const db = createTestDb();
+    const automation = createScheduledAutomation(db, 1000, "auto_test", "0 9 * * *");
+    const claim = claimAutomationScheduledRun(db, { automationId: automation.id, expectedNextRunAt: 1000, newNextRunAt: 9 * 3_600_000, now: 1000 });
+    const runId = (claim as { run: { id: string } }).run.id;
+    closeAutomationRun(db, { runId, status: "failed", error: "x", now: 2000 });
+    setAutomationEnabled(db, { projectId: "proj_test", automationId: automation.id, enabled: false, nextRunAt: null });
+    expect(recoverFailedRun(db, runId, 3000, { onlyRetry: true })).toBe(false);
+    expect(getAutomationRun(db, runId)?.status).toBe("failed");
   });
 
   it("a Cloud loop run's thread that Teleport to Local moved here reports through the website, with --next or --cloud (#3566)", async () => {
@@ -2313,6 +2623,84 @@ it("room-cli wake says it made a loop, shows it in loop list, and how to cancel 
   const cancel = /\nCancel it: room-cli loop (delete .+)\n$/.exec(woke)?.[1] ?? "";
   expect(await cli!.run(cancel.split(" "), {})).toMatchObject({ exitCode: 0 });
   expect(await list()).toBe("No Local loops found\n");
+});
+
+it("create --template falls back where the Local loop runs, once, and only for the template's own model (#3907)", async () => {
+  const room = createAutomationServiceRoom();
+  const reads: unknown[] = [];
+  const listed = (model: string) => ({
+    model,
+    isDefault: model === "gpt-6.2-sol",
+    supportedReasoningEfforts: [{ reasoningEffort: "high" }],
+    defaultReasoningEffort: "high",
+  });
+  const sdk = {
+    ...room.sdk,
+    projects: {
+      ...room.sdk.projects,
+      defaultExecutionOptions: async () => null,
+    },
+    providers: {
+      list: async () => [
+        {
+          id: "codex",
+          available: true,
+          capabilities: { permissionModes: ["full"] },
+        },
+      ],
+    },
+    // A second machine's environment (env_2) still offers gpt-6.1-sol; the primary one doesn't.
+    system: {
+      config: async () => ({ generalSettings: { streamerMode: false } }),
+      executionOptions: async (input: { environmentId?: string }) => {
+        reads.push(input);
+        const models = input.environmentId ? ["gpt-6.1-sol"] : [];
+        return {
+          models: [...models, "gpt-6.2-sol"].map(listed),
+          selectedOnlyModels: [],
+          modelLoadError: null,
+        };
+      },
+    },
+  } as never;
+  let cli: PluginCliRegistration | undefined;
+  const service = createAutomationService({
+    bb: { ...room, sdk },
+    db: createTestDb(),
+    pluginDataDir: "/tmp",
+    serverUrl: "",
+  });
+  registerAutomationCli({
+    bb: { sdk, cli: { register: (r) => void (cli = r) } },
+    service,
+  });
+  const create = async (...flags: string[]) => {
+    const base = [
+      "--template",
+      "side-effects-review",
+      "--project",
+      "proj_test",
+    ];
+    const created = await cli!.run(
+      ["create", ...base, "--local", "--json", ...flags],
+      {},
+    );
+    expect(created.stderr ?? "").toBe("");
+    return JSON.parse(created.stdout!).execution;
+  };
+  const execution = (model: string, reasoningLevel: string) =>
+    expect.objectContaining({ providerId: "codex", model, reasoningLevel });
+  expect(await create()).toEqual(execution("gpt-6.2-sol", "high"));
+  expect(await create("--environment", "env_2")).toEqual(
+    execution("gpt-6.1-sol", "max"),
+  );
+  // A caller's model never falls back, and keeps the template's effort.
+  expect(await create("--model", "gpt-6.2-sol")).toEqual(
+    execution("gpt-6.2-sol", "max"),
+  );
+  // One read per loop: the fallback's, which the model check reuses.
+  const read = { projectId: "proj_test", providerId: "codex" };
+  expect(reads).toEqual([read, { ...read, environmentId: "env_2" }, read]);
 });
 
 it("loop list shows the Local loops when the Cloud lookup stalls, before Connect's 30 s 504 (#3506)", async () => {
@@ -3848,6 +4236,47 @@ describe("loop review", () => {
   });
 });
 
+it("scans_start leads with Codex's default model when the account doesn't list gpt-6.1-sol (#3907)", async () => {
+  const spawned: unknown[] = [];
+  const models = [
+    {
+      model: "gpt-6.2-sol",
+      isDefault: true,
+      supportedReasoningEfforts: [{ reasoningEffort: "xhigh" }],
+      defaultReasoningEffort: "high",
+    },
+  ];
+  const sdk = {
+    cloudroom: {
+      status: async () => ({ plan: "pro" }),
+      claudeAuth: async () => null,
+      codexAuth: async () => ({ state: "connected" }),
+    },
+    system: {
+      executionOptions: async () => ({
+        models,
+        selectedOnlyModels: [],
+        modelLoadError: null,
+      }),
+    },
+    threads: {
+      spawn: async (input: unknown) => {
+        spawned.push(input);
+        return { id: "thr_scan" };
+      },
+      pin: async () => null,
+    },
+  };
+  await createRpcHandlers({} as never, sdk as never).scans_start({
+    kind: "workflow",
+  });
+  expect(spawned[0]).toMatchObject({
+    providerId: "codex",
+    model: "gpt-6.2-sol",
+    reasoningLevel: "xhigh",
+  });
+});
+
 describe("scans_start on the Free plan (#2645)", () => {
   async function start(planUsage: Record<string, unknown>, kind: "workflow" | "cyber" = "workflow", blockedAgo: number | false = false, ...vps: Record<string, unknown>[]) {
     const spawned: { prompt: string; pluginMetadata: unknown }[] = [];
@@ -3963,6 +4392,8 @@ describe("scan readers on Windows (#2810)", () => {
     onTestFinished(() => rm(dir, { recursive: true, force: true }));
     const login = "Connect your Claude subscription to use Claude Code in Cloud. Your prompt is saved.";
     const quota = "You started 10 new cloud threads this month, the Free plan's limit. It resets on Dec 9, or upgrade.";
+    const hourly =
+      "You started 5 new Cloud threads in the last hour, the Free plan's limit. The next one can start at Dec 7, 14:32 UTC."; // #3827
     const run = (status: string, cloud: object) =>
       spawnSync("python3", ["-B", "-c", `
 import json, subprocess, sys, time; sys.path.insert(0, sys.argv[1]); import readers
@@ -3971,7 +4402,11 @@ json.dump({"provider": "p", "model": "m", "all": [], "readers": {"01": {"id": "t
 answers = {"thread list": [{"id": "t1", "status": status}], "thread show": {"thread": {"status": status}, "cloud": cloud}}
 readers.cli = lambda *a, **k: subprocess.CompletedProcess(a, 0, json.dumps(answers.get(" ".join(a[:2]), {})), "")
 readers.wait(d)`, join(import.meta.dirname, "../skills/workflow-scan"), status, JSON.stringify(cloud), dir], { encoding: "utf8" });
-    for (const [status, cloud, why] of [["error", { error: login }, login], ["pending", { waiting: quota }, quota]] as const) {
+    for (const [status, cloud, why] of [
+      ["error", { error: login }, login],
+      ["pending", { waiting: quota }, quota],
+      ["pending", { waiting: hourly }, hourly],
+    ] as const) {
       expect(run(status, cloud).stdout).toContain(`Readers 01 could not run: ${why}`);
     }
   });
@@ -4477,5 +4912,45 @@ describe("cyber scan headline (#3144)", () => {
       "No serious problems found",
       "No serious problems found", // no findings.json: as before
     ]);
+  });
+});
+
+describe("room-cli for Windows loop scripts (#3846)", () => {
+  it("adds ROOM_CLI_CMD, the room-cli.cmd beside ROOM_CLI, only on Windows", async () => {
+    const root = await mkdtemp(join(tmpdir(), "bb-auto-cli-cmd-"));
+    const platform = Object.getOwnPropertyDescriptor(process, "platform")!;
+    onTestFinished(async () => {
+      Object.defineProperty(process, "platform", platform);
+      vi.unstubAllEnvs();
+      await rm(root, { recursive: true, force: true });
+    });
+    const roomCli = join(root, "room-cli");
+    await writeFile(roomCli, "console.log('0.0.0');\n", { mode: 0o755 });
+    await writeFile(`${roomCli}.cmd`, "");
+    vi.stubEnv("ROOM_CLI", roomCli);
+    vi.stubEnv("ROOM_CLI_CMD", undefined);
+    // script-runner keeps the first room-cli it finds for the whole process: a fresh copy finds this one.
+    vi.resetModules();
+    const { executeStoredScript: execute } = await import("./script-runner.js");
+    const run = async (value: NodeJS.Platform) => {
+      Object.defineProperty(process, "platform", { value });
+      return (
+        await execute({
+          pluginDataDir: root,
+          automationId: "auto_cli_cmd",
+          runId: "run_cli_cmd",
+          projectId: "proj_test",
+          scriptSource:
+            "console.log(`${process.env.ROOM_CLI}|${process.env.ROOM_CLI_CMD}`);\n",
+          interpreter: "node",
+          timeoutMs: 5_000,
+          serverUrl: "http://127.0.0.1:38886",
+        })
+      ).output;
+    };
+    expect(await run("win32")).toContain(`${roomCli}|${roomCli}.cmd\n`);
+    expect(await run("linux")).toContain(`${roomCli}|undefined\n`);
+    await rm(`${roomCli}.cmd`);
+    expect(await run("win32")).toContain(`${roomCli}|undefined\n`);
   });
 });

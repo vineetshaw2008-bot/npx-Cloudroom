@@ -1,14 +1,9 @@
-import { useCallback, useEffect, useRef, useState, type CSSProperties, type PointerEvent as ReactPointerEvent, type ReactNode } from "react";
+import { useCallback, useEffect, useRef, useState, type CSSProperties, type PointerEvent as ReactPointerEvent } from "react";
 import { createPortal } from "react-dom";
-import { definePluginApp, experimental_ProviderModelPicker as AgentPicker, useRoomContext, useRoomNavigate, useSidebarSplitLayout } from "@cloudroom/plugin-sdk/app";
-import { Button } from "@cloudroom/shared-ui/button";
-import { Checkbox } from "@cloudroom/shared-ui/checkbox";
+import { definePluginApp, useRoomContext, useRoomNavigate, useSidebarSplitLayout } from "@cloudroom/plugin-sdk/app";
 import { Icon } from "@cloudroom/shared-ui/icon";
-import { Input } from "@cloudroom/shared-ui/input";
-import { Switch } from "@cloudroom/shared-ui/switch";
-import { COLORS, COMPACT_MAX, COMPACT_MIN, COMPACT_PRESETS, CompactPercent, Glyph, ICONS, INTERVALS, Meter, Minutes, Prompt, SLOT, Tile, USAGE_GUARDS, WeakModel, message, taught, timeLeft, usageGuardHint, useDirector, useSettings } from "./src/parts.js";
+import { Glyph, SLOT, message, observeSlots, taught, useDirector, useTrack } from "./src/parts.js";
 import { Discovery } from "./src/discovery.js";
-import { LearningsDialog, lessonsCount } from "./src/learnings-view.js";
 import { DirectorLogsHost, type DirectorMode } from "./src/logs-view.js";
 import { DirectorModal } from "./src/modal.js";
 import { DirectorModeCard } from "./src/mode-card.js";
@@ -93,6 +88,7 @@ function digestHeader(acted: number, needsYou: number): string {
 /** The sidebar row above Pinned. It opens the Director's thread. */
 function Row() {
   const { rpc, view, setView, refresh } = useDirector();
+  const track = useTrack();
   const navigate = useRoomNavigate();
   const { threadId: activeThreadId } = useRoomContext();
   const splitLayout = useSidebarSplitLayout();
@@ -130,21 +126,18 @@ function Row() {
     if (hoverTimerRef.current !== null) window.clearTimeout(hoverTimerRef.current);
   }, []);
 
-  // The sidebar remounts its slot on its own (Settings swaps it out), so follow it the moment it changes,
-  // not on a timer, or the row vanishes briefly.
+  // The sidebar remounts its slot on its own (Settings swaps it out), so follow it across remounts.
   useEffect(() => {
     let current: Element | null = null;
-    const find = () => {
-      if (current?.isConnected) return;
+    return observeSlots(() => {
+      if (current?.isConnected) return true;
       const next = document.querySelector(SLOT);
-      if (next === current) return;
-      current = next;
-      setSlot(next);
-    };
-    find();
-    const observer = new MutationObserver(find);
-    observer.observe(document.body, { childList: true, subtree: true });
-    return () => observer.disconnect();
+      if (next !== current) {
+        current = next;
+        setSlot(next);
+      }
+      return current !== null;
+    });
   }, []);
 
   const threadId = view?.threadId ?? null;
@@ -183,8 +176,12 @@ function Row() {
     };
   }, [digestRect]);
 
+  const changeMode = (next: DirectorMode) => {
+    if (next === "logs") track("logs");
+    setMode(next);
+  };
   const byline = view ? <Byline threadId={view.threadId} icon={view.config.icon} color={view.config.color} /> : null;
-  const logsHost = view?.threadId ? <DirectorLogsHost threadId={view.threadId} active={visible} color={view.config.color} mode={mode} onModeChange={setMode} /> : null;
+  const logsHost = view?.threadId ? <DirectorLogsHost threadId={view.threadId} active={visible} color={view.config.color} mode={mode} onModeChange={changeMode} /> : null;
   if (slot === null || view === null || learning === null) return <>{byline}{logsHost}</>;
   const { config } = view;
   const open = () => {
@@ -231,7 +228,12 @@ function Row() {
     setView((prev) => prev && { ...prev, tour: false });
     void rpc.call("endTour", null).then(setView, () => {});
   };
+  const skipTour = () => {
+    track("tour_skip");
+    endTour();
+  };
   const turnOn = async () => {
+    track("tour_on");
     setTurningOn(true);
     const was = view?.config.ping ?? false;
     await rpc.call("save", { ping: true });
@@ -278,7 +280,9 @@ function Row() {
     if (hoverTimerRef.current !== null) window.clearTimeout(hoverTimerRef.current);
     hoverTimerRef.current = window.setTimeout(() => {
       hoverTimerRef.current = null;
-      if (rowRef.current) setDigestRect(rowRef.current.getBoundingClientRect());
+      if (!rowRef.current) return;
+      setDigestRect(rowRef.current.getBoundingClientRect());
+      track("digest");
     }, HOVER_OPEN_MS);
   };
 
@@ -360,6 +364,7 @@ function Row() {
                 onClick={() => {
                   closeDigest();
                   setSettings(true);
+                  track("modal");
                 }}
                 className="flex h-7 w-7 cursor-pointer items-center justify-center rounded-md text-subtle-foreground outline-none hover:bg-state-hover hover:text-muted-foreground active:bg-state-active max-md:pointer-coarse:h-9 max-md:pointer-coarse:w-9"
               >
@@ -418,7 +423,7 @@ function Row() {
           )
         : null}
       {settings ? <DirectorModal onClose={() => setSettings(false)} /> : null}
-      {(view.tour || turningOn) && rowEl && !settings ? <DirectorTour view={view} row={rowEl} onTurnOn={turnOn} onEnd={endTour} /> : null}
+      {(view.tour || turningOn) && rowEl && !settings ? <DirectorTour view={view} row={rowEl} onTurnOn={turnOn} onEnd={skipTour} /> : null}
       {byline}
       {logsHost}
       <style>{NUDGE_CSS}</style>
@@ -427,7 +432,7 @@ function Row() {
 }
 
 /**
- * Puts the Director's icon and name above each of its messages, in its color (David, 2026-11-28, option 2 of 8).
+ * Puts the Director's icon and name above each final reply, in its color (David, 2026-11-28, option 2 of 8).
  * A message it sent to another thread is one row there, lit from the left like its sidebar row (David, 2026-12-03, design D of 4).
  */
 function Byline({ threadId, icon, color }: { threadId: string | null; icon: string; color: string }) {
@@ -464,7 +469,7 @@ function Byline({ threadId, icon, color }: { threadId: string | null; icon: stri
         `[data-thread-mention-label="${threadId}"]{color:${name};font-weight:500}`
       : "";
     setCss(
-      `${threadView} [data-message-column]:not(:has([data-user-message-bubble]))::before{content:${JSON.stringify(label)};display:flex;align-items:center;height:18px;margin-bottom:6px;padding-left:${svg ? 21 : 0}px;font-size:12.5px;font-weight:600;color:${name};background:${image}}` +
+      `${threadView} [data-assistant-final-message]::before{content:${JSON.stringify(label)};display:flex;align-items:center;height:18px;margin-bottom:6px;padding-left:${svg ? 21 : 0}px;font-size:12.5px;font-weight:600;color:${name};background:${image}}` +
         `${sent}{background-image:linear-gradient(90deg,${glow(30)} 0%,${glow(10)} 55%,transparent 100%)}` +
         `${sent} [data-plugin-sender-name]{color:${name};padding-left:${svg ? 21 : 0}px;background:${image}}` +
         (svg ? "" : `${sent} [data-plugin-sender-name]::before{content:${JSON.stringify(`${glyph.current?.textContent ?? ""}  `)}}`) +
@@ -483,225 +488,9 @@ function Byline({ threadId, icon, color }: { threadId: string | null; icon: stri
   );
 }
 
-function Field({ title, hint, children }: { title: string; hint?: string; children: ReactNode }) {
-  return (
-    <div>
-      <h3 className="text-sm font-medium text-foreground">{title}</h3>
-      {hint ? <p className="mt-1 text-xs leading-relaxed text-muted-foreground">{hint}</p> : null}
-      <div className="mt-2">{children}</div>
-    </div>
-  );
-}
-
-function Settings() {
-  const { view, save, run, scan, forget, updateLesson, addLesson, busy, switching, error } = useSettings();
-  const navigate = useRoomNavigate();
-  const [learningsOpen, setLearningsOpen] = useState(false);
-  if (view === null) return <p className="text-sm text-muted-foreground">Loading…</p>;
-  const { config } = view;
-  const watched = config.projectIds;
-  const toggleProject = (id: string, on: boolean) => {
-    const ids = watched ?? view.projects.map((project) => project.id);
-    save({ projectIds: on ? [...new Set([...ids, id])] : ids.filter((each) => each !== id) });
-  };
-
-  return (
-    <div className="w-full space-y-6">
-      <Field title="Ping" hint="Each ping wakes the Director with stopped threads in your focus so it chooses what to unblock. When nothing changed, no model runs.">
-        <label className="flex items-center gap-3 text-sm">
-          <Switch checked={config.ping} onCheckedChange={(ping) => save({ ping })} aria-label="Wake the Director on a timer" />
-          Wake the Director on a timer
-        </label>
-        <div className="mt-3 flex flex-wrap items-center gap-1.5">
-          {INTERVALS.map(([label, minutes]) => (
-            <Button key={minutes} size="sm" variant={config.minutes === minutes ? "secondary" : "outline"} onClick={() => save({ minutes })}>
-              {label}
-            </Button>
-          ))}
-          <Minutes key={config.minutes} value={config.minutes} onSave={(minutes) => save({ minutes })} />
-          <span className="text-xs text-muted-foreground">minutes</span>
-          <Button size="sm" variant="outline" className="ml-auto" disabled={busy} onClick={() => run("pingNow")}>
-            Ping now
-          </Button>
-        </div>
-        <p className="mt-2 text-xs text-muted-foreground" role="status">
-          {view.last ? `Last ping ${new Date(view.last.at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}: ${view.last.text}. ` : "No ping yet. "}
-          {config.ping ? `Next in ${timeLeft(view.nextAt)}.` : "The timer is off."}
-        </p>
-      </Field>
-
-      <Field title="Agent" hint="The harness, model and effort the Director runs on. Changes apply to the Director's thread right away.">
-        {view.resolvingAgent ? (
-          <p className="text-xs text-muted-foreground">Finding an authenticated agent…</p>
-        ) : (
-          <>
-            <AgentPicker value={config.agent} onChange={(agent) => save({ agent })} allowProviderChange align="start" />
-            {switching ? (
-              <p className="mt-1.5 text-xs text-muted-foreground">Switching agent…</p>
-            ) : view.switchingAgent ? (
-              <p className="mt-1.5 text-xs text-muted-foreground">Will switch once the Director finishes its current turn.</p>
-            ) : null}
-            <WeakModel check={view.modelCheck} onPick={(agent) => save({ agent })} />
-          </>
-        )}
-      </Field>
-
-      <Field
-        title="Auto-compact"
-        hint={
-          view.supportsAutoCompact
-            ? `Automatically compacts the Director's thread once context usage hits this threshold (${COMPACT_MIN}%–${COMPACT_MAX}%).`
-            : "Not supported by this harness."
-        }
-      >
-        <label className={`flex items-center gap-3 text-sm ${view.supportsAutoCompact ? "" : "opacity-40"}`}>
-          <Switch checked={config.autoCompact} disabled={!view.supportsAutoCompact} onCheckedChange={(autoCompact) => save({ autoCompact })} aria-label="Auto-compact Director context" />
-          Auto-compact Director context
-        </label>
-        <div className={`mt-3 flex flex-wrap items-center gap-1.5 transition-opacity ${view.supportsAutoCompact && config.autoCompact ? "" : "opacity-40"}`}>
-          {COMPACT_PRESETS.map((percent) => (
-            <Button key={percent} size="sm" disabled={!view.supportsAutoCompact} variant={view.supportsAutoCompact && config.autoCompact && config.autoCompactPercent === percent ? "secondary" : "outline"} onClick={() => save({ autoCompact: true, autoCompactPercent: percent })}>
-              {percent}%
-            </Button>
-          ))}
-          <CompactPercent key={config.autoCompactPercent} value={config.autoCompactPercent} disabled={!view.supportsAutoCompact} onSave={(autoCompactPercent) => view.supportsAutoCompact && save({ autoCompact: true, autoCompactPercent })} />
-          <span className="text-xs text-muted-foreground">%</span>
-        </div>
-      </Field>
-
-      <Field title="Limit guard" hint={usageGuardHint(config.usageGuard)}>
-        <div className="flex flex-wrap items-center gap-1.5">
-          {USAGE_GUARDS.map(([label, value]) => (
-            <Button key={value} size="sm" variant={config.usageGuard === value ? "secondary" : "outline"} onClick={() => save({ usageGuard: value })}>
-              {label}
-            </Button>
-          ))}
-        </div>
-      </Field>
-
-      <Field title="Where the Director can work" hint="Choose which threads the Director can work on. Sub-agents and threads waiting on a prompt or a form are always skipped.">
-        <label className="flex items-center gap-3 py-1 text-sm">
-          <Checkbox checked={config.pinnedOnly} onCheckedChange={(on) => save({ pinnedOnly: on === true })} />
-          Pinned threads only
-        </label>
-        <label className="flex items-center gap-3 py-1 text-sm">
-          <Checkbox checked={watched === null} onCheckedChange={(all) => save({ projectIds: all === true ? null : view.projects.map((project) => project.id) })} />
-          All projects
-        </label>
-        {watched !== null
-          ? view.projects.map((project) => (
-              <label key={project.id} className="flex items-center gap-3 py-1 pl-6 text-sm">
-                <Checkbox checked={watched.includes(project.id)} onCheckedChange={(on) => toggleProject(project.id, on === true)} />
-                <span className="truncate">{project.name}</span>
-              </label>
-            ))
-          : null}
-        <label className="flex items-center gap-3 py-1 text-sm">
-          <Checkbox checked={config.watchLoops} onCheckedChange={(on) => save({ watchLoops: on === true })} />
-          Also threads that loops started
-        </label>
-      </Field>
-
-      <Field title="Learning" hint="Until it is taught, the Director asks before it acts. It remembers each correction with the place it applies to. Lessons are saved with your Cloudroom account, so they work on every computer and from your phone.">
-        <div className="mb-3 flex flex-wrap items-center gap-3">
-          <label className="flex items-center gap-3 text-sm">
-            <Switch checked={config.learning} onCheckedChange={(learning) => save({ learning })} aria-label="Learn from my corrections" />
-            Learn from my corrections
-          </label>
-          <Button size="sm" variant="outline" className="ml-auto" disabled={busy || !config.learning} onClick={() => scan((id) => navigate.toThread(id))}>
-            Scan threads
-          </Button>
-        </div>
-        <Meter view={view} onSkip={() => run("skip")} onAskFirst={() => save({ mode: "learning", autonomous: false })} />
-        <label className="mt-3 flex items-start gap-3 text-sm">
-          <Switch className="mt-0.5" checked={config.discovery} disabled={!config.learning} onCheckedChange={(discovery) => save({ discovery })} aria-label="Offer to handle the thread I have open" />
-          <span>
-            Offer to handle the thread I have open
-            <span className="block text-xs text-muted-foreground">When a lesson clearly covers what an agent asks, a quiet “Director can handle this” line shows under its message. Paid plans only. Each check uses about one Cloud Credit or less.</span>
-          </span>
-        </label>
-        {config.learning && view.learned !== null ? (
-          <div className="mt-3">
-            <Button size="sm" variant="outline" onClick={() => setLearningsOpen(true)}>
-              Manage learnings ({lessonsCount(view.learned.lessons)})
-              <Icon name="Maximize2" className="ml-1.5 size-3.5 text-muted-foreground" />
-            </Button>
-          </div>
-        ) : null}
-      </Field>
-      {learningsOpen ? (
-        <LearningsDialog
-          view={view}
-          onClose={() => setLearningsOpen(false)}
-          onUpdate={updateLesson}
-          onAdd={addLesson}
-          onForget={forget}
-          onScan={() => { setLearningsOpen(false); scan((id) => navigate.toThread(id)); }}
-          busy={busy}
-          error={error}
-        />
-      ) : null}
-
-      <Field title="Role" hint="The Director's standing instructions. An edit reaches it with its next ping.">
-        <Prompt key={config.role} value={config.role} fallback={view.defaults.role} rows={12} max={4096} onSave={(role) => save({ role })} />
-      </Field>
-
-      <Field title="Ping message" hint="What each ping asks. The stopped threads in your focus are added below it.">
-        <Prompt key={config.prompt} value={config.prompt} fallback={view.defaults.prompt} rows={2} max={2000} onSave={(prompt) => save({ prompt })} />
-      </Field>
-
-      <Field title="Look" hint="The icon and color of the Director's row in the sidebar. Type an emoji to use your own icon.">
-        <div className="flex flex-wrap items-center gap-1.5">
-          {ICONS.map((icon) => (
-            <button key={icon} type="button" aria-label={icon} aria-pressed={config.icon === icon} onClick={() => save({ icon })} className="cursor-pointer rounded-md p-1 hover:bg-state-hover aria-pressed:bg-state-active">
-              <Tile icon={icon} color={config.color} size={22} />
-            </button>
-          ))}
-          <Input
-            key={config.icon}
-            aria-label="Emoji icon"
-            placeholder="Emoji"
-            className="h-8 w-20"
-            defaultValue={ICONS.includes(config.icon) ? "" : config.icon}
-            onBlur={(event) => {
-              const icon = event.target.value.trim();
-              if (icon && icon !== config.icon) save({ icon: [...icon].slice(0, 4).join("") });
-            }}
-          />
-        </div>
-        <div className="mt-2 flex flex-wrap items-center gap-1.5">
-          {COLORS.map((color) => (
-            <button key={color || "accent"} type="button" aria-label={color || "App color"} aria-pressed={config.color === color} onClick={() => save({ color })} className="cursor-pointer rounded-md p-1 hover:bg-state-hover aria-pressed:bg-state-active">
-              <span className="block size-5 rounded-full" style={{ background: color || "var(--primary)" }} />
-            </button>
-          ))}
-          <Input
-            key={config.color}
-            aria-label="Custom color"
-            placeholder="#bfff00"
-            className="h-8 w-28"
-            defaultValue={COLORS.includes(config.color) ? "" : config.color}
-            onBlur={(event) => {
-              const color = event.target.value.trim();
-              if (color && color !== config.color && CSS.supports("color", color)) save({ color });
-            }}
-          />
-        </div>
-      </Field>
-
-      {error ? (
-        <p className="text-xs text-destructive" role="alert">
-          {error}
-        </p>
-      ) : null}
-    </div>
-  );
-}
-
 export default definePluginApp((app) => {
   app.slots.experimental_appOverlay({ id: "sidebar-row", component: Row });
   app.slots.experimental_appOverlay({ id: "discovery", component: Discovery });
-  app.slots.settingsSection({ id: "director", component: Settings });
   app.slots.messageDirective({ id: "director-scan", component: DirectorScanCard });
   app.slots.messageDirective({ id: "director-mode", component: DirectorModeCard });
 });

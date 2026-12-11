@@ -36,6 +36,8 @@ import {
 import { createAutomationId } from "./ids.js";
 import {
   providerRoutingForEnvironment,
+  requireOfferedModel,
+  type OfferedModelsRead,
   requireReasoningLevel,
   requireServiceTier,
   resolvePermissionMode,
@@ -84,6 +86,10 @@ type ServiceApi = Pick<RoomPluginApi, "realtime" | "log"> & {
     projects: Pick<RoomPluginApi["sdk"]["projects"], "get" | "list"> &
       Partial<Pick<RoomPluginApi["sdk"]["projects"], "defaultExecutionOptions">>;
     providers: Pick<RoomPluginApi["sdk"]["providers"], "list">;
+    system?: Pick<
+      RoomPluginApi["sdk"]["system"],
+      "config" | "executionOptions" | "providerStates" | "usageLimits"
+    >;
     threads: Pick<RoomPluginApi["sdk"]["threads"], "get" | "send" | "spawn"> &
       Partial<Pick<RoomPluginApi["sdk"]["threads"], "output">>;
     // Webhook loops' URLs live on the website (ADR 0262).
@@ -99,7 +105,11 @@ export interface AutomationService {
     projectId: string;
     automationId: string;
   }): Promise<AutomationReadResult>;
-  create(input: ResolvedCreateAutomationInput): Promise<AutomationResponse>;
+  /** `models`: the read a template's model fallback already made where the loop runs, so the check reuses it (#3907). */
+  create(
+    input: ResolvedCreateAutomationInput,
+    models?: OfferedModelsRead | null,
+  ): Promise<AutomationResponse>;
   update(input: UpdateAutomationInput): Promise<AutomationResponse>;
   delete(input: {
     projectId: string;
@@ -390,6 +400,40 @@ async function checkLoopAgents(
   }
 }
 
+/** A loop's new models must be offered where it runs (#3815). One it already stores there is kept, so a loop whose
+ *  provider has since dropped its model still loads, lists, and takes other changes. A same-thread loop or wake sends
+ *  to its thread without a model, so its model is never run and never checked. */
+async function checkLoopModels(
+  bb: Parameters<typeof requireOfferedModel>[0],
+  projectId: string,
+  execution: AutomationExecution,
+  stored?: AutomationExecution,
+  models?: OfferedModelsRead | null,
+): Promise<void> {
+  if (execution.mode !== "agent" || execution.targetThreadId !== undefined)
+    return;
+  const key = (agent: { providerId: string; model: string }) =>
+    `${agent.providerId}\0${agent.model}`;
+  const checked = new Set(
+    stored?.mode === "agent" &&
+      JSON.stringify(stored.environment) ===
+        JSON.stringify(execution.environment)
+      ? [stored, ...(stored.agents ?? [])].map(key)
+      : [],
+  );
+  for (const agent of [execution, ...(execution.agents ?? [])]) {
+    if (checked.has(key(agent))) continue;
+    checked.add(key(agent));
+    await requireOfferedModel(
+      bb,
+      agent,
+      execution.environment,
+      projectId,
+      models,
+    );
+  }
+}
+
 function applyAgentExecutionUpdate(
   execution: AutomationExecution,
   update: AgentExecutionUpdate,
@@ -557,6 +601,8 @@ export function createAutomationService(args: {
 }): AutomationService {
   const { bb, db, pluginDataDir, serverUrl, scriptRuns, onScheduleChange } =
     args;
+  /** Loop reports uploading now, by run ID. */
+  const uploads = new Map<string, Set<{ overlapped: boolean }>>();
 
   async function dispatchRun(
     automation: AutomationRow,
@@ -669,7 +715,7 @@ export function createAutomationService(args: {
       );
     },
 
-    async create(payload) {
+    async create(payload, models) {
       const project = await requireProjectAvailable(bb, payload.projectId);
       assertLoopWorkspace(project, payload.execution);
       const now = Date.now();
@@ -686,6 +732,13 @@ export function createAutomationService(args: {
           providerRoutingForEnvironment(payload.execution.environment),
         );
       }
+      await checkLoopModels(
+        bb,
+        payload.projectId,
+        payload.execution,
+        undefined,
+        models,
+      );
       if (
         payload.execution.mode === "script" &&
         payload.execution.script === undefined
@@ -795,6 +848,12 @@ export function createAutomationService(args: {
         ) {
           throw new Error("Missing script content.");
         }
+        await checkLoopModels(
+          bb,
+          input.projectId,
+          input.execution,
+          currentExecution,
+        );
         patch.execution = input.execution;
       }
       if (input.agent !== undefined) {
@@ -841,7 +900,20 @@ export function createAutomationService(args: {
             ...updatedExecution,
             agents: input.agent.agents,
           });
-        patch.execution = updatedExecution;
+        await checkLoopModels(
+          bb,
+          input.projectId,
+          updatedExecution,
+          currentExecution,
+        );
+        // A run may have saved a newer commit or streak during the checks, so the edit goes onto the row as it is now.
+        const latest = decodeAutomationRow(
+          requireProjectAutomation(db, input),
+        ).automation;
+        patch.execution =
+          "execution" in latest
+            ? applyAgentExecutionUpdate(latest.execution, input.agent)
+            : updatedExecution;
       }
       if (patch.execution !== undefined)
         assertLoopWorkspace(project, patch.execution);
@@ -1171,6 +1243,11 @@ export function createAutomationService(args: {
           throw new Error("Use --next between 1m and 30d (for example 15m or 24h).");
         }
       }
+      // Reports for one run that overlap can save in either order, so neither recovers its run (#4020).
+      const upload = { overlapped: false };
+      const flying = uploads.get(run.id) ?? new Set<{ overlapped: boolean }>();
+      for (const other of flying) other.overlapped = upload.overlapped = true;
+      uploads.set(run.id, flying.add(upload));
       await bb.sdk.cloudroom.automations({
         action: "report",
         local: automation.id,
@@ -1182,6 +1259,9 @@ export function createAutomationService(args: {
         confidence: input.confidence,
         reason: input.reason,
         actions: input.actions,
+      }).finally(() => {
+        flying.delete(upload);
+        if (!flying.size) uploads.delete(run.id);
       });
       // Self-pacing (ADR 20261203-111112): one-shot --next override and/or opt-in --backoff streak update.
       // Ignore stale reports from older runs so they never move the current schedule or streak.
@@ -1246,9 +1326,12 @@ export function createAutomationService(args: {
       // reports that it failed (#1443). A skipped agent run, such as a plan limit's that a retry resumed, takes its
       // report's outcome, so Review shows it (#2763).
       if (
-        (run.status === "failed" &&
-          input.outcome !== "failed" &&
-          recoverFailedRun(db, run.id, Date.now())) ||
+        // Its current status: the run can fail, as on thread.start, while the report uploads.
+        (input.outcome !== "failed" &&
+          !upload.overlapped &&
+          recoverFailedRun(db, run.id, Date.now(), {
+            keepNext: pacedNextRunAt !== undefined,
+          })) ||
         (run.status === "skipped" &&
           settleSkippedRun(
             db,
