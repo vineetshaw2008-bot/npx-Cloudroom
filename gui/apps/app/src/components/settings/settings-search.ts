@@ -155,6 +155,7 @@ const SETTINGS_SEARCH_ENTRIES: readonly SettingsSearchEntry[] = [
     ["Theme", "dark mode light mode system color scheme"],
     ["Corners", "rounded sharp radius"],
     ["Show Cloudroom name", "logo brand wordmark title top bar video"],
+    ["Project logos", "project icon favicon logo picker menu image"],
     ["Palette", "colors custom theme"],
     ["Favicon color", "icon dock tab"],
     ["Cloud icon", "electric lime crisp white monochrome color sidebar composer"],
@@ -261,7 +262,8 @@ const SETTINGS_SEARCH_ENTRIES: readonly SettingsSearchEntry[] = [
   ]),
   ...entries("limits", "Auto-compact", [
     ["Auto-compact", "compact context window tokens threshold limit percentage"],
-    ["Auto-compact between turns", "compact context window tokens threshold limit percentage"],
+    ["Harness default", "compact claude code own default off"],
+    ["My own limit", "compact context window tokens threshold limit percentage on"],
   ]),
   ...entries("system-prompt", undefined, [
     ["Cloudroom system prompt", "instructions agents"],

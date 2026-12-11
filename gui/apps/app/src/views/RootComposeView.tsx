@@ -99,6 +99,7 @@ import {
   FORK_THREAD_CREATE_SEED_LOCATION_STATE_KEY,
   type ForkThreadCreateSeed,
 } from "@cloudroom/client-core";
+import { recordModelPickAtom } from "@/lib/model-usage";
 import { useNavigateToThreadAfterCreatePreference } from "@/lib/root-compose-create-preference";
 import {
   readInitialPromptFromSearch,
@@ -666,6 +667,9 @@ export function RootComposeView() {
         );
         if (firstAgent) {
           reportFirstAgentStep("done", firstAgent.inCloud ? "cloud" : "local");
+        } else if (forkSeed === null && request.model) {
+          // Only threads started by hand count toward the model picker's order.
+          jotaiStore.set(recordModelPickAtom, request.providerId, request.model);
         }
         await pinIfRequested(thread.id, pinNewThread, thread.pinnedAt !== null);
         setLastCreatedThreadId(thread.id);
@@ -812,7 +816,9 @@ function RootComposeSurface({
     () => setProjectPickerOpened(true),
     [],
   );
-  const projectSuggestions = useProjectSuggestions(projectPickerOpened);
+  const projectSuggestions = useProjectSuggestions(
+    !isHidden && projectPickerOpened,
+  );
   const [rootComposeIntent, setRootComposeIntent] = useAtom(
     rootComposeIntentAtom,
   );
@@ -1048,10 +1054,9 @@ function RootComposeSurface({
 
   const providerCliStatus = useHostProviderCliStatus({
     hostId: rootProjectHostId,
-    enabled: rootProjectHostId !== null,
+    enabled: !isHidden && rootProjectHostId !== null,
   });
-  const { queuedJobKeys, runningJobKey, startInstall } =
-    useProviderCliInstallRunner();
+  const { busyJobKeys, startInstall } = useProviderCliInstallRunner();
   const selectedProviderCliStatus =
     providerCliStatus.data?.[selectedProviderId] ?? null;
   const isProviderCliVersionBlocked =
@@ -1157,7 +1162,7 @@ function RootComposeSurface({
     null,
   );
   const rootPanelEnvironmentQuery = useEnvironment(rootPanelEnvironmentId, {
-    enabled: rootPanelEnvironmentId !== null,
+    enabled: !isHidden && rootPanelEnvironmentId !== null,
     staleTime: 5_000,
   });
   const rootPanelEnvironment = rootPanelEnvironmentQuery.data;
@@ -1198,18 +1203,22 @@ function RootComposeSurface({
     checkThreadStorageFileExists: checkRootThreadStorageFileExists,
     threadStorageFiles: rootThreadStorageFiles,
   } = useThreadStorageViewer({
-    fileListEnabled: shouldLoadThreadStorageFileList({
-      hasThread: rootPanelThreadId !== null,
-      isSecondaryPanelOpen,
-      secondaryTabs: fixedPanelTabsState.secondary.tabs,
-    }),
+    fileListEnabled:
+      !isHidden &&
+      shouldLoadThreadStorageFileList({
+        hasThread: rootPanelThreadId !== null,
+        isSecondaryPanelOpen,
+        secondaryTabs: fixedPanelTabsState.secondary.tabs,
+      }),
     threadId: rootPanelThreadId ?? undefined,
   });
   const environmentTerminalsListQuery = useEnvironmentTerminals(
     rootPanelEnvironmentId ?? "",
     {
       enabled:
-        isSecondaryPanelOpen && rootPanelTerminalTarget?.kind === "environment",
+        !isHidden &&
+        isSecondaryPanelOpen &&
+        rootPanelTerminalTarget?.kind === "environment",
     },
   );
   const globalTerminalsListQuery = useTerminals(
@@ -1224,7 +1233,9 @@ function RootComposeSurface({
       : null,
     {
       enabled:
-        isSecondaryPanelOpen && rootPanelTerminalTarget?.kind === "host_path",
+        !isHidden &&
+        isSecondaryPanelOpen &&
+        rootPanelTerminalTarget?.kind === "host_path",
     },
   );
   const loadedTerminalSessions = useMemo(
@@ -1986,11 +1997,9 @@ function RootComposeSurface({
         canUpdate={selectedProviderCliIssue !== null}
         updating={
           rootProjectHostId !== null &&
-          (runningJobKey ===
-            providerCliJobKey(rootProjectHostId, selectedProviderId) ||
-            queuedJobKeys.has(
-              providerCliJobKey(rootProjectHostId, selectedProviderId),
-            ))
+          busyJobKeys.has(
+            providerCliJobKey(rootProjectHostId, selectedProviderId),
+          )
         }
         onUpdate={handleUpdateProviderCli}
       />
@@ -1999,8 +2008,7 @@ function RootComposeSurface({
     rootProjectHostId,
     handleUpdateProviderCli,
     isProviderCliVersionBlocked,
-    queuedJobKeys,
-    runningJobKey,
+    busyJobKeys,
     selectedProviderCliIssue,
     selectedProviderCliStatus,
     selectedProviderId,

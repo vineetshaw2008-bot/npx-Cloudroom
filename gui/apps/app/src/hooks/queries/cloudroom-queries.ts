@@ -13,6 +13,7 @@ import { openUrlInExternalBrowser } from "@/lib/url-open-routing";
 import { appToast } from "@/components/ui/app-toast";
 import { getMutationErrorMessage, showMutationErrorToast } from "@/lib/mutation-errors";
 import { reasoningLevelLabel } from "@/lib/reasoning-labels";
+import { checkStrikeSoon } from "@/lib/popups";
 
 export const cloudroomStatusSchema = z.object({
   ready: z.boolean(),
@@ -105,6 +106,15 @@ const CLOUD_PROMPT_REASONING_ACP = new Set(["acp-fx", "acp-antigravity", "acp-he
 
 export function cloudReasoningLevels(status: z.infer<typeof cloudroomStatusSchema> | undefined, harness: string | undefined, model: string | undefined): string[] {
   const profile = cloudHarness(status, harness);
+  if (harness === "uncensored") {
+    const modelId = model?.includes("/") ? model.slice(model.indexOf("/") + 1) : (model ?? "");
+    const allowed = modelId === "glm-5-3-flash-uncensored"
+      ? ["low", "high", "max"]
+      : ["none", "low", "high", "max"];
+    return profile?.reasoning_levels?.length
+      ? allowed.filter((level) => profile.reasoning_levels!.includes(level))
+      : allowed;
+  }
   if (profile?.models === null) return harness === "acp-antigravity" ? (profile.reasoning_levels ?? []) : [];
   const remoteModel = harness === "pi" && model ? model.slice(model.indexOf("/") + 1) : model;
   if (!profile?.models || (harness === "acp-opencode" && remoteModel === "default")) return profile?.reasoning_levels ?? [];
@@ -332,7 +342,10 @@ export function useHostDesktopUpdate(enabled: boolean) {
 
 export type HostDesktopUpdate = NonNullable<ReturnType<typeof useHostDesktopUpdate>>;
 
+const checkedPauseErrors = new Set<string>();
+
 export function useCloudroomThread(threadId: string, enabled: boolean) {
+  const client = useQueryClient();
   return useQuery({ queryKey: ["cloudroom-thread", threadId], enabled, queryFn: async ({ signal }) => {
     const response = await fetchWithAppSurface(`/api/v1/cloudroom/threads/${encodeURIComponent(threadId)}`, { signal });
     if (!response.ok) {
@@ -340,7 +353,16 @@ export function useCloudroomThread(threadId: string, enabled: boolean) {
       const body = await response.json().catch(() => null);
       throw new Error(typeof body?.message === "string" ? body.message : `Could not load the Cloud thread (HTTP ${response.status}).`);
     }
-    return threadStatusSchema.parse(await response.json());
+    const status = threadStatusSchema.parse(await response.json());
+    if (status?.error?.startsWith("Paused")) {
+      const key = `${threadId}:${status.error}`;
+      if (!checkedPauseErrors.has(key)) {
+        if (checkedPauseErrors.size >= 100) checkedPauseErrors.clear();
+        checkedPauseErrors.add(key);
+        checkStrikeSoon(client);
+      }
+    }
+    return status;
   }, refetchInterval: 1500 });
 }
 
@@ -507,7 +529,7 @@ export function useProjectSuggestions(enabled = true): ProjectSelectorSuggestion
     mutationFn: async ({ hostId, repo }: { hostId: string; repo: RepoSuggestion }) => repo.source === "mac"
       ? (await sdk.projects.create({ name: deriveProjectNameFromPath(repo.path), source: { type: "local_path", hostId, path: repo.path } })).id
       : repo.source === "gitlab" ? (await sdk.cloudroom.addGitlabRepo({ repo: repo.repo })).projectId
-      : (await sdk.cloudroom.addGithubRepo({ repo: repo.repo })).projectId,
+      : (await sdk.cloudroom.addGithubRepo({ repo: repo.repo, verify: true })).projectId,
     onSuccess: async (projectId, { repo }) => {
       // The new project replaces its suggestion as soon as the picker lists it, not after every query refreshes (#2126).
       await client.invalidateQueries({ queryKey: sidebarNavigationQueryKey() });

@@ -25,7 +25,8 @@ import { formatUsageReset } from "@cloudroom/shared-ui/lib/usage-format";
 import { useUpdateThread } from "@/hooks/mutations/thread-state-mutations";
 import { callPluginRpc } from "@/lib/plugin-sdk-hooks";
 import { sdk } from "@/lib/sdk";
-import { useSystemProviders } from "@/hooks/queries/system-queries";
+import { useEnvironment } from "@/hooks/queries/environment-queries";
+import { useSystemConfig, useSystemProviders } from "@/hooks/queries/system-queries";
 import { useThread } from "@/hooks/queries/thread-queries";
 import {
   getProviderIconInfo,
@@ -86,6 +87,7 @@ export function PlanLimitRow({
   threadId,
   switched,
   refusal = false,
+  title,
   detail = null,
   className,
 }: {
@@ -98,6 +100,7 @@ export function PlanLimitRow({
   switched?: PlanLimitSwitch | undefined;
   /** The provider refused the work instead of hitting a limit. */
   refusal?: boolean | undefined;
+  title?: string | undefined;
   /** The provider's own words, folded away on a refusal. */
   detail?: string | null;
   className?: string;
@@ -124,10 +127,22 @@ export function PlanLimitRow({
     cloudroomAgentMissing,
   );
   const [setup, setSetup] = useState<"running" | "failed" | null>(null);
-  const accounts = usePlanLimitAccounts(
-    thread?.providerId ?? "",
-    thread?.executionTarget !== "cloud",
-  );
+  const isCloud = thread?.executionTarget === "cloud";
+  const environmentQuery = useEnvironment(isCloud ? null : environmentId);
+  const hostId = environmentQuery.data?.hostId ?? null;
+  const systemConfig = useSystemConfig({
+    enabled: !isCloud && Boolean(hostId),
+  });
+  const hostKnown =
+    isCloud ||
+    ((!environmentId || !environmentQuery.isPending) &&
+      (!hostId || !systemConfig.isPending));
+  const isRemote =
+    !isCloud && Boolean(hostId) && hostId !== systemConfig.data?.primaryHostId;
+  const accounts = usePlanLimitAccounts(thread?.providerId ?? "", !isCloud, {
+    enabled: Boolean(thread) && hostKnown,
+    remote: isRemote,
+  });
   const queryClient = useQueryClient();
   const [busy, setBusy] = useState<string | null>(null);
   const [showDetail, setShowDetail] = useState(false);
@@ -284,12 +299,12 @@ export function PlanLimitRow({
         threadId={threadId}
         rowAt={rowAt}
         refusal={refusal}
+        title={title}
         detail={detail}
         className={className}
       />
     );
   }
-  const isCloud = thread.executionTarget === "cloud";
   const cloudAgy = isCloud && thread.providerId === "acp-antigravity";
   const cloudAgySignIn = cloudAgy && accounts.others.length === 0;
   const pickAccount = (accountId?: string) => {
@@ -401,6 +416,7 @@ export function PlanLimitRow({
               primary={primary}
               agents={agents.filter((agent) => agent.resetsAt === null)}
               environmentId={environmentId}
+              hideLocalOnly={isCloud}
               onPick={switchTo}
             />
           ) : null}
@@ -690,19 +706,21 @@ export function PlanLimitPastRow({
   threadId,
   rowAt,
   refusal = false,
+  title,
   detail = null,
   className,
 }: {
   threadId: string;
   rowAt?: number | undefined;
   refusal?: boolean | undefined;
+  title?: string | undefined;
   detail?: string | null;
   className?: string;
 }) {
   const thread = useThread(threadId).data;
   const agentOf = useAgentOf();
   const [showDetail, setShowDetail] = useState(false);
-  const providerId = pastLimitProvider(detail, thread?.providerId);
+  const providerId = pastLimitProvider(title, detail, thread?.providerId);
   const agent = providerId ? agentOf(providerId) : null;
   const name = agent?.name ?? "Agent";
   const reset = refusal ? null : detailReset(detail, rowAt);
@@ -826,31 +844,47 @@ function detailReset(detail: string | null, rowAt?: number): string | null {
   return null;
 }
 
-function pastLimitProvider(
-  detail: string | null,
-  fallback: string | undefined,
-): string | null {
-  const text = detail ?? "";
-  if (
-    /^Claude's plan limit\b/u.test(text) ||
-    modelLimitName(text) !== null ||
-    text.includes("claude.ai/settings/usage")
-  ) {
+function providerNamedInLimit(text: string): string | undefined {
+  if (/^(?:Claude's plan limit|Claude Code rate limit rejected)\b/mu.test(text)) {
     return "claude-code";
   }
   if (
-    /^Codex's plan limit\b/u.test(text) ||
-    text.includes("chatgpt.com/codex")
+    /^(?:Codex(?:'s plan limit\b| error\b|:)|Reported by Codex\b)/mu.test(text)
   ) {
     return "codex";
   }
-  if (/^Cursor's plan limit\b/u.test(text)) return "acp-cursor";
-  if (/^Pi's plan limit\b/u.test(text)) return "pi";
+  if (/^Cursor's plan limit\b/mu.test(text)) return "acp-cursor";
+  if (/^Pi's plan limit\b/mu.test(text)) return "pi";
   if (
-    /^(?:Individual|Third-party) quota reached\b/iu.test(text) ||
+    /^(?:Individual|Third-party) quota reached\b/imu.test(text) ||
     text.startsWith(ANTIGRAVITY_QUOTA_USED_UP)
   ) {
     return "acp-antigravity";
+  }
+  return undefined;
+}
+
+function pastLimitProvider(
+  title: string | undefined,
+  detail: string | null,
+  fallback: string | undefined,
+): string | null {
+  const named =
+    providerNamedInLimit(title ?? "") ?? providerNamedInLimit(detail ?? "");
+  if (named) return named;
+
+  const evidence = `${title ?? ""}\n${detail ?? ""}`;
+  if (evidence.includes("claude.ai/settings/usage")) return "claude-code";
+  if (evidence.includes("chatgpt.com/codex")) return "codex";
+
+  const text = (detail ?? title ?? "").trimStart();
+  if (
+    modelLimitName(text) !== null ||
+    /^You['’]ve hit your (?:weekly|session|5-hour|five-hour) limit\s*·\s*resets\b/iu.test(
+      text,
+    )
+  ) {
+    return "claude-code";
   }
   return fallback ?? null;
 }
@@ -957,12 +991,14 @@ export function ContinuePicker({
   primary,
   agents,
   environmentId,
+  hideLocalOnly,
   onPick,
   label,
 }: {
   primary: PlanLimitAgent;
   agents: PlanLimitAgent[];
   environmentId: string | null;
+  hideLocalOnly?: boolean;
   onPick: (agent: PlanLimitAgent) => void;
   /** A plain button with this text, instead of "Continue with <agent> ⌄". */
   label?: string;
@@ -1005,6 +1041,7 @@ export function ContinuePicker({
       serviceTier={undefined}
       onServiceTierChange={() => {}}
       showServiceTiers={false}
+      hideLocalOnly={hideLocalOnly}
       commandShortcutsEnabled={false}
       modal={false}
     />
