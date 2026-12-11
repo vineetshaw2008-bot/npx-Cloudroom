@@ -1,7 +1,8 @@
 # Upstream tracking automation — spec
 
-Status: locked 2026-12-08. Design settled. Implementation in `IMPLEMENTATION.md`.
-Owner decisions are recorded here; changing them means editing this file first.
+Status: locked 2026-12-08; updated 2026-12-11 for fresh threads and automatic triggers.
+Design settled. Implementation in `IMPLEMENTATION.md`. Owner decisions are recorded
+here; changing them means editing this file first.
 
 ## Purpose
 
@@ -34,28 +35,32 @@ Non-goals:
    dependency graph. Pass 2 deep-reads only the clusters the owner selects.
 3. **Local first.** Upstream is mirrored locally; the fork is pushed only when the
    owner says so.
-4. **Manual agent runs.** A zero-token script watcher detects new commits. The agent
-   runs only on Run now.
+4. **Automatic agent runs, zero-token idle.** A zero-token script watcher detects new
+   commits and starts one review run itself. No idle agent waits for a prompt.
 5. **One rolling branch.** Approved items accumulate on `sync/upstream`. One PR per
    batch, opened only on instruction.
 6. **Owner approves in the review thread** using shorthand. Ambiguity is asked back
    once, then parked as `needs-you`.
 7. **Fail closed.** Any failure leaves the ledger untouched and says so once.
 8. **Durable docs are committed, runtime state is ignored.** See "Data layout".
-9. **The review loop runs in a visible thread.** `--target-thread` re-prompts a
-   dedicated `Upstream review` thread, so the owner can watch it, stop it, and change
-   its model. Never a background fresh-thread loop.
-10. **The thread's model is the loop's model.** Re-prompt loops use the target thread's
-    agent. The owner changes it with the thread's model picker or
-    `room-cli thread update --model`, and the next run uses it. No loop edit needed.
-11. **Fan-out belongs to pass 2 and is per area, never per commit.** One release over
-    **120 files or 4,000 diff lines** splits across at most **4** area children.
-    A batch of 30–50 commits is pass-1 work; deep-dive its clusters.
+9. **Every run is a new visible thread.** The review loop has no `--target-thread`.
+    Each run spawns a fresh thread, names it `Upstream review · <date> · <n> commits`,
+    and does the review there. Three runs in a day make three threads. No run depends
+    on a long-lived thread being re-prompted.
+10. **The loop's model is the run's model.** A fresh-thread loop carries its own
+    provider and model. The owner changes it in the Loops UI (or `room-cli loop
+    update --provider/--model`); the next fresh thread uses it.
+11. **Pass 1 is a general workflow digest; large batches get an automatic detail fan-out.**
+    Pass 1 covers every commit and posts the commit map, workflow graph, items, and
+    production path. When the batch is over **120 files or 4,000 diff lines**, it then
+    spawns at most **4** area children to extract per-area detail and merges their
+    handoffs into a second workflow update. A small batch does not fan out.
 12. **Analysis children share the checkout, read-only.** Only apply children get a
-    worktree, and the parent removes it (archive thread → delete environment).
-13. **Models are configurable.** The review thread's model is chosen in Cloudroom. Area
-    children read `automations/config.json`, fall back in order, and report the model
-    they actually used.
+    worktree. Every thread stays open and visible; the automation never archives or
+    deletes a review thread or a child. The owner can clean up a worktree later.
+13. **Models are configurable.** The review loop's provider and model are chosen in the
+    Loops UI. Area children read `automations/config.json`, fall back in order, and
+    report the model they actually used.
 
 ## What upstream history actually is
 
@@ -75,17 +80,19 @@ commits never become items of their own.
 ## Pipeline
 
 ```
-watcher (script, 0 tokens, every 5 min while Cloudroom runs)
-  └─ new SHAs? write automations/state/pending.json, desktop notice, exit
-       └─ owner presses Run now
-            └─ pass 1 in the Upstream review thread: ALL commits, metadata only, graph
-                 └─ owner replies: take / skip / mod / deep / go
-                      └─ pass 2: selected clusters
-                           ├─ small: one agent reads the diff
-                           └─ large (>120 files / >4k lines): up to 4 area children
-                                └─ each child writes a handoff, parent merges + graph
-                                     └─ apply: worktree child, sync/upstream, checks
-                                          └─ owner says push → PR
+watcher (script, 0 tokens, every 2h while Cloudroom runs)
+  └─ new SHAs? write pending.json, write trigger marker, start the review loop, exit
+       └─ fresh Upstream review thread (new thread every run)
+            ├─ rename: Upstream review · <date> · <n> commits
+            ├─ pass 1: ALL commits, commit map, workflow graph, items, ship plan
+            ├─ ledger the batch, clear the trigger marker, post the digest
+            └─ batch >120 files / >4k lines?
+                 ├─ no: digest is complete; owner may ask for deep
+                 └─ yes: up to 4 area children extract per-area detail
+                      └─ children write handoffs; parent posts a merged workflow update
+                           └─ owner replies: take / skip / mod / deep / go
+                                └─ apply: worktree child, sync/upstream, checks
+                                     └─ owner says push → PR
 ```
 
 ### Pass 1 — full coverage, cheap
@@ -99,8 +106,18 @@ Every new upstream commit is covered. Cost is bounded by metadata, not diffs:
 - `Private-Commit:` recorded as provenance only.
 - Collision count against the fork's divergence set, per commit.
 
-Output per item: one line, files touched, `requires:`, `collides:`, `risk:`.
-Output per batch: a Mermaid graph. No diff bodies in pass 1.
+Output per item: one line, files touched, `requires:`, `collides:`, `risk:`, `ship:`.
+Output per batch: a commit map, a Mermaid workflow graph, and a numbered production
+path. No diff bodies in pass 1.
+
+The graph is the review UI: release commits → items → fork areas, with `requires`
+and `collides` edges, plus the ship path from review to `sync/upstream`, checks, PR,
+and `npx`. A reader opening the thread later sees how the commits connect and what
+shipping them takes.
+
+For a batch over the fan-out threshold, pass 1 posts this general digest first, then
+spawns the area children and merges their handoffs into a **Deep workflow** reply in
+the same thread.
 
 ### Pass 2 — selected clusters
 
@@ -118,11 +135,14 @@ The parent reads the area files only, then merges them into one digest and one g
 
 ### Fan-out trigger
 
-Fan out only when all are true:
+Fan out when all are true:
 
-1. this is pass 2, not pass 1;
-2. the release exceeds 120 files **or** 4,000 diff lines;
-3. at least two areas have real changes (a single-area release gets one agent).
+1. the release exceeds 120 files **or** 4,000 diff lines;
+2. at least two areas have real changes (a single-area release gets one agent);
+3. the general pass-1 digest has been posted and the ledger advanced.
+
+The automatic detail pass runs immediately after the digest for a large batch. A
+small batch fans out only when the owner asks for `deep`.
 
 ### Dependency and collision rules
 
@@ -159,25 +179,28 @@ Mermaid renders in Cloudroom and on GitHub and adds no dependency.
 
 ## Model control
 
-- **Review thread** — choose the model in the thread UI or with
-  `room-cli thread update --model`. `--provider` plus `--model` switches harness in
-  place. The next loop run uses it.
+- **Review loop** — choose the provider and model in the Loops UI, or with
+  `room-cli loop update <loopId> --provider <id> --model <model>`. Every fresh run
+  uses the loop's pick.
 - **Area children** — `automations/config.json`:
 
 ```json
 {
   "areas": {
-    "gui/apps":     { "provider": "acp-opencode", "model": "opencode/deepseek-v4.1-flash-free" },
-    "gui/packages": { "provider": "acp-opencode", "model": "opencode/deepseek-v4.1-flash-free" },
-    "gui/plugins":  { "provider": "acp-opencode", "model": "opencode/deepseek-v4.1-flash-free" },
-    "core":         { "provider": "acp-opencode", "model": "opencode/deepseek-v4.1-flash-free" }
+    "gui/apps":     { "provider": "acp-kilo", "model": "kilo/kilo-auto/free" },
+    "gui/packages": { "provider": "acp-kilo", "model": "kilo/kilo-auto/free" },
+    "gui/plugins":  { "provider": "acp-kilo", "model": "kilo/kilo-auto/free" },
+    "core":         { "provider": "acp-kilo", "model": "kilo/kilo-auto/free" }
   },
   "fallback": [
-    { "provider": "acp-kilo", "model": "kilo/kilo-auto/free" }
+    { "provider": "acp-opencode", "model": "opencode/deepseek-v4.1-flash-free" }
   ]
 }
 ```
 
+- Kilo is primary while OpenCode's free tier is rate-limited. Switch back when the
+  owner's preferred model has capacity; the fallback chain is deliberate, not a
+  silent substitution.
 - Before a deep run the digest lists the current model and the available models for the
   configured provider (`room-cli provider models <id>`), so the owner can switch.
 - Antigravity has no models on this machine (`agy acp --login` missing). Kilo free is
@@ -188,15 +211,17 @@ Mermaid renders in Cloudroom and on GitHub and adds no dependency.
 ## Child lifecycle
 
 1. Parent spawns: `room-cli thread spawn --parent-self --machine local
-   --provider <p> --model <m> --prompt-file <area prompt>`.
+   --environment "$PWD" --provider <p> --model <m> --prompt-file <area prompt>`.
 2. Child writes its handoff to the shared checkout path, not its worktree.
 3. Parent waits, reads the handoff, records the child thread ID.
 4. Apply child runs in a worktree, edits, runs checks, commits to `sync/upstream`.
-5. When an apply child is done: `room-cli thread archive <id>`, then
-   `room-cli environment delete <envId>`. Archive first; delete refuses while live.
+5. Every thread stays open. The automation never archives or deletes a review or
+   apply thread. `cleanup.sh` remains available for the owner, but the loop does not
+   call it.
 
 Analysis children do not get worktrees. Four checkouts of a large repo for read-only
-work buys nothing and costs disk and time.
+work buys nothing and costs disk and time. Apply worktrees stay with their threads;
+the owner can remove one later after reading the report.
 
 ## Data layout
 
@@ -217,6 +242,7 @@ Ignored:
 ```
 automations/state/seen.txt       SHAs already digested or decided
 automations/state/pending.json   watcher output for the next run
+automations/state/triggered      fresh trigger marker; deleted after a digest
 automations/inbox/<batch>/       collector output, area handoffs, digest
 ```
 
@@ -226,9 +252,16 @@ automations/inbox/<batch>/       collector output, area handoffs, digest
 `automations/scripts/*.sh` does not change what runs until:
 
 ```
-room-cli loop update <loopId> --project proj_ht6svf2z25 \
+room-cli loop update auto_7jb4-woiag4 --project proj_ht6svf2z25 \
   --script-file /root/code/npx-Cloudroom/automations/scripts/watch-upstream.sh \
   --host host_fg2tyrdvwf --interpreter bash
+```
+
+The review loop stores its prompt too. After editing `pass1.md`:
+
+```
+room-cli loop update auto_edzklb7bvn0 --project proj_ht6svf2z25 \
+  --prompt-file /root/code/npx-Cloudroom/automations/prompts/pass1.md
 ```
 
 The scripts resolve the checkout from `CLOUDROOM_REPO`, defaulting to
@@ -236,11 +269,17 @@ The scripts resolve the checkout from `CLOUDROOM_REPO`, defaulting to
 
 ## Triggers
 
-- **Watcher** — local script-only loop, `--every 5m`, no agent, 0 tokens. Runs only
-  while Cloudroom runs, so starting the app is the "start tracking" trigger.
-- **Run now** — the Loops panel button or `room-cli loop run <id>`. Starts pass 1 in
-  the review thread.
-- No cron, no daily schedule, no cloud runs.
+- **Watcher** — local script-only loop `auto_7jb4-woiag4`, `0 */2 * * *`
+  Asia/Calcutta, 120s timeout, no agent, 0 tokens. When it sees new SHAs it writes
+  `pending.json`, writes `state/triggered`, and calls
+  `room-cli loop run auto_edzklb7bvn0 --project proj_ht6svf2z25`.
+- **Fresh review loop** — `auto_edzklb7bvn0`, paused, no target thread. The watcher
+  or the Loops UI Run now starts a new thread each time. It does not run on its own
+  schedule.
+- **Marker** — fresh for 90 minutes, so a running review is not triggered again.
+  The review deletes it after the ledger advances. A stale marker (failed or stopped
+  review) is retried on the next watcher tick.
+- No cloud runs.
 
 ## Git topology
 
@@ -261,16 +300,17 @@ The scripts resolve the checkout from `CLOUDROOM_REPO`, defaulting to
 
 - `automations/scripts/watch-upstream.sh` — zero-token watcher, tested.
 - `automations/scripts/collect.sh` — pass 1 collector, tested.
-- `automations/config.json` — per-area models and the Kilo fallback.
+- `automations/config.json` — per-area models and the ordered fallback chain.
 - `automations/scripts/ledger.sh` — append-only `seen.txt` and `decisions.md`.
 - `automations/scripts/plan-areas.sh` — per-area scale and fan-out verdict.
 - `automations/scripts/resolve-model.sh` — config → fallback → unreviewed.
 - `automations/prompts/{pass1,area,apply}.md` — review, area, and apply contracts.
-- `automations/scripts/cleanup.sh` — archive, delete, verify (parked or destroyed).
-- `automations/test/collect.test.sh` — 77 fixture assertions, no new dependencies.
-- Watcher loop `auto_7jb4-woiag4`, every 5 minutes.
-- Review thread `thr_qhsegwu8ze` (`Upstream review`).
-- Review loop `auto_zzrdmsxj1am`, paused for manual Run now, targets the thread.
+- `automations/scripts/cleanup.sh` — manual owner cleanup only; the loop never
+  archives or deletes a thread.
+- `automations/test/collect.test.sh` — fixture assertions, no new dependencies.
+- Watcher loop `auto_7jb4-woiag4`, every 2 hours, triggers the review loop.
+- Review loop `auto_edzklb7bvn0`, paused, fresh thread each run, no target thread.
+- Old review thread `thr_qhsegwu8ze` and loop `auto_zzrdmsxj1am` stay as history.
 - First full pass-1 digest: `automations/inbox/2026-12-08/digest.md` (ignored).
 
 ## Not built yet

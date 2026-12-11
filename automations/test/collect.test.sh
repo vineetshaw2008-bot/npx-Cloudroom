@@ -133,36 +133,88 @@ else
 fi
 
 # --------------------------------------------------------------- watcher ---
-if out="$(CLOUDROOM_REPO="$repo" bash "$scripts/watch-upstream.sh" 2>&1)"; then
+# Fake room-cli: record the trigger call, never start a real loop.
+watch_bin="$tmp/watch-bin"
+mkdir -p "$watch_bin"
+cat > "$watch_bin/room-cli" <<'EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+printf '%s\n' "$*" >> "${FAKE_LOOP_LOG:?}"
+if [ "${1:-} ${2:-}" = "loop run" ]; then
+  printf '{"run": {"id": "arun_test"}}\n'
+  exit 0
+fi
+exit 1
+EOF
+chmod +x "$watch_bin/room-cli"
+export FAKE_LOOP_LOG="$tmp/watch-loop.log"
+: > "$FAKE_LOOP_LOG"
+watch_run() {
+  CLOUDROOM_REPO="$repo" ROOM_CLI="$watch_bin/room-cli" \
+    CLOUDROOM_REVIEW_LOOP_ID="auto_test" \
+    CLOUDROOM_TRIGGER_FRESH_SECONDS="${WATCH_FRESH:-5400}" \
+    bash "$scripts/watch-upstream.sh"
+}
+
+if out="$(watch_run 2>&1)"; then
   status=0
 else
   status=$?
 fi
 pending="$repo/automations/state/pending.json"
+triggered="$repo/automations/state/triggered"
 assert_eq "$status" "0" "watcher exits 0"
 assert_eq "$out" "" "watcher is silent on a new batch"
 assert_contains "$(cat "$pending")" '"count": 2' "watcher parks both commits"
 assert_eq "$(grep -o '"sha"' "$pending" | wc -l | tr -d ' ')" "2" "watcher writes two SHAs"
+assert_contains "$(cat "$FAKE_LOOP_LOG")" "loop run auto_test --project proj_ht6svf2z25 --json" "watcher starts the review loop"
+assert_eq "$(grep -c 'loop run' "$FAKE_LOOP_LOG" || true)" "1" "watcher writes one trigger"
+if [ -s "$triggered" ]; then ok "watcher writes a trigger marker"; else bad "watcher writes a trigger marker"; fi
 
-if out="$(CLOUDROOM_REPO="$repo" bash "$scripts/watch-upstream.sh" 2>&1)"; then status=0; else status=$?; fi
+if out="$(watch_run 2>&1)"; then status=0; else status=$?; fi
 assert_eq "$status" "0" "watcher second run exits 0"
 assert_eq "$out" "" "watcher second run is silent"
 assert_eq "$(grep -o '"sha"' "$pending" | wc -l | tr -d ' ')" "2" "watcher does not duplicate SHAs"
+assert_eq "$(grep -c 'loop run' "$FAKE_LOOP_LOG" || true)" "1" "fresh marker suppresses a duplicate trigger"
 
 # ---------------------------------------------------------------- ledger ---
 CLOUDROOM_REPO="$repo" bash "$scripts/ledger.sh" add "$sha_a"
 CLOUDROOM_REPO="$repo" bash "$scripts/ledger.sh" add "${sha_a:0:7}"
 assert_eq "$(wc -l < "$repo/automations/state/seen.txt" | tr -d ' ')" "1" "ledger add is idempotent"
 
-CLOUDROOM_REPO="$repo" bash "$scripts/watch-upstream.sh"
+watch_run
 assert_contains "$(cat "$pending")" '"count": 1' "watcher drops a ledgered SHA"
 assert_not_contains "$(cat "$pending")" "$sha_a" "watcher no longer reports the ledgered SHA"
+assert_eq "$(grep -c 'loop run' "$FAKE_LOOP_LOG" || true)" "1" "fresh marker survives a ledger update"
+
+# A stale marker means the review failed or was stopped: retry once.
+printf '0\narun_test\n' > "$triggered"
+watch_run
+assert_eq "$(grep -c 'loop run' "$FAKE_LOOP_LOG" || true)" "2" "stale marker retriggers once"
+assert_not_contains "$(sed -n '1p' "$triggered")" "0" "stale marker is refreshed"
+
+# A failed trigger clears the marker so the next tick can retry.
+fail_bin="$tmp/fail-bin"
+mkdir -p "$fail_bin"
+cat > "$fail_bin/room-cli" <<'EOF'
+#!/usr/bin/env bash
+printf 'trigger failed\n' >&2
+exit 1
+EOF
+chmod +x "$fail_bin/room-cli"
+rm -f "$triggered"
+if out="$(CLOUDROOM_REPO="$repo" ROOM_CLI="$fail_bin/room-cli" CLOUDROOM_REVIEW_LOOP_ID="auto_test" bash "$scripts/watch-upstream.sh" 2>&1)"; then status=0; else status=$?; fi
+assert_eq "$status" "0" "failed trigger does not fail the watcher"
+assert_contains "$out" "could not trigger review loop" "failed trigger is reported once"
+if [ -e "$triggered" ]; then bad "failed trigger clears the marker"; else ok "failed trigger clears the marker"; fi
 
 CLOUDROOM_REPO="$repo" bash "$scripts/ledger.sh" mark "$sha_b" "skip:release plumbing"
-if out="$(CLOUDROOM_REPO="$repo" bash "$scripts/watch-upstream.sh" 2>&1)"; then status=0; else status=$?; fi
+if out="$(watch_run 2>&1)"; then status=0; else status=$?; fi
 assert_eq "$status" "0" "watcher exits 0 when everything is seen"
 assert_eq "$out" "" "watcher is silent when everything is seen"
 if [ -e "$pending" ]; then bad "watcher clears pending when everything is seen"; else ok "watcher clears pending when everything is seen"; fi
+if [ -e "$triggered" ]; then bad "watcher clears the marker when everything is seen"; else ok "watcher clears the marker when everything is seen"; fi
+assert_eq "$(grep -c 'loop run' "$FAKE_LOOP_LOG" || true)" "2" "empty queue does not trigger a review"
 assert_eq "$(grep -c '^- ' "$repo/automations/decisions.md")" "1" "ledger records one decision"
 assert_contains "$(CLOUDROOM_REPO="$repo" bash "$scripts/ledger.sh" list)" "Seen: 2" "ledger list reports seen count"
 assert_contains "$(CLOUDROOM_REPO="$repo" bash "$scripts/ledger.sh" list)" "skip — release plumbing" "ledger list shows the decision"
@@ -268,6 +320,16 @@ for placeholder in '{{BATCH}}' '{{ITEMS}}' '{{BRANCH}}' '{{WORKTREE}}' '{{BASE}}
 done
 assert_contains "$apply_prompt" "Never push" "apply prompt stops before push"
 assert_contains "$apply_prompt" "Never run \`git merge upstream/main\`" "apply prompt forbids merging upstream"
+
+pass1_prompt="$(cat "$root/automations/prompts/pass1.md")"
+assert_contains "$pass1_prompt" "No pending upstream commits." "pass1 handles an empty queue"
+assert_contains "$pass1_prompt" "room-cli thread update --self" "pass1 renames its fresh thread"
+assert_contains "$pass1_prompt" "Production path" "pass1 includes the production path"
+assert_contains "$pass1_prompt" "Fan-out: YES" "pass1 auto-fans out a large batch"
+assert_contains "$pass1_prompt" "Never archive, delete, hide, or stop" "pass1 keeps every thread"
+assert_contains "$pass1_prompt" "area children" "pass1 spawns area children for detail"
+assert_contains "$pass1_prompt" '--environment "$PWD"' "area children share the checkout"
+assert_contains "$pass1_prompt" "Exact scope" "area prompt scope is checked"
 
 graph="$(awk '/^```mermaid$/{inside=1;next} inside && /^```$/{exit} inside{print}' "$root/automations/prompts/pass1.md")"
 if [ -n "$graph" ]; then
