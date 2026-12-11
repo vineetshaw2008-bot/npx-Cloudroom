@@ -191,7 +191,11 @@ assert_eq "$(grep -c 'loop run' "$FAKE_LOOP_LOG" || true)" "1" "fresh marker sur
 printf '0\narun_test\n' > "$triggered"
 watch_run
 assert_eq "$(grep -c 'loop run' "$FAKE_LOOP_LOG" || true)" "2" "stale marker retriggers once"
-assert_not_contains "$(sed -n '1p' "$triggered")" "0" "stale marker is refreshed"
+if [ "$(sed -n '1p' "$triggered")" = "0" ]; then
+  bad "stale marker is refreshed"
+else
+  ok "stale marker is refreshed"
+fi
 
 # A failed trigger clears the marker so the next tick can retry.
 fail_bin="$tmp/fail-bin"
