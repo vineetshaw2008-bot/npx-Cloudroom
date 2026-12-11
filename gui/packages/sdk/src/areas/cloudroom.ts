@@ -42,7 +42,7 @@ export interface CloudroomStatus {
   macAccessLevel?: MacAccessLevel | null;
   /** Only older Windows servers send it, as false: hide Mac access for them. Newer servers support every system (#958). */
   macAccessSupported?: boolean;
-  /** The levels this computer supports: macOS has all four, Linux and Windows only Off and Full. Missing from older servers. */
+  /** The levels this computer supports: macOS and Windows have all four, Linux only Off and Full. Missing from older servers. */
   macAccessLevels?: readonly MacAccessLevel[];
   /** The system of the computer whose access this is: the server's, not the viewer's. Missing from older servers. */
   computerOs?: "macos" | "linux" | "windows";
@@ -187,7 +187,7 @@ export interface CloudEnvironment {
 /** A repo that is not a Cloudroom project yet: a Git folder on this Mac, or a GitHub repo. */
 export type GitlabConnection = { available: boolean; login: string | null; expired: boolean; waiting: boolean; url?: string };
 export type RepoSuggestion =
-  | { source: "mac"; name: string; path: string; updatedAt: number }
+  | { source: "mac"; name: string; path: string; updatedAt: number; repo?: string }
   | { source: "github" | "gitlab"; name: string; repo: string; updatedAt: number | null };
 export type CloudRepoSync = { repo: string; branch: string; every: number; on: boolean };
 export type CloudEnvironmentChange =
@@ -226,6 +226,8 @@ export type CloudroomUncensoredStatus = {
   expiresAt?: number;
   baseUrl?: string;
   models?: ({ id: string; name?: string } & Record<string, unknown>)[];
+  parameterCounts?: Record<string, string>;
+  modelInfo?: Record<string, Record<string, unknown>>;
 };
 
 export type LocalEngineId = "ollama" | "lmstudio" | "llamacpp" | "vllm" | "mlx";
@@ -267,6 +269,12 @@ export interface StarterLocalModel {
   lmstudioId?: string;
   hfRepo: string;
   ggufFile: string;
+  /** Hugging Face commit the model's files are pinned to. */
+  revision: string;
+  /** SHA-256 of `ggufFile` at `revision`. */
+  sha256: string;
+  /** SHA-256 of the other blobs Hugging Face serves to Ollama with the model (template, projector, params, config). */
+  ollamaSha256?: string[];
   recommended?: boolean;
 }
 
@@ -515,7 +523,7 @@ export interface CloudroomArea {
   gitlabConnection(action: "status" | "start" | "cancel" | "disconnect", signal?: AbortSignal): Promise<GitlabConnection>;
   gitlabCheck(repo: string, signal?: AbortSignal): Promise<{accessible:boolean}>;
   addGitlabRepo(input: {repo:string}): Promise<{projectId:string}>;
-  addGithubRepo(input: { repo: string }): Promise<{ projectId: string }>;
+  addGithubRepo(input: { repo: string; verify?: boolean }): Promise<{ projectId: string }>;
   /** Another project a new thread's prompt looks like it belongs in, or null. */
   projectSuggestion(input: { prompt: string; projectId: string }, signal?: AbortSignal): Promise<{ projectId: string | null }>;
   promptSuggestion(input: { threadId: string }, signal?: AbortSignal): Promise<{ suggestion: string | null }>;

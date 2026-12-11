@@ -245,8 +245,8 @@ import type {
   ThreadListQuery,
   ThreadListResponse,
   ThreadConversationOutlineResponse,
-  ThreadOpenRequest,
   ThreadGoalSetRequest,
+  ThreadOpenRequest,
   ThreadOpenResponse,
   ThreadPaneActionRequest,
   ThreadPaneActionResponse,
@@ -385,8 +385,8 @@ import {
   threadCountQuerySchema,
   threadRequestLookupQuerySchema,
   threadListQuerySchema,
-  threadOpenRequestSchema,
   threadGoalSetRequestSchema,
+  threadOpenRequestSchema,
   threadPaneActionRequestSchema,
   threadSearchQuerySchema,
   threadStorageContentQuerySchema,
@@ -523,6 +523,12 @@ export const publicApiRoutes = {
       request: queryRequest<PathProjectId, ProjectFileContentQuery>(
         projectFileContentQuerySchema,
       ),
+      response: binaryResponse<Uint8Array>(),
+    }),
+    logo: defineRoute({
+      path: "/projects/:id/logo",
+      method: "get",
+      request: noRequest<PathProjectId>(),
       response: binaryResponse<Uint8Array>(),
     }),
     paths: defineRoute({

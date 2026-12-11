@@ -30,7 +30,7 @@ import type {
   CapturedBridgeJsonRpcOutput,
 } from "@cloudroom/provider-bridge-protocol/testing";
 
-import { handleLine } from "./bridge.js";
+import { experimental_providerBridge, handleLine } from "./bridge.js";
 import { ACP_BRIDGE_NO_ACTIVE_TURN_ERROR_CODE } from "../bridge-protocol.js";
 import { ACP_BRIDGE_MCP_SERVER_NAME } from "./tool-proxy-mcp.js";
 
@@ -1329,6 +1329,78 @@ describe("acp bridge", () => {
       vi.useRealTimers();
     }
   });
+
+  // A list the stop cut short fails, so the server keeps its last good one rather than "Agent default".
+  it.each<{
+    stopAt: string | null;
+    envVars: Record<string, string>;
+    deleted: RegExp;
+  }>([
+    { stopAt: null, envVars: {}, deleted: /^fake-sess-\d+\n$/u },
+    // session/new has answered; the per-model reasoning probe hangs until the stop ends the agent.
+    {
+      stopAt: "session/set_config_option",
+      envVars: {
+        FAKE_ACP_THOUGHT_LEVEL_CONFIG: "1",
+        FAKE_ACP_HANG_SET_CONFIG: "1",
+      },
+      deleted: /^fake-sess-\d+\n$/u,
+    },
+    // No session id yet, so nothing to delete.
+    {
+      stopAt: "session/new",
+      envVars: { FAKE_ACP_SESSION_NEW_DELAY_MS: "10000" },
+      deleted: /^$/u,
+    },
+  ])(
+    "exits on SIGTERM only once discovery's probe session is deleted (stop at: $stopAt, #4037)",
+    async ({ stopAt, envVars, deleted }) => {
+      const deleteLog = join(workspaceDir, "deleted-sessions.txt");
+      const requestLog = join(workspaceDir, "discovery-requests.txt");
+      let deletedAtExit: string | null = null;
+      const exit = vi.spyOn(process, "exit").mockImplementation((() => {
+        deletedAtExit = existsSync(deleteLog)
+          ? readFileSync(deleteLog, "utf8")
+          : "";
+      }) as never);
+      try {
+        const modelListId = sendModelList({
+          dialectId: "opencode",
+          agent: { command: process.execPath, args: [FAKE_AGENT_PATH, "acp"] },
+          envVars: {
+            ...envVars,
+            FAKE_ACP_MODEL_CONFIG: "1",
+            FAKE_ACP_DELETE_LOG: deleteLog,
+            FAKE_ACP_REQUEST_LOG: requestLog,
+          },
+        });
+        await (stopAt === null
+          ? waitForResponse(modelListId)
+          : waitFor(
+              () =>
+                (existsSync(requestLog) &&
+                  readFileSync(requestLog, "utf8").includes(
+                    `"method":"${stopAt}"`,
+                  )) ||
+                undefined,
+              stopAt,
+            ));
+        experimental_providerBridge.onSigterm?.();
+        expect(
+          await waitFor(() => deletedAtExit ?? undefined, "the bridge to exit"),
+        ).toMatch(deleted);
+        expect((await waitForResponse(modelListId)).error).toEqual(
+          stopAt === null
+            ? undefined
+            : expect.objectContaining({
+                message: expect.stringContaining("shutting down"),
+              }),
+        );
+      } finally {
+        exit.mockRestore();
+      }
+    },
+  );
 
   it("falls back to the synthetic model when ACP-native session discovery has no model option", async () => {
     const modelListId = sendModelList();
@@ -3438,6 +3510,41 @@ describe("acp bridge", () => {
     },
   );
 
+  it.each([
+    ["cursor", "pnpm test"],
+    [undefined, "`pnpm test`"],
+  ])(
+    "shows a %s approval for a command named only in a code-tick title as %s (#3094)",
+    async (dialectId, command) => {
+      const { providerThreadId } = await startThread({
+        permissionMode: "accept-edits",
+        permissionEscalation: "ask",
+        ...(dialectId ? { dialectId } : {}),
+      });
+      await waitForResponse(
+        sendTurnRequest("turn/start", providerThreadId, {
+          input: [
+            { type: "text", text: "request-titled-permission", mentions: [] },
+          ],
+        }),
+      );
+      const forwarded = await waitFor(
+        () =>
+          output.messages.find(
+            (message) =>
+              message.method === "interaction/request" &&
+              message.id !== undefined,
+          ),
+        "forwarded permission request",
+      );
+      expect(forwarded.params).toMatchObject({
+        payload: { subject: { kind: "command", command } },
+      });
+      await denyForwardedPermission();
+      await waitForTurnCompleted();
+    },
+  );
+
   it("answers session-grant decisions with the allow_always option", async () => {
     const { providerThreadId } = await startThread({
       permissionMode: "accept-edits",
@@ -3674,8 +3781,12 @@ describe("acp bridge", () => {
     expect(await waitForTurnCompleted()).toMatchObject({ status: "failed" });
   });
 
-  it("fails an Antigravity turn whose reply is its quota notice, as a limit", async () => {
-    const { providerThreadId } = await startThread({ dialectId: "antigravity" });
+  it("fails an Antigravity turn whose reply is its quota notice, as a limit blocked until its reset (#3995)", async () => {
+    const { providerThreadId } = await startThread({
+      dialectId: "antigravity",
+      providerId: "acp-antigravity",
+    });
+    const sentAt = Date.now();
     await waitForResponse(
       sendTurnRequest("turn/start", providerThreadId, {
         input: [{ type: "text", text: "quota-reply", mentions: [] }],
@@ -3688,6 +3799,21 @@ describe("acp bridge", () => {
       detail: "Individual quota reached. Resets in 24m24s.",
       errorInfo: { category: "rate-limit", httpStatusCode: 429 },
     });
+    const updates = threadEventsOfType("provider/rateLimits/updated") as {
+      rateLimits: {
+        providerId: string;
+        status: string;
+        windows: { resetsAtMs: number }[];
+      };
+    }[];
+    expect(updates).toHaveLength(1);
+    expect(updates[0]?.rateLimits).toMatchObject({
+      providerId: "acp-antigravity",
+      status: "blocked",
+    });
+    expect(
+      updates[0]?.rateLimits.windows[0]?.resetsAtMs,
+    ).toBeGreaterThanOrEqual(sentAt + 1_464_000);
   });
 
   it("fails an Antigravity turn whose reply is Google's account check, as a plain error", async () => {
@@ -3791,7 +3917,7 @@ describe("acp bridge", () => {
     expect(agentMessageTexts().join("")).toBe(reply);
   });
 
-  it("delivers stacked steers on the same turn", async () => {
+  it("delivers stacked steers on the same turn, in one prompt", async () => {
     const { providerThreadId } = await startThread();
     const turnId = sendTurnRequest("turn/start", providerThreadId, {
       input: [{ type: "text", text: "hang", mentions: [] }],
@@ -3811,14 +3937,18 @@ describe("acp bridge", () => {
 
     const completed = await waitForTurnCompleted();
     expect(completed).toMatchObject({ status: "completed" });
-    expect(agentMessageTexts().join("")).toContain("echo:first-steer");
-    expect(agentMessageTexts().join("")).toContain("echo:second-steer");
+    expect(agentMessageTexts().join("")).toContain(
+      "echo:first-steer\nsecond-steer",
+    );
     expect(threadEventsOfType("turn/started")).toHaveLength(1);
     expect(threadEventsOfType("turn/completed")).toHaveLength(1);
   });
 
-  it("cancels a stacked steer prompt that also hangs", async () => {
-    const { providerThreadId } = await startThread();
+  it("cancels a steer prompt that also hangs", async () => {
+    const promptLog = join(workspaceDir, "steer-hang-prompts.jsonl");
+    const { providerThreadId } = await startThread({
+      envVars: { FAKE_ACP_PROMPT_LOG: promptLog },
+    });
     const turnId = sendTurnRequest("turn/start", providerThreadId, {
       input: [{ type: "text", text: "hang", mentions: [] }],
     });
@@ -3828,6 +3958,10 @@ describe("acp bridge", () => {
       expectedTurnId: "turn-1",
       input: [{ type: "text", text: "hang again", mentions: [] }],
     });
+    await waitFor(
+      () => (loggedPrompts(promptLog).length === 2 ? true : undefined),
+      "the steer's prompt",
+    );
     const secondSteerId = sendTurnRequest("turn/steer", providerThreadId, {
       expectedTurnId: "turn-1",
       input: [{ type: "text", text: "second-steer", mentions: [] }],
@@ -3840,6 +3974,82 @@ describe("acp bridge", () => {
     expect(agentMessageTexts()).toContain("echo:second-steer");
     expect(threadEventsOfType("turn/started")).toHaveLength(1);
     expect(threadEventsOfType("turn/completed")).toHaveLength(1);
+  });
+
+  it.each([
+    { burst: ["first-steer", "second-steer", "third-steer"], afterStart: true },
+    { burst: ["steered"], afterStart: false },
+  ])(
+    "steers Kimi only once its turn started, all queued steers in one prompt (#3843): %o",
+    async ({ burst, afterStart }) => {
+      const promptLog = join(workspaceDir, `kimi-steers-${burst.length}.jsonl`);
+      const { providerThreadId } = await startThread({
+        dialectId: "kimi",
+        envVars: {
+          FAKE_ACP_EARLY_CANCEL_WEDGES: "1",
+          FAKE_ACP_PROMPT_LOG: promptLog,
+        },
+      });
+      await waitForResponse(
+        sendTurnRequest("turn/start", providerThreadId, {
+          input: [{ type: "text", text: "hang", mentions: [] }],
+        }),
+      );
+      if (afterStart) {
+        await waitFor(
+          () =>
+            emittedDeltaKinds().includes("item.textDelta") ? true : undefined,
+          "Kimi's turn started",
+        );
+      }
+      for (const text of burst) {
+        sendTurnRequest("turn/steer", providerThreadId, {
+          expectedTurnId: "turn-1",
+          input: [{ type: "text", text, mentions: [] }],
+        });
+      }
+
+      expect(await waitForTurnCompleted()).toMatchObject({
+        status: "completed",
+      });
+      expect(loggedPrompts(promptLog)).toEqual(["hang", burst.join("\n")]);
+      expect(threadEventsOfType("turn/input/accepted")).toHaveLength(
+        1 + burst.length,
+      );
+    },
+  );
+
+  it("sends a queued slash command alone, between the steers queued around it (#3843)", async () => {
+    const promptLog = join(workspaceDir, "kimi-steer-command.jsonl");
+    const { providerThreadId } = await startThread({
+      dialectId: "kimi",
+      envVars: {
+        FAKE_ACP_EARLY_CANCEL_WEDGES: "1",
+        FAKE_ACP_PROMPT_LOG: promptLog,
+      },
+    });
+    await waitForResponse(
+      sendTurnRequest("turn/start", providerThreadId, {
+        input: [{ type: "text", text: "hang", mentions: [] }],
+      }),
+    );
+    for (const text of ["first", "second", "/help", "notice", "other"]) {
+      sendTurnRequest("turn/steer", providerThreadId, {
+        expectedTurnId: "turn-1",
+        input: [{ type: "text", text, mentions: [] }],
+      });
+    }
+
+    expect(await waitForTurnCompleted()).toMatchObject({
+      status: "completed",
+    });
+    expect(loggedPrompts(promptLog)).toEqual([
+      "hang",
+      "first\nsecond",
+      "/help",
+      "notice\nother",
+    ]);
+    expect(threadEventsOfType("turn/input/accepted")).toHaveLength(6);
   });
 
   it("runs the builtin /compact command as compaction, not as a prompt", async () => {

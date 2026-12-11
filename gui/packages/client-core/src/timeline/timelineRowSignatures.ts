@@ -95,6 +95,10 @@ function presentationSignature(
     presentation.suppress ?? null,
     presentation.tint?.light ?? null,
     presentation.tint?.dark ?? null,
+    presentation.badge?.glyph ?? null,
+    presentation.badge?.label ?? null,
+    presentation.badge?.hint ?? null,
+    presentation.badge?.tone ?? null,
   ]);
 }
 
@@ -369,6 +373,16 @@ function computeTimelineRowRenderSignature(row: ThreadTimelineViewRow): string {
         row.systemKind,
         row.title,
         row.detail,
+        row.planLimit,
+        row.refusal,
+        row.outage,
+        row.planLimitSwitch?.from,
+        row.planLimitSwitch?.to,
+        row.planLimitSwitch?.resend,
+        row.planLimitSwitch?.at,
+        row.planLimitAccountSwitch?.provider,
+        row.planLimitAccountSwitch?.from,
+        row.planLimitAccountSwitch?.to,
       ]);
     case "bundle-summary":
     case "step-summary":

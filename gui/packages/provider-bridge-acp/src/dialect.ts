@@ -129,6 +129,9 @@ export interface AcpDialect {
   cumulativeText?: boolean;
   // Cancelling leaves the agent unable to take the next prompt, so a steer waits for the turn to end.
   steerWaits?: boolean;
+  // A cancel before a prompt's turn starts breaks the agent, so a steer cancels a prompt only once it shows output.
+  // Before then the steer waits; a prompt that ends without output is followed by the steer.
+  steerCancelWaitsForOutput?: boolean;
   // Its commands run in process groups of their own, so Stop kills every process it started.
   stopEndsCommands?: boolean;
   // It answers a prompt before sending the reply's last text; the turn stays open this long for it.
@@ -136,6 +139,8 @@ export interface AcpDialect {
   isBusySession?(message: string): boolean;
   // It asks for approval before sending rawInput; a call titled just this has its command only in the streamed args.
   streamedArgsTitle?: string;
+  // A command it names only in a Markdown title comes in code ticks, which its approval drops (#3094).
+  commandTitleInCodeTicks?: true;
   // Part of its restore error when it can't reach its servers: the session is intact, so never start fresh.
   unreachableError?: string;
   maintenance?: AcpMaintenanceDialect;
@@ -319,6 +324,7 @@ function cursorHandleClientRequest(
 export const CURSOR_ACP_DIALECT: AcpDialect = {
   id: "cursor",
   unreachableError: "Failed to initialize session services",
+  commandTitleInCodeTicks: true,
   classifyToolCall: cursorClassifyToolCall,
   handleClientRequest: cursorHandleClientRequest,
   maintenance: CURSOR_ACP_MAINTENANCE,
@@ -623,7 +629,30 @@ export const KIMI_ACP_DIALECT: AcpDialect = {
   emptyTurnError:
     "Kimi Code ended the turn without replying. Kimi does this when its model request fails, such as hitting a plan limit, a network error or a server error. The reason is in Kimi's session log, in the .kimi-code/sessions folder in your home folder.",
   streamedArgsTitle: "Bash",
+  // A prompt cancelled before its turn launched is never answered and every later one fails as busy (2.9), or it
+  // is dropped unseen (2.5) (#3843).
+  steerCancelWaitsForOutput: true,
 };
+
+const DURATION_UNIT_MS = {
+  d: 86_400_000,
+  h: 3_600_000,
+  m: 60_000,
+  s: 1_000,
+} as const;
+
+// Every held agy notice is a limit; one ending "Resets in 93h21m5s." also says when it lifts, so provider-retry and
+// Accounts wait until then instead of an hour (#3995).
+function antigravityLimitError(reply: string): { resetsInMs: number | null } {
+  const reset = /\bResets in ((?:\d+\s*[dhms]\s*)+?)\.?\s*$/u.exec(reply)?.[1];
+  let ms = 0;
+  for (const [, count, unit] of reset?.matchAll(/(\d+)\s*([dhms])/gu) ?? [])
+    ms +=
+      Number(count) * DURATION_UNIT_MS[unit as keyof typeof DURATION_UNIT_MS];
+  return {
+    resetsInMs: reset !== undefined && Number.isSafeInteger(ms) ? ms : null,
+  };
+}
 
 // A signed-out `agy acp` answers session/new with "Authentication required", so the picker offers `agy acp --login`.
 export const ANTIGRAVITY_ACP_DIALECT: AcpDialect = {
@@ -637,6 +666,7 @@ export const ANTIGRAVITY_ACP_DIALECT: AcpDialect = {
   // agy reports its quota as a plain reply ("⚠ Individual quota reached. … Resets in 24m24s."), not an error, so
   // the Accounts plugin never saw the limit and its switch kept offering spent accounts.
   limitNotices: ["Individual quota reached", "Third-party quota reached", ANTIGRAVITY_VERIFY_NOTICE],
+  limitError: antigravityLimitError,
   // Only the notice alone is Google's check: a reply that goes on after it streams as it comes.
   mayBeLimitNotice: (reply) => !reply.startsWith(ANTIGRAVITY_VERIFY_NOTICE) || reply.trim() === ANTIGRAVITY_VERIFY_NOTICE,
   noticeError: (notice, agent) =>

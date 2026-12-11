@@ -186,6 +186,8 @@ interface AcpPendingTurnInput {
 interface AcpThreadSession {
   bbThreadId: string;
   turnOutput: boolean;
+  /** A steer's cancel waits for this prompt's first output (`steerCancelWaitsForOutput`). */
+  steerCancelWaiting: boolean;
   /** The agent replied in this provider session, replayed a reply while it was restored, or it forks an earlier chat (#3107). */
   replied: boolean;
   // The turn's first reply, held while it may still be the dialect's limit notice (`limitNotices`). `decided` once
@@ -968,6 +970,15 @@ let cachedModelCatalog: { key: string; catalog: AgentModelCatalog } | null =
   null;
 const SESSION_MODEL_DISCOVERY_TTL_MS = 60_000;
 const DISCOVERY_SESSION_DELETE_TIMEOUT_MS = 5_000;
+// Under the runtime's 5 s stop timeout: its kill of the bridge's group would also skip the temp folder's cleanup.
+const DISCOVERY_STOP_WAIT_MS = 4_000;
+// Each model discovery's agent, until its probe session's delete ends. The bridge exits only after them: the runtime
+// then ends the bridge's process group, and a delete still running with it (#4037).
+const runningDiscoveries = new Set<{
+  connection: AcpAgentConnection;
+  stopped: boolean;
+  cleanedUp: Promise<void>;
+}>();
 let cachedSessionDiscoveredModels: {
   key: string;
   models: AvailableModel[];
@@ -1102,9 +1113,22 @@ async function loadSessionDiscoveredModels(
     onExit: () => {},
   });
 
+  let cleanUp!: () => void;
+  const discovery = {
+    connection,
+    stopped: false,
+    cleanedUp: new Promise<void>((resolve) => {
+      cleanUp = resolve;
+    }),
+  };
+  runningDiscoveries.add(discovery);
   let timeout: ReturnType<typeof setTimeout> | undefined;
   let probeSessionId: string | undefined;
   const timedOut = acpModelListTimeoutError(dialect);
+  // A list a stop cut short fails, so the server keeps its last good one rather than "Agent default" (#4037).
+  const stopped = new Error(
+    "Model discovery stopped because the agent's bridge is shutting down.",
+  );
   const timeoutReached = new Promise<never>((_, reject) => {
     timeout = setTimeout(() => {
       void connection.kill({ descendants: true });
@@ -1182,6 +1206,9 @@ async function loadSessionDiscoveredModels(
               buildAcpNativeReasoningSupport(reasoningOption),
             ]),
           );
+    if (discovery.stopped) {
+      throw stopped;
+    }
     const models =
       reasoningByModel === null
         ? configOptionModels
@@ -1193,6 +1220,9 @@ async function loadSessionDiscoveredModels(
     };
     return { models };
   } catch (error) {
+    if (discovery.stopped) {
+      throw stopped;
+    }
     if (error === timedOut) {
       throw error;
     }
@@ -1220,20 +1250,37 @@ async function loadSessionDiscoveredModels(
       probeSessionId === undefined
         ? undefined
         : dialect?.deleteSessionArgs?.(agent.args, probeSessionId);
-    if (deleteArgs !== undefined) {
-      // Best effort, in the background once the agent is gone: a delete never fails or slows the list.
-      void exited
-        .then(() =>
-          execPortableFile(agent.command, deleteArgs, {
-            cwd: agent.cwd ?? process.cwd(),
-            env: childEnv,
-            timeoutMs: DISCOVERY_SESSION_DELETE_TIMEOUT_MS,
-          }),
-        )
-        // Not logged: the error quotes the whole command, which can carry a key (`env OPENAI_API_KEY=… opencode`).
-        .catch(() => undefined);
-    }
+    // Best effort, in the background once the agent is gone: a delete never fails or slows the list.
+    void exited
+      .then(() =>
+        deleteArgs === undefined
+          ? undefined
+          : execPortableFile(agent.command, deleteArgs, {
+              cwd: agent.cwd ?? process.cwd(),
+              env: childEnv,
+              timeoutMs: DISCOVERY_SESSION_DELETE_TIMEOUT_MS,
+            }),
+      )
+      // Not logged: the error quotes the whole command, which can carry a key (`env OPENAI_API_KEY=… opencode`).
+      .catch(() => undefined)
+      .finally(() => {
+        runningDiscoveries.delete(discovery);
+        cleanUp();
+      });
   }
+}
+
+// Ends running discoveries' agents, so their probe sessions are deleted before the bridge exits (#4037).
+function endDiscoveries(): Promise<unknown> {
+  const ended = Array.from(runningDiscoveries, (discovery) => {
+    discovery.stopped = true;
+    void discovery.connection.kill({ descendants: true });
+    return discovery.cleanedUp;
+  });
+  return Promise.race([
+    Promise.all(ended),
+    delay(DISCOVERY_STOP_WAIT_MS, undefined, { ref: false }),
+  ]);
 }
 
 async function discoverAcpNativeReasoningByModel(args: {
@@ -1687,6 +1734,10 @@ async function selectAcpNativeServiceTier(args: {
   });
 }
 
+function startsWithCommand(input: PromptInput[]): boolean {
+  return input[0]?.type === "text" && input[0].text.startsWith("/");
+}
+
 function buildPromptContentBlocks(
   session: AcpThreadSession,
   input: PromptInput[],
@@ -1702,9 +1753,8 @@ function buildPromptContentBlocks(
       }
     : null;
   // An agent runs a slash command (agy's `/swarm`) only when the prompt starts with it, so the rules go after it.
-  const startsWithCommand =
-    input[0]?.type === "text" && input[0].text.startsWith("/");
-  if (instructionBlock && !startsWithCommand) blocks.push(instructionBlock);
+  const command = startsWithCommand(input);
+  if (instructionBlock && !command) blocks.push(instructionBlock);
 
   for (const item of input) {
     switch (item.type) {
@@ -1747,7 +1797,7 @@ function buildPromptContentBlocks(
     }
   }
 
-  if (instructionBlock && startsWithCommand) blocks.push(instructionBlock);
+  if (instructionBlock && command) blocks.push(instructionBlock);
   return blocks;
 }
 
@@ -1902,6 +1952,7 @@ function handlePermissionRequest(
       toolCall?.rawOutput === undefined
         ? session.dialect.streamedArgsTitle
         : undefined,
+    commandTitleInCodeTicks: session.dialect.commandTitleInCodeTicks,
   });
   void sendRuntimeRequest(BRIDGE_INBOUND_REQUEST_METHODS.interactionRequest, {
     providerThreadId: session.providerThreadId,
@@ -2227,6 +2278,7 @@ async function startAgentSession(
   session = {
     bbThreadId: roomThreadId,
     turnOutput: false,
+    steerCancelWaiting: false,
     // A fork's replayed history arrives before its session ID, so it never marks a reply itself.
     replied: request.kind === "fork",
     limitReply: null,
@@ -2868,6 +2920,14 @@ function requestSteerCancel(session: AcpThreadSession): void {
   ) {
     return;
   }
+  // A prompt's first output shows its turn started (#3843).
+  if (
+    session.dialect.steerCancelWaitsForOutput === true &&
+    !session.turnOutput
+  ) {
+    session.steerCancelWaiting = true;
+    return;
+  }
   session.cancelRequested = true;
   cancelPendingPermissions(session);
   session.connection.notify("session/cancel", {
@@ -2955,22 +3015,24 @@ function runTurn(
   runPrompts(session, firstInput);
 }
 
-/** Sends the input, then each steer queued behind it, and ends the turn. */
+/** Sends the input, then the steers queued behind it, all in one prompt, and ends the turn. */
 function runPrompts(
   session: AcpThreadSession,
   firstInput: AcpPendingTurnInput,
 ): void {
   session.turnSettled = (async () => {
-    let pending = firstInput;
+    let pending = [firstInput];
     for (;;) {
       if (session.stopping) {
-        dropTurnInput(pending, "ACP session is stopping");
+        for (const input of pending)
+          dropTurnInput(input, "ACP session is stopping");
         finishTurn(session, "cancelled");
         return;
       }
 
       let stopReason: z.infer<typeof acpStopReasonSchema>;
       session.cancelRequested = false;
+      session.steerCancelWaiting = false;
       session.promptErrorEmitted = false;
       // Only this prompt's output counts: a follow-up sent after a steer's
       // cancel must not borrow the earlier reply's (#1721).
@@ -2979,7 +3041,10 @@ function runPrompts(
       session.limitReply = null as AcpThreadSession["limitReply"];
       try {
         session.promptRequestPending = true;
-        const prompt = buildPromptContentBlocks(session, pending.input);
+        const prompt = buildPromptContentBlocks(
+          session,
+          pending.flatMap((input) => input.input),
+        );
         session.contextEstimate?.addPrompt(prompt);
         const promptResult = session.connection.request({
           method: "session/prompt",
@@ -2989,10 +3054,7 @@ function runPrompts(
         if (session.connection.exited) {
           await promptResult;
         }
-        acceptTurnInput(session, pending);
-        if (session.queuedInputs.length > 0) {
-          requestSteerCancel(session);
-        }
+        for (const input of pending) acceptTurnInput(session, input);
         const result = await promptResult;
         session.wake.promptEnded();
         const lateText = session.dialect.lateTextMs;
@@ -3016,7 +3078,8 @@ function runPrompts(
           session.wake.promptEnded();
         }
         session.promptRequestPending = false;
-        dropTurnInput(pending, "ACP turn failed before the prompt was sent");
+        for (const input of pending)
+          dropTurnInput(input, "ACP turn failed before the prompt was sent");
         dropQueuedTurnInputs(
           session,
           "ACP turn failed before the steer was sent",
@@ -3099,12 +3162,19 @@ function runPrompts(
         releaseHeld(session, held.updates);
       }
 
-      if (!session.stopping) {
-        const next = session.queuedInputs.shift();
-        if (next) {
-          pending = next;
-          continue;
-        }
+      // Steers queued meanwhile go as one prompt: cancelling a prompt right after sending it could lose it (#3843).
+      // An agent runs a slash command only from a prompt's start and drops the rest, so a command goes alone, and
+      // the steers queued behind it follow once it ends.
+      if (!session.stopping && session.queuedInputs.length > 0) {
+        const queued = session.queuedInputs;
+        const command = queued.findIndex((input) =>
+          startsWithCommand(input.input),
+        );
+        pending = queued.splice(
+          0,
+          command === 0 ? 1 : command < 0 ? queued.length : command,
+        );
+        continue;
       }
 
       const emptyTurnError = session.dialect.emptyTurnError;
@@ -3289,6 +3359,11 @@ function handleAgentNotification(
   if (TURN_OUTPUT_UPDATES.has(parsed.data.update.sessionUpdate)) {
     session.turnOutput = true;
     session.replied = true;
+    // A steer that waited for the turn to start interrupts it now.
+    if (session.steerCancelWaiting) {
+      session.steerCancelWaiting = false;
+      requestSteerCancel(session);
+    }
   }
   // The turn's first reply is held while it may be the limit notice, so the limit shows once, as the turn's error.
   if (
@@ -4099,7 +4174,14 @@ if (process.argv.includes("--mcp-stdio")) {
 export const experimental_providerBridge = experimental_defineProviderBridge({
   handleLine,
   onClose: () => {
-    void stopAllSessions().finally(() => {
+    const stopped = [stopAllSessions(), endDiscoveries()];
+    void Promise.allSettled(stopped).finally(() => {
+      process.exit(0);
+    });
+  },
+  // The runtime stops a bridge with SIGTERM. Exiting, not dying by it, still removes the bridge's temp folder.
+  onSigterm: () => {
+    void endDiscoveries().finally(() => {
       process.exit(0);
     });
   },
