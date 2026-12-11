@@ -27,6 +27,8 @@ If the list is empty, write `no files in this area` to the handoff and stop.
 ## Hard rules
 
 - Read-only. Never checkout, reset, clean, commit, push, or merge.
+- Never archive, delete, hide, or stop this thread. Leave it visible for the
+  owner and the parent review.
 - The only file you may write is `{{HANDOFF}}`.
 - Do not read the whole repository. Stay inside the listed files, their tests,
   and their direct imports when needed to understand a change.
@@ -68,7 +70,11 @@ If the list is empty, write `no files in this area` to the handoff and stop.
    - `risk:` high / medium / low with one reason;
    - `recommendation:` take / mod / skip, with the constraint for `mod`.
 6. Flag any `core/docs/api.md` or API-surface change explicitly.
-7. Write the handoff to `{{HANDOFF}}` in this shape:
+7. Record the edges the parent needs for the workflow view: which source commit
+   introduces each item, which items require another item, and which fork area
+   each collision belongs to. Keep these as one-line `sha -> item`,
+   `item -> item`, and `item -> area` notes, not prose.
+8. Write the handoff to `{{HANDOFF}}` in this shape:
 
 ```markdown
 # <area> — batch <batch>

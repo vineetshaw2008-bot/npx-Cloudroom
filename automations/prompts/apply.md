@@ -30,6 +30,8 @@ else. An item whose prerequisite was skipped is blocked: report it and skip it.
 - Never run `git merge upstream/main`. Never merge a release commit. A release
   commit is a container; transplant only the approved item's changes.
 - Never touch the `npx` branch. Never push. Never open a PR.
+- Never archive, delete, hide, or stop this thread. Leave it and its worktree
+  visible for the owner.
 - Never `git reset --hard`, `git clean -fd`, or force anything. If the worktree
   is dirty with changes you did not make, stop and report.
 - Never add dependencies, generated lockfile churn, `.env` files, or secrets.
@@ -94,5 +96,5 @@ worktree: <path>
 next: ready for owner push instruction
 ```
 
-The parent will archive this thread and delete the worktree after reading your
-report.
+The parent will leave this thread and its worktree in place. The owner can
+remove them later if they choose.
