@@ -177,7 +177,7 @@ logs without moving the `nightly` dist-tag automatically. See the
 
 | Channel                 | Command                     | Description                                                                                                                                                                |
 | ----------------------- | --------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| **Stable (`latest`)**   | `npx cloudroom-npx@latest`  | Stable release, currently `0.1.0`. Recommended for everyday use.                                                                                                           |
+| **Stable (`latest`)**   | `npx cloudroom-npx@latest`  | Stable release, currently `0.1.1`. Recommended for everyday use.                                                                                                           |
 | **Nightly (`nightly`)** | `npx cloudroom-npx@nightly` | Built from the fork's `npx` branch, published automatically after each upstream sync (daily check via a 24-hour self-dispatch chain); 03:00 UTC fallback; may be unstable. |
 
 Nightly releases move independently and never move `latest`.
